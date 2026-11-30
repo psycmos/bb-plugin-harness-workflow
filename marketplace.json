@@ -1,0 +1,44 @@
+{
+  "schemaVersion": 2,
+  "name": "harness-workflow",
+  "displayName": "BB Harness Workflow",
+  "description": "Standalone bilingual (EN/PT) Harness Workflow plugin for BB: wave planning, shadow triage, team templates with dynamic ACP models, portable command guard, CLI, and curated MIT skills.",
+  "categories": [
+    {
+      "id": "workflows",
+      "displayName": "Workflows",
+      "description": "Tools for planning, coordinating, and reviewing engineering work."
+    }
+  ],
+  "collections": [],
+  "plugins": [
+    {
+      "id": "harness-workflow",
+      "displayName": "Harness Workflow",
+      "description": "Portable multi-agent harness workflow for BB: wave selector, shadow decider, team templates, advisory/enforce command guard, CLI, and curated MIT skills.",
+      "icon": {
+        "url": "./assets/icon.svg"
+      },
+      "tags": [
+        "workflow",
+        "multi-agent",
+        "guardrails",
+        "tdd",
+        "cross-review"
+      ],
+      "author": {
+        "name": "BB Harness Workflow Contributors"
+      },
+      "source": {
+        "git": {
+          "url": "https://github.com/psycmos/bb-plugin-harness-workflow.git",
+          "range": "^0.1.0"
+        }
+      },
+      "category": "workflows",
+      "screenshots": [],
+      "publishedAt": "2026-11-30T00:00:00Z",
+      "updatedAt": "2026-11-30T00:00:00Z"
+    }
+  ]
+}

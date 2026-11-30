@@ -1,0 +1,344 @@
+import { parse } from "yaml";
+import { z } from "zod";
+import { DEFAULT_MODELS } from "./catalog-data";
+import {
+  planContractSchema, roleIdSchema, tierSchema,
+  type CatalogModel, type PlanContract, type ProfileId, type ReasoningLevel, type RoleId,
+  type TaskAssignment, type Tier, type ValidationResult, type WaveAssignmentResult,
+} from "./types";
+
+const wrappedPlanSchema = z.strictObject({ planContract: planContractSchema });
+const yamlFence = /^[ \t]{0,3}((`|~)\2{2,})[ \t]*([^\r\n]*)\r?\n([\s\S]*?)^[ \t]{0,3}\1\2*[ \t]*\r?$/gm;
+
+export function parsePlanContract(markdownOrYaml: string): PlanContract {
+  const contracts = Array.from(markdownOrYaml.matchAll(yamlFence))
+    .filter(([, , , language, content]) =>
+      /^ya?ml$/i.test(language.trim()) && /^[ \t]*planContract[ \t]*:/m.test(content),
+    );
+  if (contracts.length > 1) {
+    throw new Error("Markdown contains more than one planContract block");
+  }
+
+  const source = contracts[0]?.[4] ?? markdownOrYaml;
+  const document: unknown = parse(source, { version: "1.2" });
+  if (typeof document === "object" && document !== null && Object.hasOwn(document, "planContract")) {
+    return wrappedPlanSchema.parse(document).planContract;
+  }
+
+  return planContractSchema.parse(document);
+}
+
+const destructiveCommand = [
+  /(?:^|[\s;&|(`/])(?:rm|rmdir|shred|del|remove-item|wipefs|mkfs(?:\.[\w-]+)?|diskpart|shutdown|reboot)(?=$|[\s;&|)])/i,
+  /\bformat\s+[a-z]:/i,
+  /\bgit\s+(?:reset\b[^;&|\n]*\s--hard\b|clean\b[^;&|\n]*\s-(?:-[\w-]*force|[a-z]*f[a-z]*)\b)/i,
+  /\b(?:(?:drop|truncate)\s+(?:table|database|schema|index)|delete\s+from)\b/i,
+  /(?:^|[\s;&|(`/])dd\s+[^\n;&|]*\bof\s*=/i,
+  />\s*\/?dev\/(?!null\b|stdout\b|stderr\b|fd\/)/i,
+];
+
+function pathInfo(path: string): { normalized: string; invalid: boolean; broad: boolean } {
+  const portable = path.trim().replaceAll("\\", "/");
+  const normalized = portable.split("/").filter((part) => part !== "" && part !== ".").join("/") || ".";
+  return {
+    normalized,
+    invalid: !portable || /^(?:\/|[a-z]:)/i.test(portable) ||
+      portable.split("/").includes("..") || /[\x00-\x1f]/.test(path),
+    broad: normalized === "." || /[*?\[\]{}]/.test(normalized),
+  };
+}
+
+/** Static prefix of a path before the first glob metacharacter, cut back to a whole directory. */
+function staticPrefix(path: string): string {
+  const glob = path.search(/[*?[{]/);
+  if (glob < 0) return path;
+  const head = path.slice(0, glob);
+  return head.slice(0, Math.max(0, head.lastIndexOf("/")));
+}
+
+function prefixOverlap(first: string, second: string): boolean {
+  return first === "" || second === "" || first === second ||
+    first.startsWith(second + "/") || second.startsWith(first + "/");
+}
+
+/** Literal file extension suffix from a glob leaf (e.g. `.ts` from `src/*.ts`), or null if unconstrained/non-extension. */
+function literalGlobExtension(path: string): string | null {
+  const leaf = path.slice(path.lastIndexOf("/") + 1);
+  if (!leaf || leaf === "*" || leaf === "**") return null;
+  const dot = leaf.lastIndexOf(".");
+  if (dot <= 0) return null;
+  const ext = leaf.slice(dot);
+  return /^\.[a-z0-9_-]+$/i.test(ext) ? ext.toLowerCase() : null;
+}
+
+function pathsOverlap(first: string, second: string): boolean {
+  if (first === second || first === "." || second === "." ||
+    first.startsWith(second + "/") || second.startsWith(first + "/")) return true;
+  // Globs: `src/**` and `src/a.ts` overlap because their static prefixes nest,
+  // unless both are globs constraining distinct literal file extensions (e.g. `src/*.ts` vs `src/*.css`).
+  const a = staticPrefix(first);
+  const b = staticPrefix(second);
+  const firstIsGlob = a !== first;
+  const secondIsGlob = b !== second;
+  if (!firstIsGlob && !secondIsGlob) return false;
+  if (!prefixOverlap(a, b)) return false;
+  if (firstIsGlob && secondIsGlob) {
+    const extA = literalGlobExtension(first);
+    const extB = literalGlobExtension(second);
+    if (extA && extB && extA !== extB) return false;
+  }
+  return true;
+}
+
+export function validatePlanContract(
+  plan: PlanContract,
+  options: { strictOwnedPaths?: boolean } = {},
+): ValidationResult {
+  const parsed = planContractSchema.safeParse(plan);
+  if (!parsed.success) {
+    return {
+      valid: false,
+      errors: parsed.error.issues.map((issue) => `${issue.path.join(".")}: ${issue.message}`),
+      warnings: [],
+      stats: { waveCount: 0, taskCount: 0, t3Count: 0, uniqueOwnedPaths: 0 },
+    };
+  }
+
+  const errors: string[] = [];
+  const warnings: string[] = [];
+  const taskWaves = new Map<string, number>();
+  const uniquePaths = new Set<string>();
+  let taskCount = 0;
+  let t3Count = 0;
+
+  for (const [index, wave] of parsed.data.waves.entries()) {
+    if (wave.number !== index + 1) {
+      errors.push(`Wave ${wave.number}: expected sequential wave number ${index + 1}`);
+    }
+    if (wave.tasks.length > parsed.data.maxParallelSlots) {
+      errors.push(
+        `Wave ${wave.number}: ${wave.tasks.length} tasks exceed maxParallelSlots (${parsed.data.maxParallelSlots})`,
+      );
+    }
+    for (const task of wave.tasks) {
+      taskCount++;
+      if (task.tier === "T3") t3Count++;
+      if (taskWaves.has(task.id)) {
+        errors.push(`Duplicate task ID: ${task.id}`);
+      } else {
+        taskWaves.set(task.id, index);
+      }
+    }
+  }
+
+  for (const [index, wave] of parsed.data.waves.entries()) {
+    const owned: Array<{ taskId: string; path: string }> = [];
+    for (const task of wave.tasks) {
+      for (const dependency of task.dependsOn) {
+        const dependencyWave = taskWaves.get(dependency);
+        if (dependencyWave === undefined) {
+          errors.push(`Task ${task.id}: unknown dependency ${dependency}`);
+        } else if (dependencyWave >= index) {
+          errors.push(`Task ${task.id}: dependency ${dependency} must be in an earlier wave (possible cycle)`);
+        }
+      }
+
+      if (!task.verifyCmd.trim()) {
+        errors.push(`Task ${task.id}: verifyCmd must not be empty`);
+      } else if (destructiveCommand.some((pattern) => pattern.test(task.verifyCmd))) {
+        errors.push(`Task ${task.id}: verifyCmd contains a destructive command or operator`);
+      }
+
+      const pathFindings = options.strictOwnedPaths ? errors : warnings;
+      if (!task.ownedPaths.length) pathFindings.push(`Task ${task.id}: ownedPaths is empty`);
+      for (const path of task.ownedPaths) {
+        const info = pathInfo(path);
+        if (info.invalid) {
+          errors.push(`Task ${task.id}: ownedPaths must contain repository-relative paths: ${JSON.stringify(path)}`);
+          continue;
+        }
+        if (info.broad) {
+          pathFindings.push(`Task ${task.id}: ownedPaths contains a wildcard or repository root: ${path}`);
+        }
+        uniquePaths.add(info.normalized);
+        for (const previous of owned) {
+          if (previous.taskId !== task.id && pathsOverlap(previous.path, info.normalized)) {
+            errors.push(
+              `Wave ${wave.number}: ownedPaths overlap between ${previous.taskId} (${previous.path}) and ${task.id} (${info.normalized})`,
+            );
+          }
+        }
+        owned.push({ taskId: task.id, path: info.normalized });
+      }
+    }
+  }
+
+  return {
+    valid: errors.length === 0,
+    errors,
+    warnings,
+    stats: { waveCount: plan.waves.length, taskCount, t3Count, uniqueOwnedPaths: uniquePaths.size },
+  };
+}
+
+const profileWeights: Record<ProfileId, { quality: number; quota: number }> = {
+  economy: { quality: 1, quota: 1.75 },
+  balanced: { quality: 1, quota: 0.65 },
+  quality: { quality: 2, quota: 0.15 },
+};
+
+const SOFT_THROTTLE = 60;
+const HARD_RESERVE = 80;
+const EXHAUSTED = 95;
+
+type RankedModel = { model: CatalogModel; score: number; usage: number };
+
+type AssignmentOptions = {
+  wave?: number;
+  profile?: ProfileId;
+  models?: readonly CatalogModel[];
+  /** Percent used, keyed by model ID, provider or lab. The highest matching value applies. */
+  poolUsage?: Record<string, number>;
+  roleOverrides?: Partial<Record<RoleId, string>>;
+};
+
+function isQuotaEligible(usage: number, tier: Tier): boolean {
+  return usage < EXHAUSTED && (usage < HARD_RESERVE || tier === "T3");
+}
+
+function scoreModels(
+  models: readonly CatalogModel[],
+  profile: ProfileId,
+  poolUsage: Record<string, number>,
+): RankedModel[] {
+  const weights = profileWeights[profile];
+  return models.map((model) => {
+    const usage = Math.max(0, ...[model.id, model.provider, model.lab]
+      .filter((key) => Object.hasOwn(poolUsage, key) && Number.isFinite(poolUsage[key]))
+      .map((key) => poolUsage[key]));
+    const throttle = usage >= SOFT_THROTTLE ? 3 + (usage - SOFT_THROTTLE) / 10 : 0;
+    return { model, usage, score: model.qualityScore * weights.quality - model.quotaBurn * weights.quota - throttle };
+  }).sort((a, b) => {
+    if (a.score !== b.score) return b.score - a.score;
+    if (a.model.id < b.model.id) return -1;
+    return Number(a.model.id > b.model.id);
+  });
+}
+
+function preferredFirst(models: RankedModel[], preferredId: string | undefined): RankedModel[] {
+  const preferred = models.find(({ model }) => model.id === preferredId);
+  return preferred ? [preferred, ...models.filter((entry) => entry !== preferred)] : models;
+}
+
+function labKey(lab: string): string {
+  return lab.trim().toLowerCase();
+}
+
+function reviewerModels(
+  candidates: RankedModel[],
+  tier: Tier,
+  authorLabs: readonly string[],
+): CatalogModel[] {
+  const excludedLabs = new Set(authorLabs.map(labKey));
+  if (excludedLabs.has("unknown") || excludedLabs.has("")) return [];
+
+  const reviewers: CatalogModel[] = [];
+  const target = reviewerCount(tier);
+  for (const { model, usage } of candidates) {
+    const lab = labKey(model.lab);
+    if (!lab || lab === "unknown" || excludedLabs.has(lab)) continue;
+    if (!model.reviewerTiers.includes(tier) || !isQuotaEligible(usage, tier)) continue;
+    reviewers.push(model);
+    excludedLabs.add(lab);
+    if (reviewers.length === target) break;
+  }
+  return reviewers;
+}
+
+function reviewerCount(tier: Tier): number {
+  return tier === "T3" ? 2 : 1;
+}
+
+function reviewWarnings(tier: Tier, found: number): string[] {
+  const needed = reviewerCount(tier);
+  return found >= needed ? [] : [
+    `${tier} requires ${needed} cross-lab reviewer(s) from distinct labs; only ${found} eligible alternative lab(s) available`,
+  ];
+}
+
+function reasoningFor(tier: Tier, profile: ProfileId): ReasoningLevel {
+  if (tier === "T3") return profile === "quality" ? "xhigh" : "high";
+  if (tier === "T2") return profile === "quality" ? "high" : "medium";
+  return profile === "economy" ? "low" : "medium";
+}
+
+function reviewerIdentity(model: CatalogModel, reasoning: ReasoningLevel) {
+  return { modelId: model.id, lab: model.lab, reasoning };
+}
+
+function assignmentIdentity(model: CatalogModel, reasoning: ReasoningLevel) {
+  return { ...reviewerIdentity(model, reasoning), provider: model.provider, model: model.model };
+}
+
+export function assignWave(
+  plan: PlanContract,
+  {
+    wave = 1, profile = plan.profile, models = DEFAULT_MODELS, poolUsage = {}, roleOverrides = {},
+  }: AssignmentOptions = {},
+): WaveAssignmentResult {
+  const validation = validatePlanContract(plan, { strictOwnedPaths: true });
+  if (!validation.valid) throw new Error(`Invalid plan contract: ${validation.errors.join("; ")}`);
+  const selected = plan.waves.find(({ number }) => number === wave);
+  if (!selected) throw new Error(`Wave ${wave} does not exist`);
+
+  for (const [role, modelId] of Object.entries(roleOverrides)) {
+    if (!roleIdSchema.safeParse(role).success) throw new Error(`Unknown role: ${role}`);
+    if (modelId === undefined) continue;
+    if (role === "firstMate") throw new Error("firstMate is a manual selection");
+    if (!models.some(({ id }) => id === modelId)) throw new Error(`Model unavailable for ${role}: ${modelId}`);
+  }
+
+  const ranked = scoreModels(models, profile, poolUsage);
+  const authors = preferredFirst(ranked, roleOverrides.worker);
+  const reviewers = preferredFirst(ranked, roleOverrides.reviewer);
+  const assignments = selected.tasks.map((task): TaskAssignment => {
+    const { id: taskId, title, tier, domain, ownedPaths, verifyCmd } = task;
+    const candidates = authors.filter(({ model, usage }) => model.tiers.includes(tier) && isQuotaEligible(usage, tier));
+    if (!candidates.length) throw new Error(`No eligible author for task ${taskId} (${tier})`);
+
+    const eligible = candidates.map((author) => ({
+      author, review: reviewerModels(reviewers, tier, [author.model.lab]),
+    }));
+    // Prefer coverage before score, while retaining an eligible explicit worker choice.
+    const { author, review } = eligible.find(({ author }) => author.model.id === roleOverrides.worker)
+      ?? eligible.reduce((best, entry) => entry.review.length > best.review.length ? entry : best);
+    const warnings = reviewWarnings(tier, review.length);
+    if (roleOverrides.worker && author.model.id !== roleOverrides.worker) {
+      warnings.push(`Worker override ${roleOverrides.worker} is ineligible at ${tier}; selected ${author.model.id}`);
+    }
+    if (roleOverrides.reviewer && !review.some(({ id }) => id === roleOverrides.reviewer)) {
+      warnings.push(`Reviewer override ${roleOverrides.reviewer} is ineligible for independent ${tier} review`);
+    }
+    const reasoning = reasoningFor(tier, profile);
+    return {
+      taskId, title, tier, domain, ownedPaths: [...ownedPaths], verifyCmd,
+      author: { ...assignmentIdentity(author.model, reasoning), score: author.score },
+      reviewers: review.map((model) => assignmentIdentity(model, reasoning)),
+      warnings,
+    };
+  });
+
+  const maxTier = tierSchema.options.reduce((highest, tier) =>
+    selected.tasks.some((task) => task.tier === tier) ? tier : highest,
+  );
+  const authorLabs = [...new Set(assignments.map(({ author }) => author.lab))].sort();
+  const lotReviewers = reviewerModels(reviewers, maxTier, authorLabs);
+  return {
+    taskKey: plan.taskKey, wave, profile, assignments,
+    lotReview: {
+      maxTier, neededReviewers: reviewerCount(maxTier), authorLabs,
+      reviewers: lotReviewers.map((model) => reviewerIdentity(model, reasoningFor(maxTier, profile))),
+      warnings: reviewWarnings(maxTier, lotReviewers.length),
+    },
+  };
+}

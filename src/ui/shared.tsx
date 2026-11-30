@@ -1,0 +1,429 @@
+import {
+  createContext,
+  useCallback,
+  useContext,
+  useEffect,
+  useMemo,
+  useRef,
+  useState,
+  type Dispatch,
+  type ReactNode,
+  type RefObject,
+  type SetStateAction,
+} from "react";
+import { useRealtime, useRpc } from "@get-bb/plugin-sdk/app";
+import type { RoleGuideEntry, RoleId, TeamTemplate, TriageRecord, TriageVariant } from "../engine/index";
+import type {
+  GuardAuditEvent,
+  GuardConfig,
+  GuardDecision,
+  GuardEventSummary,
+  GuardRulePackId,
+  GuardSeverity,
+} from "../guard/index";
+import type { IntegrationHealth, PoolCapacitySnapshot } from "../adapters/index";
+import { getMessages, type Locale, type Messages } from "../i18n/index";
+export type { Locale, Messages } from "../i18n/index";
+export type { RoleGuideEntry, TriageRecord } from "../engine/index";
+import { Card, CardContent, CardHeader, CardTitle } from "../../components/ui/card";
+import { Button } from "../../components/ui/button";
+import { Icon } from "../../components/ui/icon";
+import { cn } from "../../lib/utils";
+
+interface TypeOnlySchema<T> {
+  readonly "~standard": {
+    readonly version: 1;
+    readonly vendor: "harness-workflow-ui";
+    readonly validate: (value: unknown) => { readonly value: T };
+    readonly types?: { readonly input: T; readonly output: T };
+  };
+}
+type Method<I, O> = { readonly input: TypeOnlySchema<I>; readonly output: TypeOnlySchema<O> };
+
+export type OverrideRoleId = Exclude<RoleId, "firstMate">;
+export type RolePolicy = Record<OverrideRoleId, string>;
+export type EffectivePolicy = Record<OverrideRoleId, CatalogModelLike>;
+export interface CatalogModelLike {
+  id: string;
+  provider: string;
+  model: string;
+  lab: string;
+  modelClass: string;
+  label: string;
+  usageNote: Localized;
+  whenToUse: Localized;
+  whenNotToUse: Localized;
+  dynamic?: boolean;
+}
+export type Localized = { en: string; pt: string };
+export type Severity = "critical" | "high" | "medium" | "info";
+export type AlertSource = "guard" | "decisor" | "integration";
+
+export interface TriageTelemetrySummary {
+  total: number;
+  byVariant: Record<TriageVariant, number>;
+  suspensionRate: number;
+  averageLatencyMs: number;
+  recentAlerts: Array<{ id: string; timestamp: string; vetoReasons: string[] }>;
+}
+export interface HarnessAlert {
+  id: string;
+  severity: Severity;
+  source: AlertSource;
+  title: string;
+  detail: string;
+  timestamp: string;
+}
+export interface OverviewResult {
+  locale: Locale;
+  mode: "standalone" | "enhanced";
+  integrations: IntegrationHealth[];
+  poolCapacity: PoolCapacitySnapshot;
+  modelsCount: number;
+  activeTemplateId: string;
+  guardMode: "advisory" | "enforce";
+  guardSummary: GuardEventSummary;
+  triageTelemetry: TriageTelemetrySummary;
+  alerts: HarnessAlert[];
+}
+export interface TeamResult {
+  activeTemplateId: string;
+  roleOverrides: Partial<RolePolicy>;
+  models: CatalogModelLike[];
+  templates: TeamTemplate[];
+  roleGuide: RoleGuideEntry[];
+  effectivePolicy: EffectivePolicy;
+}
+export interface TriageResult {
+  record: TriageRecord;
+  telemetry: TriageTelemetrySummary;
+}
+export interface DecisorListResult {
+  records: TriageRecord[];
+  telemetry: TriageTelemetrySummary;
+}
+export interface GuardPackRule {
+  id: string;
+  severity: GuardSeverity;
+  title: Localized;
+  description: Localized;
+  remediation: Localized;
+}
+export interface GuardPackSummary {
+  id: GuardRulePackId;
+  title: Localized;
+  description: Localized;
+  enabled: boolean;
+  ruleCount: number;
+  rules: GuardPackRule[];
+}
+export interface GuardResult {
+  config: GuardConfig;
+  packs: GuardPackSummary[];
+  events: GuardAuditEvent[];
+  summary: GuardEventSummary;
+  poolCapacity: PoolCapacitySnapshot;
+}
+export interface DryRunResult {
+  decision: GuardDecision;
+  events: GuardAuditEvent[];
+  summary: GuardEventSummary;
+}
+export interface GuardUpdateInput {
+  mode?: "advisory" | "enforce";
+  enabledPacks?: Partial<Record<GuardRulePackId, boolean>>;
+  confirmEnforce?: boolean;
+}
+
+export type HarnessRpcContract = {
+  readonly get_overview: Method<null, OverviewResult>;
+  readonly set_locale: Method<{ locale: Locale }, { locale: Locale }>;
+  readonly team_get: Method<null, TeamResult>;
+  readonly team_apply_template: Method<{ templateId: string; clearOverrides?: boolean }, Pick<TeamResult, "activeTemplateId" | "roleOverrides" | "effectivePolicy">>;
+  readonly team_set_override: Method<{ role: OverrideRoleId; modelId: string | null }, Pick<TeamResult, "activeTemplateId" | "roleOverrides" | "effectivePolicy">>;
+  readonly decisor_triage: Method<{ request: string }, TriageResult>;
+  readonly decisor_list: Method<null, DecisorListResult>;
+  readonly decisor_clear: Method<null, { cleared: boolean }>;
+  readonly guard_get: Method<null, GuardResult>;
+  readonly guard_update_config: Method<GuardUpdateInput, { config: GuardConfig }>;
+  readonly guard_dry_run: Method<{ command: string; recordAudit?: boolean }, DryRunResult>;
+  readonly guard_clear_audit: Method<null, { cleared: boolean }>;
+};
+
+export function useHarnessRpc() {
+  return useRpc<HarnessRpcContract>();
+}
+
+export type RpcClient = ReturnType<typeof useHarnessRpc>;
+
+export const ROLES: readonly RoleId[] = [
+  "firstMate", "coordinator", "integrator", "reviewer", "worker", "triager", "arbiter",
+];
+export const PACK_IDS: readonly GuardRulePackId[] = [
+  "destructive-fs", "git-safety", "secrets-exfiltration", "database-irreversible", "plugin-runtime-safety",
+];
+export const VARIANTS: readonly TriageVariant[] = ["direct", "short_sequence", "wave_lot", "read_only", "suspended"];
+export const FLAG_LABELS: Record<keyof TriageRecord["flags"], Localized> = {
+  readOnly: { en: "Read-only", pt: "Só leitura" },
+  reservedEffect: { en: "Reserved effect", pt: "Efeito reservado" },
+  configuration: { en: "Configuration", pt: "Configuração" },
+  securitySensitive: { en: "Security sensitive", pt: "Sensível à segurança" },
+};
+
+export const errorMessage = (cause: unknown): string =>
+  cause instanceof Error ? cause.message : String(cause);
+
+export const formatTime = (timestamp: string, locale: Locale): string => {
+  const date = new Date(timestamp);
+  if (Number.isNaN(date.getTime())) return timestamp;
+  return date.toLocaleTimeString(locale === "pt" ? "pt-PT" : "en-GB", {
+    hour: "2-digit", minute: "2-digit", second: "2-digit",
+  });
+};
+
+export interface HarnessContextValue {
+  rpc: RpcClient;
+  locale: Locale;
+  m: Messages;
+  overview: OverviewResult | null;
+  team: TeamResult | null;
+  decisor: DecisorListResult | null;
+  guard: GuardResult | null;
+  guardStatus: "loading" | "ready" | "error";
+  error: string | null;
+  refresh: () => void;
+  setLocale: (locale: Locale) => Promise<void>;
+  setOverview: (value: OverviewResult) => void;
+  setTeam: (value: TeamResult) => void;
+  setDecisor: (value: DecisorListResult) => void;
+  setGuard: Dispatch<SetStateAction<GuardResult | null>>;
+  report: (cause: unknown) => void;
+}
+
+const HarnessContext = createContext<HarnessContextValue | null>(null);
+
+export function HarnessProvider({ children }: { children: ReactNode }) {
+  const rpc = useHarnessRpc();
+  const [locale, setLocaleState] = useState<Locale>("en");
+  const [overview, setOverview] = useState<OverviewResult | null>(null);
+  const [team, setTeam] = useState<TeamResult | null>(null);
+  const [decisor, setDecisor] = useState<DecisorListResult | null>(null);
+  const [guard, setGuard] = useState<GuardResult | null>(null);
+  const [guardStatus, setGuardStatus] = useState<HarnessContextValue["guardStatus"]>("loading");
+  const [error, setError] = useState<string | null>(null);
+  const [tick, setTick] = useState(0);
+
+  useEffect(() => {
+    let active = true;
+    const load = <T,>(call: Promise<T>, set: (value: T) => void) => {
+      call.then(
+        (value) => { if (active) set(value); },
+        (cause) => { if (active) setError(errorMessage(cause)); },
+      );
+    };
+    load(rpc.call("get_overview"), (value) => { setOverview(value); setLocaleState(value.locale); });
+    load(rpc.call("team_get"), setTeam);
+    load(rpc.call("decisor_list"), setDecisor);
+    setGuardStatus("loading");
+    rpc.call("guard_get").then(
+      (value) => {
+        if (!active) return;
+        setGuard(value);
+        setGuardStatus("ready");
+      },
+      () => { if (active) setGuardStatus("error"); },
+    );
+    return () => { active = false; };
+  }, [rpc, tick]);
+
+  const refresh = useCallback(() => setTick((value) => value + 1), []);
+  useRealtime("harness-changed", refresh);
+
+  const setLocale = useCallback(async (next: Locale) => {
+    setLocaleState(next);
+    try {
+      await rpc.call("set_locale", { locale: next });
+      refresh();
+    } catch (cause) {
+      setError(errorMessage(cause));
+    }
+  }, [rpc, refresh]);
+
+  const report = useCallback((cause: unknown) => setError(errorMessage(cause)), []);
+
+  const value = useMemo<HarnessContextValue>(() => ({
+    rpc, locale, m: getMessages(locale), overview, team, decisor, guard, guardStatus, error,
+    refresh, setLocale, setOverview, setTeam, setDecisor, setGuard, report,
+  }), [rpc, locale, overview, team, decisor, guard, guardStatus, error, refresh, setLocale, report]);
+
+  return <HarnessContext.Provider value={value}>{children}</HarnessContext.Provider>;
+}
+
+export function useHarness(): HarnessContextValue {
+  const value = useContext(HarnessContext);
+  if (value === null) throw new Error("useHarness must be used inside HarnessProvider");
+  return value;
+}
+
+export function useT(locale: Locale) {
+  return useCallback((en: string, pt: string) => (locale === "pt" ? pt : en), [locale]);
+}
+export const pick = (locale: Locale, text: Localized) => (locale === "pt" ? text.pt : text.en);
+
+const toneClass: Record<Severity, string> = {
+  critical: "bg-destructive text-destructive-foreground",
+  high: "bg-destructive/15 text-destructive",
+  medium: "bg-primary/15 text-primary",
+  info: "bg-muted text-muted-foreground",
+};
+const dotClass: Record<Severity, string> = {
+  critical: "bg-destructive",
+  high: "bg-destructive/70",
+  medium: "bg-primary",
+  info: "bg-muted-foreground",
+};
+export const severityDot = (severity: Severity) => dotClass[severity];
+
+export function Badge({ children, className, tone }: { children: ReactNode; className?: string; tone?: Severity }) {
+  return (
+    <span
+      className={cn(
+        "inline-flex items-center gap-1 rounded-md px-2 py-0.5 text-xs font-medium",
+        tone === undefined ? "bg-muted text-muted-foreground" : toneClass[tone],
+        className,
+      )}
+    >
+      {children}
+    </span>
+  );
+}
+
+export function Panel({
+  title,
+  description,
+  action,
+  children,
+  className,
+  bodyClassName,
+}: {
+  title: ReactNode;
+  description?: ReactNode;
+  action?: ReactNode;
+  children: ReactNode;
+  className?: string;
+  bodyClassName?: string;
+}) {
+  return (
+    <Card className={cn("flex min-w-0 flex-col", className)}>
+      <CardHeader className="px-4 py-3">
+        <div className="flex items-center justify-between gap-2">
+          <CardTitle className="text-sm">{title}</CardTitle>
+          {action}
+        </div>
+        {description === undefined ? null : (
+          <div className="text-xs text-muted-foreground">{description}</div>
+        )}
+      </CardHeader>
+      <CardContent className={cn("min-w-0 px-4 pb-4", bodyClassName)}>{children}</CardContent>
+    </Card>
+  );
+}
+
+export function EmptyState({ children }: { children: ReactNode }) {
+  return (
+    <div
+      role="status"
+      className="rounded-md border border-dashed border-border px-4 py-6 text-center text-sm text-muted-foreground"
+    >
+      {children}
+    </div>
+  );
+}
+
+export function ErrorLine({ message, onClose }: { message: string | null; onClose?: () => void }) {
+  const { m } = useHarness();
+  if (message === null) return null;
+  return (
+    <div role="alert" className="flex items-center gap-2 rounded-md border border-destructive/40 bg-destructive/10 px-3 py-2 text-sm text-destructive">
+      <Icon name="CircleAlert" className="size-4 shrink-0" />
+      <span className="min-w-0 flex-1 break-words">{message}</span>
+      {onClose === undefined ? null : (
+        <Button variant="ghost" size="icon" className="size-6" onClick={onClose} aria-label={m.common.close}>
+          <Icon name="X" className="size-3.5" />
+        </Button>
+      )}
+    </div>
+  );
+}
+
+export function Modal({
+  open,
+  onClose,
+  titleId,
+  descriptionId,
+  initialFocus,
+  children,
+  className,
+  role = "dialog",
+}: {
+  open: boolean;
+  onClose: () => void;
+  titleId: string;
+  descriptionId?: string;
+  initialFocus?: RefObject<HTMLElement | null>;
+  children: ReactNode;
+  className?: string;
+  role?: "dialog" | "alertdialog";
+}) {
+  const ref = useRef<HTMLDivElement | null>(null);
+  useEffect(() => {
+    if (!open) return;
+    const previouslyFocused = document.activeElement as HTMLElement | null;
+    (initialFocus?.current ?? ref.current)?.focus();
+    const onKey = (event: KeyboardEvent) => {
+      if (event.key === "Escape") {
+        event.preventDefault();
+        event.stopPropagation();
+        onClose();
+      }
+    };
+    document.addEventListener("keydown", onKey, true);
+    return () => {
+      document.removeEventListener("keydown", onKey, true);
+      previouslyFocused?.focus?.();
+    };
+  }, [open, onClose, initialFocus]);
+  if (!open) return null;
+  return (
+    <div
+      className="fixed inset-0 z-50 flex items-center justify-center bg-black/40 p-4"
+      onMouseDown={(event) => { if (event.target === event.currentTarget) onClose(); }}
+    >
+      <div
+        ref={ref}
+        role={role}
+        aria-modal="true"
+        aria-labelledby={titleId}
+        aria-describedby={descriptionId}
+        tabIndex={-1}
+        className={cn(
+          "flex max-h-full w-full max-w-2xl flex-col gap-4 overflow-y-auto rounded-lg border border-border bg-background p-6 text-foreground shadow-sm focus:outline-none",
+          className,
+        )}
+      >
+        {children}
+      </div>
+    </div>
+  );
+}
+
+export const selectClass =
+  "h-8 w-full min-w-0 rounded-md border border-input bg-background px-2 text-sm text-foreground focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring disabled:cursor-not-allowed disabled:opacity-50";
+export const inputClass =
+  "w-full rounded-md border border-input bg-background px-3 py-1.5 text-sm text-foreground placeholder:text-muted-foreground focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring";
+
+export const modelLabel = (model: CatalogModelLike, locale: Locale) => {
+  const parts = [model.label, `${model.lab} · ${model.modelClass}`];
+  if (model.dynamic === true) parts.push(locale === "pt" ? "ACP / Dinâmico" : "ACP / Dynamic");
+  return parts.join(" · ");
+};

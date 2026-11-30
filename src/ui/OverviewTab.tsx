@@ -1,0 +1,147 @@
+import { localizeIntegrationDetail } from "../i18n/pt";
+import type { IntegrationHealth } from "../adapters/index";
+import { Icon } from "../../components/ui/icon";
+import { cn } from "../../lib/utils";
+import {
+  Badge,
+  EmptyState,
+  Panel,
+  formatTime,
+  severityDot,
+  useHarness,
+  useT,
+  type HarnessAlert,
+  type Severity,
+} from "./shared";
+
+const INTEGRATION_LABEL: Record<IntegrationHealth["id"], { en: string; pt: string }> = {
+  crew: { en: "Crew", pt: "Crew" },
+  "firstmate-crew": { en: "FirstMate Crew", pt: "FirstMate Crew" },
+  "account-pool-balanced": { en: "Account Pool Balanced", pt: "Account Pool Balanced" },
+};
+const SEVERITY_ORDER: Record<Severity, number> = { critical: 0, high: 1, medium: 2, info: 3 };
+const SOURCE_LABEL: Record<HarnessAlert["source"], { en: string; pt: string }> = {
+  guard: { en: "Guard", pt: "Guarda" },
+  decisor: { en: "Decisor", pt: "Decisor" },
+  integration: { en: "Integration", pt: "Integração" },
+};
+
+export function OverviewTab() {
+  const { locale, m, overview } = useHarness();
+  const t = useT(locale);
+  const connected = overview?.integrations.filter((item) => item.status === "connected").length ?? 0;
+  const telemetry = overview?.triageTelemetry;
+  const guard = overview?.guardSummary;
+  const alerts = [...(overview?.alerts ?? [])].sort((a, b) => SEVERITY_ORDER[a.severity] - SEVERITY_ORDER[b.severity]);
+  const statusLabel: Record<IntegrationHealth["status"], string> = {
+    connected: m.common.connected,
+    not_installed: m.common.notInstalled,
+    disabled: m.common.disabled,
+    unavailable: m.common.unavailable,
+  };
+  const statusTone = (status: IntegrationHealth["status"]) =>
+    status === "connected" ? "bg-primary/15 text-primary" : "bg-muted text-muted-foreground";
+  const kpis = [
+    {
+      label: m.overview.connectedIntegrations,
+      value: `${connected} / 3`,
+      hint: overview === null ? m.common.loading : overview.mode === "enhanced" ? m.overview.enhanced : m.overview.standalone,
+    },
+    { label: m.overview.availableModels, value: overview?.modelsCount ?? "–", hint: t("Catalog and ACP", "Catálogo e ACP") },
+    {
+      label: m.overview.decisions,
+      value: telemetry?.total ?? "–",
+      hint: t("Suspension rate", "Taxa de suspensão") + ` ${Math.round((telemetry?.suspensionRate ?? 0) * 100)}%`,
+    },
+    {
+      label: m.overview.errorsAndAlerts,
+      value: `${guard?.blocked ?? 0} / ${guard?.warned ?? 0}`,
+      hint: `${m.capacityAndGuard.guardMode}: ${overview?.guardMode === "enforce" ? m.capacityAndGuard.enforce : m.capacityAndGuard.advisory}`,
+    },
+  ];
+  return (
+    <div
+      className="flex h-full min-h-0 flex-1 flex-col gap-4 overflow-y-auto"
+      data-testid="tab-overview"
+    >
+      <section aria-label={m.overview.kpis} className="grid gap-3 sm:grid-cols-2 xl:grid-cols-4">
+        {kpis.map((kpi) => (
+          <div key={kpi.label} className="rounded-lg border border-border bg-card p-4">
+            <div className="text-xs text-muted-foreground">{kpi.label}</div>
+            <div className="mt-1 text-2xl font-semibold tabular-nums">{kpi.value}</div>
+            <div className="mt-1 text-xs text-muted-foreground">{kpi.hint}</div>
+          </div>
+        ))}
+      </section>
+      <div className="grid min-h-0 flex-1 gap-4 xl:grid-cols-2">
+        <Panel
+          title={m.overview.errorsAndAlerts}
+          description={t("Latest guard, decisor and integration alerts.", "Últimos alertas da guarda, do decisor e das integrações.")}
+        >
+          {overview !== null && alerts.length === 0 ? (
+            <EmptyState>{t("No alerts. Everything is running normally.", "Sem alertas. Tudo a correr normalmente.")}</EmptyState>
+          ) : (
+            <ul className="space-y-2">
+              {alerts.map((alert) => (
+                <li key={alert.id} className="flex items-start gap-3 rounded-md border border-border p-3">
+                  <span className={cn("mt-1.5 size-2 shrink-0 rounded-full", severityDot(alert.severity))} />
+                  <div className="min-w-0 flex-1">
+                    <div className="flex flex-wrap items-center gap-2">
+                      <Badge tone={alert.severity}>{m.common.severity[alert.severity]}</Badge>
+                      <Badge>{locale === "pt" ? SOURCE_LABEL[alert.source].pt : SOURCE_LABEL[alert.source].en}</Badge>
+                      <time className="text-xs text-muted-foreground" dateTime={alert.timestamp} title={alert.timestamp}>{formatTime(alert.timestamp, locale)}</time>
+                    </div>
+                    <div className="mt-1 text-sm font-medium">{alert.title}</div>
+                    <div className="text-xs text-muted-foreground">{alert.detail}</div>
+                  </div>
+                </li>
+              ))}
+            </ul>
+          )}
+        </Panel>
+        <Panel
+          title={m.overview.optionalIntegrations}
+          description={t(
+            "Zero forks are needed: everything below is optional and the plugin runs fully in standalone mode.",
+            "Não é preciso nenhum fork: tudo abaixo é opcional e o plugin funciona por inteiro em modo autónomo.",
+          )}
+        >
+          <ul className="space-y-3">
+            {overview?.integrations.map((item) => {
+              const label = INTEGRATION_LABEL[item.id] ?? { en: item.id, pt: item.id };
+              return (
+                <li key={item.id} className="rounded-md border border-border p-3">
+                  <div className="flex items-center justify-between gap-2">
+                    <span className="text-sm font-medium">{locale === "pt" ? label.pt : label.en}</span>
+                    <span className={cn("rounded-md px-2 py-0.5 text-xs font-medium", statusTone(item.status))}>
+                      {statusLabel[item.status]}
+                    </span>
+                  </div>
+                  <div className="mt-1 flex flex-wrap items-center gap-x-3 gap-y-1 text-xs text-muted-foreground">
+                    <span className="inline-flex items-center gap-1 font-mono">{item.id}</span>
+                    {item.version === null ? (
+                      <span>{t("Version unknown", "Versão desconhecida")}</span>
+                    ) : (
+                      <span>{t("Version", "Versão")} {item.version}</span>
+                    )}
+                  </div>
+                  {item.detail === "" ? null : <div className="mt-1 text-xs text-muted-foreground">{localizeIntegrationDetail(item.detail, locale)}</div>}
+                </li>
+              );
+            })}
+            {overview === null ? <li className="text-sm text-muted-foreground">{m.common.loading}</li> : null}
+          </ul>
+          <div className="mt-3 flex items-start gap-2 text-xs text-muted-foreground">
+            <Icon name="Info" className="mt-0.5 size-3.5 shrink-0" />
+            <span>
+              {t(
+                "Detected automatically when installed. Without them, capacity uses the standalone snapshot.",
+                "Detectadas automaticamente quando instaladas. Sem elas, a capacidade usa o instantâneo autónomo.",
+              )}
+            </span>
+          </div>
+        </Panel>
+      </div>
+    </div>
+  );
+}

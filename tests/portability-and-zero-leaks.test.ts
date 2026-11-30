@@ -1,0 +1,141 @@
+import { access, mkdir, mkdtemp, readFile, readdir, rm, symlink, writeFile } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { describe, expect, it } from "vitest";
+import { parse } from "yaml";
+import { scanRepositoryForLeaks } from "../scripts/check-zero-leaks.mjs";
+import { parsePlanContract, validatePlanContract } from "../src/engine/wave-selector";
+
+const root = process.cwd();
+const read = (path: string) => readFile(join(root, path), "utf8");
+const readJson = async (path: string) => JSON.parse(await read(path));
+const skillNames = [
+  "harness-workflow", "firstmate-intake", "before-building", "plan-wave",
+  "dispatch-wave", "tdd", "cross-review", "risky-changes", "goal-loop",
+  "designs", "global-agent-guardrails", "retro", "systematic-debugging", "occams-razor",
+];
+
+describe("zero-leak gate", () => {
+  it("finds zero forbidden references in the repository", async () => {
+    expect(await scanRepositoryForLeaks(root)).toEqual([]);
+  });
+
+  it("detects every forbidden pattern and reports locations with redaction", async () => {
+    const dir = await mkdtemp(join(tmpdir(), "harness-leaks-"));
+    try {
+      const samples = [
+        ["HIGI", "MAX"], ["elo", "run"], ["krin", "do"], ["un", "raid"],
+        ["/opt/", "bb-main"], ["/root/", ".agents"], ["/root/", ".bb"],
+        ["/projects/", "higi", "max"], ["192", ".168.0.1"], ["10", ".0.0.1"],
+        ["10", ".123.45.67"], ["172", ".16.0.1"], ["172", ".31.255.254"], ["/root/", "handoffs"],
+        ["github", "_pat_", "d".repeat(20)], ["AK", "IA", "E".repeat(16)], ["xox", "b-", "f".repeat(10)],
+        ["BEGIN", " RSA ", "PRIVATE KEY"], ["BEGIN", " OPENSSH ", "PRIVATE KEY"],
+        ["BEGIN", " EC ", "PRIVATE KEY"], ["BEGIN", " ", "PRIVATE KEY"],
+        ["thr", "_", "abc123"], ["proj", "_", "abc123"],
+        ["sk", "-", "a".repeat(20)], ["ghp", "_", "b".repeat(20)],
+        ["AI", "za", "c".repeat(30)],
+      ];
+      for (const [index, parts] of samples.entries()) {
+        await writeFile(join(dir, `sample-${index}.txt`), `safe\n${parts.join("")}\n`);
+      }
+      const leaks = await scanRepositoryForLeaks(dir);
+      expect(leaks).toHaveLength(samples.length + 1);
+      for (const [index, parts] of samples.entries()) {
+        const path = `sample-${index}.txt`;
+        expect(leaks).toContainEqual(expect.objectContaining({ path, location: "content", line: 2 }));
+        expect(JSON.stringify(leaks)).not.toContain(parts.join(""));
+      }
+    } finally {
+      await rm(dir, { recursive: true, force: true });
+    }
+  });
+
+  it("scans untracked names, symlink targets and nested files while skipping excluded entries", async () => {
+    const dir = await mkdtemp(join(tmpdir(), "harness-layout-"));
+    const forbidden = ["proj", "_", "abc123"].join("");
+    try {
+      for (const excluded of ["node_modules", ".git", "dist"]) {
+        await mkdir(join(dir, excluded));
+        await writeFile(join(dir, excluded, forbidden), forbidden);
+      }
+      await mkdir(join(dir, forbidden));
+      await writeFile(join(dir, forbidden, "note.txt"), Buffer.from(`\uFEFF${forbidden}`, "utf16le"));
+      await symlink(forbidden, join(dir, "alias"));
+      expect(await scanRepositoryForLeaks(dir)).toEqual(expect.arrayContaining([
+        expect.objectContaining({ path: "[redacted]", location: "name" }),
+        expect.objectContaining({ path: join("[redacted]", "note.txt"), location: "content" }),
+        expect.objectContaining({ path: "alias", location: "link" }),
+      ]));
+      expect(await scanRepositoryForLeaks(dir)).toHaveLength(3);
+      const withDist = await scanRepositoryForLeaks(dir, { includeDist: true });
+      expect(withDist).toHaveLength(5);
+      expect(withDist.filter(({ path }) => path.startsWith("dist/"))).toEqual([
+        expect.objectContaining({ path: join("dist", "[redacted]"), location: "name" }),
+        expect.objectContaining({ path: join("dist", "[redacted]"), location: "content" }),
+      ]);
+    } finally {
+      await rm(dir, { recursive: true, force: true });
+    }
+  });
+});
+
+describe("portable distribution", () => {
+  it("declares the MIT license, skill directory and BB entry points", async () => {
+    const pkg = await readJson("package.json");
+    expect(pkg.license).toBe("MIT");
+    expect(pkg.bb.skills).toContain("skills");
+    expect(pkg.bb.branding.icon).toBe("./assets/icon.svg");
+    expect(pkg.bb.server).toBe("./server.ts");
+    expect(pkg.bb.app).toBe("./app.tsx");
+    await Promise.all([access(join(root, pkg.bb.server)), access(join(root, pkg.bb.app))]);
+  });
+
+  it("includes the requested version 2 marketplace listing", async () => {
+    const manifest = await readJson("marketplace.json");
+    const pkg = await readJson("package.json");
+    expect(manifest.schemaVersion).toBe(2);
+    expect(manifest.name).toMatch(/^[a-z0-9-]+$/);
+    expect(manifest.displayName.trim()).not.toBe("");
+    expect(manifest.description.trim()).not.toBe("");
+    expect(manifest.collections).toEqual(expect.any(Array));
+    expect(manifest.categories).toContainEqual(expect.objectContaining({ id: "workflows" }));
+    expect(manifest.plugins).toStrictEqual([{
+      id: "harness-workflow", displayName: pkg.bb.name, description: pkg.bb.description,
+      icon: { url: "./assets/icon.svg" }, tags: ["workflow", "multi-agent", "guardrails", "tdd", "cross-review"],
+      author: { name: "BB Harness Workflow Contributors" },
+      source: { git: { url: pkg.repository.url, range: "^0.1.0" } },
+      category: "workflows", screenshots: [],
+      publishedAt: "2026-11-30T00:00:00Z", updatedAt: "2026-11-30T00:00:00Z",
+    }]);
+  });
+
+  it("ships exactly the curated skill directories and removes the scaffold", async () => {
+    expect((await readdir(join(root, "skills"))).sort()).toEqual([...skillNames].sort());
+  });
+
+  it.each(skillNames)("%s has valid frontmatter and no forbidden references", async (name) => {
+    const directory = `skills/${name}`;
+    const file = await read(`${directory}/SKILL.md`);
+    const frontmatter = file.match(/^---\r?\n([\s\S]+?)\r?\n---\r?\n/);
+    expect(frontmatter).not.toBeNull();
+    const metadata = parse(frontmatter![1]);
+    expect(metadata.name).toBe(name);
+    expect(typeof metadata.description).toBe("string");
+    expect(metadata.description.trim()).not.toBe("");
+    expect(await scanRepositoryForLeaks(join(root, directory))).toEqual([]);
+  });
+
+  it.each([
+    "LICENSE", "THIRD_PARTY_NOTICES.md", "README.md", "PLUGIN_OVERVIEW.md",
+    "docs/HOW-IT-WORKS.md", "docs/HOW-IT-WORKS.pt.md", "docs/DEFESA.md",
+  ])("includes non-empty %s", async (path) => {
+    expect((await read(path)).trim()).not.toBe("");
+  });
+
+  it.each(["docs/HOW-IT-WORKS.md", "docs/HOW-IT-WORKS.pt.md", "skills/plan-wave/SKILL.md"])(
+    "%s contains a valid plan contract",
+    async (path) => {
+      expect(validatePlanContract(parsePlanContract(await read(path))).valid).toBe(true);
+    },
+  );
+});
