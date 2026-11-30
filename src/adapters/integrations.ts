@@ -1,5 +1,7 @@
+import { CrewAttentionItemSchema, sanitizeAttentionText } from "../attention";
 import type {
   BbRuntimeProbe,
+  CrewAttentionItem,
   DiscoveredProviderModel,
   InstalledPluginEntry,
   IntegrationHealth,
@@ -167,6 +169,7 @@ export async function probeOptionalIntegrations(probe: BbRuntimeProbe): Promise<
   integrations: IntegrationHealth[];
   capacity: PoolCapacitySnapshot;
   models: DiscoveredProviderModel[];
+  crewAttention: CrewAttentionItem[];
   errors: string[];
 }> {
   const errors: string[] = [];
@@ -210,8 +213,30 @@ export async function probeOptionalIntegrations(probe: BbRuntimeProbe): Promise<
     errors.push("Could not list provider models.");
   }
 
+  let crewAttention: CrewAttentionItem[] = [];
+  if (integrations.some(({ id, status }) => id === "crew" && status === "connected")) {
+    try {
+      const payload = await probe.readCrewAttention?.();
+      if (Array.isArray(payload)) {
+        for (const entry of payload) {
+          const parsed = CrewAttentionItemSchema.safeParse(entry);
+          if (!parsed.success) continue;
+          const item = parsed.data;
+          crewAttention.push({
+            ...item,
+            title: sanitizeAttentionText(item.title, 240),
+            detail: sanitizeAttentionText(item.detail, 800),
+          });
+          if (crewAttention.length === 50) break;
+        }
+      }
+    } catch {
+      crewAttention = [];
+    }
+  }
+
   return {
     mode: integrations.some(({ status }) => status === "connected") ? "enhanced" : "standalone",
-    integrations, capacity, models, errors,
+    integrations, capacity, models, errors, crewAttention,
   };
 }
