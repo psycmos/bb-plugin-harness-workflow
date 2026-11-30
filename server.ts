@@ -10,6 +10,11 @@ import { getMessages } from "./src/i18n";
 import { localizeIntegrationDetail } from "./src/i18n/pt";
 import { probeOptionalIntegrations, type BbRuntimeProbe } from "./src/adapters";
 import {
+  AttentionItemSchema, AttentionKindSchema, AttentionOptionSchema, AttentionSeveritySchema,
+  AttentionStatusSchema, AttentionSummarySchema, CrewAttentionItemSchema, resolveAttentionItem, summarizeAttention,
+  sanitizeAttentionText, upsertAttentionItem, type AttentionItem, type CrewAttentionItem,
+} from "./src/attention";
+import {
   assignWave, catalogModelSchema, DEFAULT_MODELS, DEFAULT_ROLE_GUIDE, DEFAULT_TEAM_TEMPLATES,
   getEffectiveRolePolicy, localeSchema, mergeDynamicModels, parsePlanContract, planContractSchema,
   profileIdSchema, roleGuideEntrySchema, summarizeTriageTelemetry, teamTemplateSchema,
@@ -102,6 +107,7 @@ export const rpcContract = defineRpcContract({
       guardMode: GuardModeSchema,
       guardSummary: guardSummarySchema,
       triageTelemetry: telemetrySchema,
+      attentionSummary: AttentionSummarySchema,
       alerts: z.array(alertSchema).max(20),
     }),
   },
@@ -187,9 +193,50 @@ export const rpcContract = defineRpcContract({
     }),
   },
   guard_clear_audit: { input: z.null(), output: cleared },
+  attention_list: {
+    input: z.object({ status: z.enum(["open", "resolved", "dismissed", "all"]).optional() }).nullable(),
+    output: z.object({
+      items: z.array(AttentionItemSchema), crewItems: z.array(CrewAttentionItemSchema), summary: AttentionSummarySchema,
+    }),
+  },
+  attention_add: {
+    input: z.object({
+      kind: AttentionKindSchema,
+      severity: AttentionSeveritySchema.optional(),
+      title: z.string().trim().min(1).max(160),
+      detail: z.string().max(1500).optional(),
+      taskKey: z.string().trim().max(40).nullable().optional(),
+      scope: z.string().trim().max(120).nullable().optional(),
+      evidence: z.string().trim().max(240).nullable().optional(),
+      blocksScope: z.string().trim().max(240).nullable().optional(),
+      options: z.array(AttentionOptionSchema).max(6).optional(),
+      dedupeKey: z.string().trim().max(120).nullable().optional(),
+      source: z.enum(["cli", "ui", "agent", "wave"]).optional(),
+    }),
+    output: z.object({ item: AttentionItemSchema, deduplicated: z.boolean(), summary: AttentionSummarySchema }),
+  },
+  attention_resolve: {
+    input: z.object({
+      id: z.string().min(1), status: AttentionStatusSchema,
+      selectedOption: z.string().trim().max(24).nullable().optional(),
+      resolutionNote: z.string().max(1000).nullable().optional(),
+    }),
+    output: z.object({ item: AttentionItemSchema, summary: AttentionSummarySchema }),
+  },
+  attention_clear_resolved: {
+    input: z.null(),
+    output: z.object({ removed: z.number().int().nonnegative(), summary: AttentionSummarySchema }),
+  },
 });
 
 type RpcInput<K extends keyof typeof rpcContract> = z.input<(typeof rpcContract)[K]["input"]>;
+
+function compareAttention(a: AttentionItem, b: AttentionItem) {
+  const severity = AttentionSeveritySchema.options;
+  return Number(b.status === "open") - Number(a.status === "open")
+    || severity.indexOf(a.severity) - severity.indexOf(b.severity)
+    || Date.parse(b.updatedAt) - Date.parse(a.updatedAt);
+}
 
 function parsePlanInput(content: string) {
   try {
@@ -224,6 +271,44 @@ const modelRowSchema = z.object({
 const providerRowSchema = z.object({
   id: z.string().min(1), available: z.boolean().optional(), models: z.array(z.unknown()).optional(),
 });
+const projectRowSchema = z.object({ id: z.string().min(1) });
+const crewRowSchema = z.object({
+  name: z.string().min(1), summary: z.string().catch(""),
+  escalated: z.array(z.unknown()).catch([]), members: z.array(z.unknown()).catch([]),
+});
+const escalatedRowSchema = z.object({
+  id: z.string().min(1), title: z.string().min(1), owner: z.string().catch(""),
+});
+const crewMemberRowSchema = z.object({
+  key: z.string().min(1), activity: z.string().catch(""), needsYou: z.array(z.string()).min(1),
+});
+
+function* crewAttentionFromOverview(projectId: string, overview: unknown): Iterable<CrewAttentionItem> {
+  for (const row of rows(overview, "crews")) {
+    const { data: crew } = crewRowSchema.safeParse(row);
+    if (!crew) continue;
+    for (const entry of crew.escalated) {
+      const { data: item } = escalatedRowSchema.safeParse(entry);
+      if (!item) continue;
+      yield {
+        id: `crew-esc-${projectId}-${item.id}`, crew: crew.name, member: item.owner || crew.name,
+        projectId, kind: "escalated", threadId: null,
+        title: sanitizeAttentionText(item.title, 240),
+        detail: sanitizeAttentionText(`Escalated item in crew ${crew.name}`, 800),
+      };
+    }
+    for (const entry of crew.members) {
+      const { data: member } = crewMemberRowSchema.safeParse(entry);
+      if (!member) continue;
+      yield {
+        id: `crew-q-${projectId}-${crew.name}-${member.key}`, crew: crew.name, member: member.key,
+        projectId, kind: "question", threadId: null,
+        title: sanitizeAttentionText(`${member.key}@${crew.name}: ${member.needsYou.join(", ")}`, 240),
+        detail: sanitizeAttentionText(crew.summary || member.activity || "Waiting for human input", 800),
+      };
+    }
+  }
+}
 
 function normalizeModels(entries: unknown[], providerId?: string) {
   return entries.flatMap((entry) => {
@@ -268,6 +353,36 @@ export function createBbRuntimeProbe(bb: BbPluginApi): BbRuntimeProbe {
           const parsed = installedPluginSchema.safeParse(row);
           return parsed.success ? [parsed.data] : [];
         });
+    },
+    async readCrewAttention() {
+      try {
+        const sdk = readSdk();
+        if (!sdk) return [];
+        const projects = rows(await sdk.projects.list(), "projects").slice(0, 20);
+        const overviews = await Promise.all(projects.map(async (row) => {
+          const { data: project } = projectRowSchema.safeParse(row);
+          if (!project) return [];
+          try {
+            const overview = await sdk.plugins.callRpc({
+              pluginId: "crew", method: "projectOverview", input: { projectId: project.id }, outputSchema: z.unknown(),
+            });
+            return crewAttentionFromOverview(project.id, overview);
+          } catch {
+            return [];
+          }
+        }));
+        const items = new Map<string, CrewAttentionItem>();
+        for (const overview of overviews) {
+          for (const item of overview) {
+            if (items.has(item.id)) continue;
+            items.set(item.id, item);
+            if (items.size === 50) return [...items.values()];
+          }
+        }
+        return [...items.values()];
+      } catch {
+        return [];
+      }
     },
     async callPluginRpc<T>(pluginId: string, method: string, input: unknown = null): Promise<T> {
       const sdk = readSdk();
@@ -346,6 +461,14 @@ export function createHarnessService({
     return { ...state, catalog: mergeDynamicModels(DEFAULT_MODELS, state.models) };
   }
 
+  async function readCrewItems() {
+    if (!probe.readCrewAttention) return [];
+    const { crewAttention } = await probeOptionalIntegrations({
+      listPlugins: () => probe.listPlugins(), readCrewAttention: probe.readCrewAttention.bind(probe),
+    });
+    return crewAttention;
+  }
+
   function availableOverrides(team: HarnessTeam, models: typeof DEFAULT_MODELS) {
     const ids = new Set(models.map(({ id }) => id));
     return roleOverridesSchema.parse(Object.fromEntries(
@@ -379,9 +502,9 @@ export function createHarnessService({
 
   const handlers = {
     async get_overview(_input: null) {
-      const [{ mode, integrations: runtimeIntegrations, capacity, catalog }, locale, team, config, events, records] =
+      const [{ mode, integrations: runtimeIntegrations, capacity, catalog, crewAttention }, locale, team, config, events, records, attentionItems] =
         await Promise.all([runtime(), store.getLocale(defaultLocale), store.getTeam(), store.getGuardConfig(),
-          store.getGuardAudit(), store.getTriageRecords()]);
+          store.getGuardAudit(), store.getTriageRecords(), store.getAttentionItems()]);
       const { alertTitles, vetoReasons: vetoLabels } = getMessages(locale).overview;
       const integrations = runtimeIntegrations.map((integration) => ({
         ...integration, detail: localizeIntegrationDetail(integration.detail, locale),
@@ -408,7 +531,8 @@ export function createHarnessService({
       return {
         locale, mode, integrations, poolCapacity: capacity, modelsCount: catalog.length,
         activeTemplateId: team.activeTemplateId, guardMode: config.mode, guardSummary: summarizeGuardEvents(events),
-        triageTelemetry, alerts: alerts.reverse().sort((a, b) => Date.parse(b.timestamp) - Date.parse(a.timestamp)).slice(0, 20),
+        triageTelemetry, attentionSummary: summarizeAttention(attentionItems, crewAttention),
+        alerts: alerts.reverse().sort((a, b) => Date.parse(b.timestamp) - Date.parse(a.timestamp)).slice(0, 20),
       };
     },
     async set_locale(input: RpcInput<"set_locale">) {
@@ -515,6 +639,44 @@ export function createHarnessService({
         return { cleared: true as const };
       });
     },
+    async attention_list(input: RpcInput<"attention_list">) {
+      const status = rpcContract.attention_list.input.parse(input)?.status;
+      const [allItems, crewItems] = await Promise.all([store.getAttentionItems(), readCrewItems()]);
+      const items = status && status !== "all" ? allItems.filter((item) => item.status === status) : allItems;
+      return { items: items.sort(compareAttention), crewItems, summary: summarizeAttention(allItems, crewItems) };
+    },
+    async attention_add(input: RpcInput<"attention_add">) {
+      const { severity, source, ...fields } = rpcContract.attention_add.input.parse(input);
+      const { item, deduplicated, items } = await mutate(async () => {
+        const result = upsertAttentionItem(await store.getAttentionItems(), {
+          ...fields, severity: severity ?? (fields.kind === "finding" ? "medium" : "high"), source: source ?? "ui",
+        });
+        return { ...result, items: await store.setAttentionItems(result.items) };
+      });
+      return { item, deduplicated, summary: summarizeAttention(items, await readCrewItems()) };
+    },
+    async attention_resolve(input: RpcInput<"attention_resolve">) {
+      const resolution = rpcContract.attention_resolve.input.parse(input);
+      const { id, selectedOption } = resolution;
+      const { item, items } = await mutate(async () => {
+        const result = resolveAttentionItem(await store.getAttentionItems(), resolution);
+        if (!result.item) throw new Error(`No attention item with id ${id}`);
+        const { options } = result.item;
+        if (selectedOption != null && options.length && !options.some(({ key }) => key === selectedOption)) {
+          throw new Error("Invalid selectedOption: choose one of the attention item's option keys.");
+        }
+        return { item: result.item, items: await store.setAttentionItems(result.items) };
+      });
+      return { item, summary: summarizeAttention(items, await readCrewItems()) };
+    },
+    async attention_clear_resolved(_input: null) {
+      const { removed, items } = await mutate(async () => {
+        const existing = await store.getAttentionItems();
+        const openItems = existing.filter(({ status }) => status === "open");
+        return { removed: existing.length - openItems.length, items: await store.setAttentionItems(openItems) };
+      });
+      return { removed, summary: summarizeAttention(items, await readCrewItems()) };
+    },
   };
 
   async function diagnostics() {
@@ -545,7 +707,7 @@ export default async function plugin(bb: BbPluginApi) {
   const pluginDir = fileURLToPath(entryDir.pathname.endsWith("/dist/") ? new URL("..", entryDir) : entryDir);
   bb.cli.register({
     name: "harness",
-    summary: "Inspect workflow health, triage requests, plan waves, list teams and skills, and evaluate guard rules",
+    summary: "Inspect workflow health, manage attention, triage requests, plan waves, list teams and skills, and evaluate guard rules",
     commands: harnessCliCommands,
     rendersHelp: true,
     run: (argv, { cwd }) => runHarnessCli(argv, { service, cwd, pluginDir }),

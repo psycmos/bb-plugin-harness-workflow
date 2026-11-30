@@ -5,6 +5,7 @@ import { fileURLToPath } from "node:url";
 import { parseArgs } from "node:util";
 import { parse } from "yaml";
 import { z } from "zod";
+import { AttentionKindSchema, AttentionSeveritySchema, type AttentionItem, type AttentionOption } from "../attention";
 import { profileIdSchema } from "../engine";
 import { GuardModeSchema } from "../guard";
 import type { createHarnessService } from "../../server";
@@ -15,7 +16,8 @@ export const MAX_PLAN_SIZE = 256_000;
 export interface HarnessCliDeps {
   service: Pick<Service,
     "get_overview" | "decisor_triage" | "plan_validate" | "plan_assign" | "team_get" |
-    "guard_get" | "guard_update_config" | "checkGuard" | "diagnostics">;
+    "guard_get" | "guard_update_config" | "checkGuard" | "diagnostics" |
+    "attention_list" | "attention_add" | "attention_resolve" | "attention_clear_resolved">;
   fs?: {
     readFile?(path: string, encoding: "utf8"): Promise<string>;
     readdir?(path: string): Promise<string[]>;
@@ -35,6 +37,13 @@ const commands = [
   { name: "guard status", summary: "Show guard mode, packs and audit totals", usage: "bb harness guard status [--json]" },
   { name: "guard mode", summary: "Set guard mode", usage: "bb harness guard mode <advisory|enforce> [--confirm] [--json]" },
   { name: "guard check", summary: "Evaluate and audit a command without executing it", usage: 'bb harness guard check "<command>" [--json]' },
+  { name: "attention list", summary: "List open attention and the read-only Crew mirror. Use --status to include closed items", usage: "bb harness attention list [--status open|resolved|dismissed|all] [--json]" },
+  {
+    name: "attention add", summary: "Raise a decision, finding or blocker",
+    usage: 'bb harness attention add --kind <decision|finding|blocker> --title "<title>" [--severity critical|high|medium|info] [--detail "<text>"] [--task <KEY>] [--scope "<area>"] [--evidence "<file:line>"] [--blocks "<waiting scope>"] [--option "<key:label>" ...] [--dedupe "<key>"] [--source cli|agent|wave] [--json]',
+  },
+  { name: "attention resolve", summary: "Resolve, dismiss or reopen an attention item", usage: 'bb harness attention resolve <id> [--option "<key>"] [--note "<text>"] [--dismiss] [--reopen] [--json]' },
+  { name: "attention clear", summary: "Clear resolved and dismissed attention items", usage: "bb harness attention clear [--json]" },
   { name: "skills list", summary: "List packaged skills", usage: "bb harness skills list [--json]" },
   { name: "doctor", summary: "Diagnose plugin and integration health", usage: "bb harness doctor [--json]" },
 ];
@@ -53,6 +62,8 @@ export const harnessCliCommands = [...cliMetadata.values()];
 const help = ["Usage:", ...commands.map(({ usage, summary }) => `  ${usage}\n    ${summary}`)].join("\n");
 const skillSchema = z.object({ name: z.string().min(1), description: z.string().min(1) });
 const versionSchema = z.object({ version: z.string().min(1) });
+const attentionListStatusSchema = z.enum(["open", "resolved", "dismissed", "all"]);
+const attentionSourceSchema = z.enum(["cli", "agent", "wave"]);
 const optionDefinitions = {
   json: { type: "boolean" },
   help: { type: "boolean", short: "h" },
@@ -60,6 +71,21 @@ const optionDefinitions = {
   wave: { type: "string" },
   profile: { type: "string" },
   confirm: { type: "boolean" },
+  status: { type: "string" },
+  kind: { type: "string" },
+  title: { type: "string" },
+  severity: { type: "string" },
+  detail: { type: "string" },
+  task: { type: "string" },
+  scope: { type: "string" },
+  evidence: { type: "string" },
+  blocks: { type: "string" },
+  option: { type: "string", multiple: true },
+  dedupe: { type: "string" },
+  source: { type: "string" },
+  note: { type: "string" },
+  dismiss: { type: "boolean" },
+  reopen: { type: "boolean" },
 } as const;
 
 async function listSkills(io: Required<Pick<NonNullable<HarnessCliDeps["fs"]>, "readFile" | "readdir">>, pluginDir: string) {
@@ -143,6 +169,23 @@ function formatIntegrations(integrations: Awaited<ReturnType<Service["get_overvi
   return integrations.map(({ id, status, detail }) => `  ${id}: ${status} — ${detail}`).join("\n");
 }
 
+function parseAttentionOption(value: string, index: number): AttentionOption {
+  const colon = value.indexOf(":");
+  const key = colon === -1 ? String.fromCharCode(97 + index) : value.slice(0, colon).trim();
+  const label = value.slice(colon + 1).trim();
+  const starred = key.endsWith("*");
+  const recommended = starred || /\((Recommended|Recomendada)\)|^Recommended:/i.test(label);
+  return { key: starred ? key.slice(0, -1) : key, label, ...(recommended ? { recommended } : {}) };
+}
+
+function formatAttentionItem({ id, title, status, kind, severity, detail, options }: AttentionItem) {
+  return [
+    `  ${id} [${status}, ${severity}, ${kind}] ${title}`,
+    ...(detail ? [`    ${detail}`] : []),
+    ...options.map(({ key, label, recommended }) => `    ${key}${recommended ? "*" : ""}: ${label}`),
+  ];
+}
+
 export async function runHarnessCli(
   argv: string[], { service, fs: fileSystem, cwd, pluginDir = fileURLToPath(new URL("../../", import.meta.url)) }: HarnessCliDeps,
 ): Promise<{ exitCode: number; stdout?: string; stderr?: string }> {
@@ -163,14 +206,14 @@ export async function runHarnessCli(
     const { values, positionals } = parseArgs({ args: argv, options: optionDefinitions, allowPositionals: true });
     const [command, ...args] = positionals;
     if (values.help || command === undefined || command === "help") return reply({ help }, help);
-    const group = command === "plan" || command === "guard" || command === "skills";
+    const group = ["plan", "guard", "skills", "attention"].includes(command);
     const verb = group ? `${command} ${args.shift() ?? ""}` : command;
     const spec = commands.find(({ name }) => name === verb);
     if (!spec) return fail(`Unknown command: ${verb}. Run bb harness help.`);
     for (const flag of Object.keys(values)) {
       if (!spec.usage.includes(`--${flag}`)) return fail(`Unexpected option --${flag}. Usage: ${spec.usage}`);
     }
-    const takesArgument = ["triage", "plan validate", "plan assign", "guard mode", "guard check"].includes(verb);
+    const takesArgument = ["triage", "plan validate", "plan assign", "guard mode", "guard check", "attention resolve"].includes(verb);
     if (args.length !== Number(takesArgument)) return fail(`Usage: ${spec.usage}`);
 
     switch (verb) {
@@ -240,6 +283,41 @@ export async function runHarnessCli(
           `${decision.action} (${decision.mode}): ${decision.commandPreview}`,
           ...decision.matches.map(({ title, remediation }) => `  ${title.en} — ${remediation.en}`),
         ].join("\n"), decision.action === "block" ? 2 : 0);
+      }
+      case "attention list": {
+        const status = attentionListStatusSchema.parse(values.status ?? "open");
+        const result = await service.attention_list({ status });
+        const { items, crewItems, summary } = result;
+        return reply(result, [
+          `Attention: ${summary.open} open, ${summary.resolved} resolved, ${summary.dismissed} dismissed, ${summary.crewPending} Crew pending`,
+          ...items.flatMap(formatAttentionItem),
+          ...crewItems.map(({ id, crew, kind, title, detail }) => `  ${id} [Crew ${crew}, ${kind}] ${title}\n    ${detail}`),
+        ].join("\n"));
+      }
+      case "attention add": {
+        if (!values.kind || !values.title?.trim()) return fail("Attention add requires --kind and --title.");
+        const result = await service.attention_add({
+          kind: AttentionKindSchema.parse(values.kind), title: values.title,
+          severity: AttentionSeveritySchema.optional().parse(values.severity), detail: values.detail,
+          taskKey: values.task, scope: values.scope, evidence: values.evidence, blocksScope: values.blocks,
+          options: values.option?.map(parseAttentionOption), dedupeKey: values.dedupe,
+          source: attentionSourceSchema.parse(values.source ?? "cli"),
+        });
+        const { item, deduplicated } = result;
+        return reply(result, `${deduplicated ? "Updated" : "Added"} ${item.id}: ${item.title}`);
+      }
+      case "attention resolve": {
+        if (values.dismiss && values.reopen) return fail("Cannot use --dismiss and --reopen together.");
+        if (values.option && values.option.length > 1) return fail("Attention resolve accepts only one --option.");
+        const status = values.dismiss ? "dismissed" : values.reopen ? "open" : "resolved";
+        const result = await service.attention_resolve({
+          id: args[0], status, selectedOption: values.option?.[0], resolutionNote: values.note,
+        });
+        return reply(result, `${result.item.id} is ${result.item.status}: ${result.item.title}`);
+      }
+      case "attention clear": {
+        const result = await service.attention_clear_resolved(null);
+        return reply(result, `Removed ${result.removed} closed attention item(s).`);
       }
       case "skills list": {
         const skills = await listSkills(io, pluginDir);
