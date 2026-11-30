@@ -1,4 +1,5 @@
 import { z } from "zod";
+import { AttentionItemSchema, HISTORY_LIMIT, sanitizeAttentionItem, type AttentionItem } from "../attention";
 import { DEFAULT_TEAM_TEMPLATES, localeSchema, roleIdSchema, triageRecordSchema } from "../engine";
 import {
   DEFAULT_GUARD_CONFIG, GuardAuditEventSchema, GuardConfigSchema,
@@ -11,7 +12,7 @@ export interface KvLike {
 }
 
 export const HARNESS_CHANGED_CHANNEL = "harness-changed";
-export const HISTORY_LIMIT = 200;
+export { HISTORY_LIMIT };
 // The SDK also caps each stored JSON value at 256 KiB.
 const KV_VALUE_LIMIT = 256 * 1024;
 
@@ -46,21 +47,39 @@ const auditEventSchema = GuardAuditEventSchema.extend({
   commandPreview: z.string().transform(sanitizeCommandPreview),
 });
 
-function history<T>(value: unknown, schema: z.ZodType<T>, limit = HISTORY_LIMIT): T[] {
+const storedAttentionItemSchema = AttentionItemSchema.transform(sanitizeAttentionItem);
+const isOpenAttention = (value: unknown) =>
+  value !== null && typeof value === "object" && "status" in value && value.status === "open";
+
+function history<T>(
+  value: unknown, schema: z.ZodType<T>, limit = HISTORY_LIMIT, prefer?: (value: unknown) => boolean,
+): T[] {
   if (!Array.isArray(value)) return [];
-  const newest: T[] = [];
+  // Pack preferred records first, newest first within each group.
+  const order = prefer && [...value.keys()].reverse().sort(
+    (a, b) => Number(prefer(value[b])) - Number(prefer(value[a])),
+  );
+  const selected: Array<{ index: number; data: T }> = [];
   let bytes = 2; // Array brackets
-  for (let i = value.length - 1; i >= 0 && newest.length < limit; i--) {
-    const parsed = schema.safeParse(value[i]);
+  for (let i = 0; i < value.length && selected.length < limit; i++) {
+    const index = order ? order[i] : value.length - 1 - i;
+    const parsed = schema.safeParse(value[index]);
     if (!parsed.success) continue;
-    bytes += Buffer.byteLength(JSON.stringify(parsed.data)) + Number(newest.length > 0);
-    if (bytes > KV_VALUE_LIMIT) break;
-    newest.push(parsed.data);
+    const itemBytes = Buffer.byteLength(JSON.stringify(parsed.data)) + Number(selected.length > 0);
+    if (bytes + itemBytes > KV_VALUE_LIMIT) {
+      if (prefer) continue;
+      break;
+    }
+    bytes += itemBytes;
+    selected.push({ index, data: parsed.data });
   }
-  return newest.reverse();
+  if (order) selected.sort((a, b) => a.index - b.index);
+  else selected.reverse();
+  return selected.map(({ data }) => data);
 }
 
 interface StoredValues {
+  "harness:attention": AttentionItem[];
   "harness:locale": z.infer<typeof localeSchema>;
   "harness:team": HarnessTeam;
   "harness:guard:config": z.infer<typeof guardConfigSchema>;
@@ -78,6 +97,12 @@ export function createHarnessStore(kv: KvLike, onChanged?: (topic: string) => vo
   }
 
   return {
+    async getAttentionItems() {
+      return history(await kv.get("harness:attention"), storedAttentionItemSchema, HISTORY_LIMIT, isOpenAttention);
+    },
+    setAttentionItems(items: AttentionItem[]) {
+      return write("harness:attention", "attention", history(items, storedAttentionItemSchema, HISTORY_LIMIT, isOpenAttention));
+    },
     async getLocale(fallback: z.infer<typeof localeSchema> = "en") {
       return localeSchema.safeParse(await kv.get("harness:locale")).data ?? fallback;
     },

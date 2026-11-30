@@ -1,3 +1,7 @@
+import type { CrewAttentionItem } from "../attention";
+
+export type { CrewAttentionItem } from "../attention";
+
 export interface InstalledPluginEntry {
   id: string;
   version?: string;
@@ -15,6 +19,7 @@ export interface DiscoveredProviderModel {
 export interface BbRuntimeProbe {
   listPlugins: () => Promise<InstalledPluginEntry[]>;
   callPluginRpc?: <T = unknown>(pluginId: string, method: string, input?: unknown) => Promise<T>;
+  readCrewAttention?: () => Promise<CrewAttentionItem[]>;
   readPoolSummaryCli?: (pluginId: string) => Promise<unknown>;
   listProviderModels?: () => Promise<DiscoveredProviderModel[]>;
 }
