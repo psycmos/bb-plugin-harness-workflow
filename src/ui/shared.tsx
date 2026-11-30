@@ -22,6 +22,15 @@ import type {
   GuardSeverity,
 } from "../guard/index";
 import type { IntegrationHealth, PoolCapacitySnapshot } from "../adapters/index";
+import type {
+  AttentionItem,
+  AttentionKind,
+  AttentionOption,
+  AttentionSeverity,
+  AttentionStatus,
+  AttentionSummary,
+  CrewAttentionItem,
+} from "../attention/types";
 import { getMessages, type Locale, type Messages } from "../i18n/index";
 export type { Locale, Messages } from "../i18n/index";
 export type { RoleGuideEntry, TriageRecord } from "../engine/index";
@@ -85,6 +94,31 @@ export interface OverviewResult {
   guardSummary: GuardEventSummary;
   triageTelemetry: TriageTelemetrySummary;
   alerts: HarnessAlert[];
+  attentionSummary?: AttentionSummary;
+}
+export interface AttentionListResult {
+  items: AttentionItem[];
+  crewItems: CrewAttentionItem[];
+  summary: AttentionSummary;
+}
+export interface AttentionAddInput {
+  kind: AttentionKind;
+  severity?: AttentionSeverity;
+  title: string;
+  detail?: string;
+  taskKey?: string | null;
+  scope?: string | null;
+  evidence?: string | null;
+  blocksScope?: string | null;
+  options?: AttentionOption[];
+  dedupeKey?: string | null;
+  source?: "cli" | "ui" | "agent" | "wave";
+}
+export interface AttentionResolveInput {
+  id: string;
+  status: AttentionStatus;
+  selectedOption?: string | null;
+  resolutionNote?: string | null;
 }
 export interface TeamResult {
   activeTemplateId: string;
@@ -148,6 +182,10 @@ export type HarnessRpcContract = {
   readonly guard_update_config: Method<GuardUpdateInput, { config: GuardConfig }>;
   readonly guard_dry_run: Method<{ command: string; recordAudit?: boolean }, DryRunResult>;
   readonly guard_clear_audit: Method<null, { cleared: boolean }>;
+  readonly attention_list: Method<{ status?: "open" | "resolved" | "dismissed" | "all" } | null, AttentionListResult>;
+  readonly attention_add: Method<AttentionAddInput, { item: AttentionItem; deduplicated: boolean; summary: AttentionSummary }>;
+  readonly attention_resolve: Method<AttentionResolveInput, { item: AttentionItem; summary: AttentionSummary }>;
+  readonly attention_clear_resolved: Method<null, { removed: number; summary: AttentionSummary }>;
 };
 
 export function useHarnessRpc() {
@@ -190,6 +228,8 @@ export interface HarnessContextValue {
   decisor: DecisorListResult | null;
   guard: GuardResult | null;
   guardStatus: "loading" | "ready" | "error";
+  attention: AttentionListResult | null;
+  attentionError: string | null;
   error: string | null;
   refresh: () => void;
   setLocale: (locale: Locale) => Promise<void>;
@@ -197,6 +237,7 @@ export interface HarnessContextValue {
   setTeam: (value: TeamResult) => void;
   setDecisor: (value: DecisorListResult) => void;
   setGuard: Dispatch<SetStateAction<GuardResult | null>>;
+  setAttention: Dispatch<SetStateAction<AttentionListResult | null>>;
   report: (cause: unknown) => void;
 }
 
@@ -210,6 +251,8 @@ export function HarnessProvider({ children }: { children: ReactNode }) {
   const [decisor, setDecisor] = useState<DecisorListResult | null>(null);
   const [guard, setGuard] = useState<GuardResult | null>(null);
   const [guardStatus, setGuardStatus] = useState<HarnessContextValue["guardStatus"]>("loading");
+  const [attention, setAttention] = useState<AttentionListResult | null>(null);
+  const [attentionError, setAttentionError] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [tick, setTick] = useState(0);
 
@@ -233,6 +276,15 @@ export function HarnessProvider({ children }: { children: ReactNode }) {
       },
       () => { if (active) setGuardStatus("error"); },
     );
+    // Isolated on purpose: a failing attention_list must never break the other tabs.
+    rpc.call("attention_list", null).then(
+      (value) => {
+        if (!active) return;
+        setAttention(value);
+        setAttentionError(null);
+      },
+      (cause) => { if (active) setAttentionError(errorMessage(cause)); },
+    );
     return () => { active = false; };
   }, [rpc, tick]);
 
@@ -252,9 +304,9 @@ export function HarnessProvider({ children }: { children: ReactNode }) {
   const report = useCallback((cause: unknown) => setError(errorMessage(cause)), []);
 
   const value = useMemo<HarnessContextValue>(() => ({
-    rpc, locale, m: getMessages(locale), overview, team, decisor, guard, guardStatus, error,
-    refresh, setLocale, setOverview, setTeam, setDecisor, setGuard, report,
-  }), [rpc, locale, overview, team, decisor, guard, guardStatus, error, refresh, setLocale, report]);
+    rpc, locale, m: getMessages(locale), overview, team, decisor, guard, guardStatus, attention, attentionError, error,
+    refresh, setLocale, setOverview, setTeam, setDecisor, setGuard, setAttention, report,
+  }), [rpc, locale, overview, team, decisor, guard, guardStatus, attention, attentionError, error, refresh, setLocale, report]);
 
   return <HarnessContext.Provider value={value}>{children}</HarnessContext.Provider>;
 }
@@ -264,6 +316,16 @@ export function useHarness(): HarnessContextValue {
   if (value === null) throw new Error("useHarness must be used inside HarnessProvider");
   return value;
 }
+
+const EMPTY_ATTENTION_SUMMARY: AttentionSummary = {
+  total: 0, open: 0, resolved: 0, dismissed: 0, openDecisions: 0, openFindings: 0, openBlockers: 0, crewPending: 0,
+};
+/** Freshest attention summary: the inbox list (updated on every local mutation) wins over the overview snapshot. */
+export function useAttentionSummary(): AttentionSummary {
+  const { attention, overview } = useHarness();
+  return attention?.summary ?? overview?.attentionSummary ?? EMPTY_ATTENTION_SUMMARY;
+}
+export const pendingAttentionCount = (summary: AttentionSummary) => summary.open + summary.crewPending;
 
 export function useT(locale: Locale) {
   return useCallback((en: string, pt: string) => (locale === "pt" ? pt : en), [locale]);
