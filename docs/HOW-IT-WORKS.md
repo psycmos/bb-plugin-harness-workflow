@@ -38,7 +38,7 @@ planContract:
           verifyCmd: npm test -- tests/parser.test.ts
 ```
 
-Use `bb harness plan validate` before `bb harness plan assign`. Check runtime capacity, then dispatch each task in a separate worktree. Verify the delivered diff against `ownedPaths` and rerun the checks on the integrated result.
+Use `bb harness plan validate` before `bb harness plan assign`. Use `--exclude-provider` to omit providers for the wave. Check runtime capacity, then prepare a dispatch. Verify the delivered diff against `ownedPaths` and rerun the checks on the integrated result.
 
 ## Model selection and independent review
 
@@ -65,9 +65,23 @@ The decider uses EN/PT request cues to recommend `direct`, `short_sequence`, `wa
 
 Read-only requests suppress built-in vetoes when they do not disclose credentials. Custom keywords can suspend a read-only request.
 
+## Context Watchdog
+
+The default thresholds are 150,000 tokens or 50% for a soft alert and 300,000 tokens or 75% for a hard alert. Either threshold at a level is enough to trigger it. Progressive policy blocks new waves at the hard limit. Strict blocks new waves at either limit. Advisory warns at both levels. Review, rework and cleanup can continue with a warning.
+
+Use `bb harness watchdog status`, `bb harness watchdog config` and `bb harness watchdog check`. The check uses the calling thread's latest snapshot when available. Supply `--thread` to choose another snapshot or set `--used-tokens` and `--window` to use explicit metrics. A block exits with status 2. The monitor receives context updates on hosts with SDK event subscriptions. Integrations can also report observations via `watchdog_report_context`.
+
+## Unified Dispatch and Compliance Auditor
+
+`bb harness dispatch dispatch.json` prepares a JSON manifest. It checks the Watchdog, owner approval for shadow triage vetoes and the owned paths of code units. It applies live model discovery, pool usage and eligible role overrides. Use repeatable `--exclude-provider a,b` to add to the exclusions in the manifest. Inspect prepared assignments and lot-review warnings before execution. A blocked dispatch exits with status 2.
+
+With `--execute`, code units default to separate worktrees and read-only and artifact units default to personal workspaces. A unit can select an existing workspace. The plugin writes each generated prompt to a temporary file and records each confirmed child ID as it comes back from BB. Partial failures return the confirmed IDs and per-unit errors. Retrying the same prepared dispatch while its receipt is retained resumes units without a confirmed ID. A CLI timeout or invalid response can leave a child whose ID was never confirmed. Check the BB thread list before retrying that unit.
+
+`bb harness compliance status` shows dispatch receipts, context exceptions, untracked children reported to the auditor, and pending blind reviews. Use `bb harness compliance review` to register a verdict. Only `PASS` from a different lab closes a pending review. `REWORK` and `CHURN` keep it open. Configured context overrides applied by dispatch always generate an audit finding and an Attention item. Local storage retains up to 100 dispatch receipts and 200 findings within the BB KV value limit.
+
 ## Command Guard
 
-The dry-run checker evaluates command text without executing it. In `advisory`, matches warn. After explicit opt-in, `enforce` blocks high and critical matches on guarded paths and warns on medium matches. Five packs are enabled by default.
+The dry-run checker evaluates command text without executing it. In `advisory`, matches warn. After explicit opt-in, `enforce` blocks high and critical matches on guarded paths and warns on medium matches. Six packs are enabled by default.
 
 | Pack | Examples of guarded effects |
 | --- | --- |
@@ -76,6 +90,7 @@ The dry-run checker evaluates command text without executing it. In `advisory`, 
 | `secrets-exfiltration` | Reading credentials or piping secrets to a remote destination |
 | `database-irreversible` | Destructive or unbounded data changes |
 | `plugin-runtime-safety` | Piping remote content into a shell or setting recursive world-writable permissions |
+| `harness-discipline` | Direct thread dispatch that bypasses the workflow |
 
 Warn and block events keep a bounded preview. The sanitizer masks recognized credentials in headers, assignments, arguments, URLs and known token formats, then truncates the preview.
 

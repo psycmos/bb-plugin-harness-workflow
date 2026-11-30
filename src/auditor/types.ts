@@ -2,7 +2,7 @@ import { z } from "zod";
 import { ContextOperationKindSchema } from "../watchdog/types.js";
 
 const requiredText = z.string().min(1);
-const reviewerLab = z.string().trim().min(1);
+const reviewerLab = z.string().trim().min(1).max(120);
 const ReviewVerdictSchema = z.enum(["PASS", "REWORK", "CHURN"]);
 
 export const DispatchReceiptUnitSchema = z.object({
@@ -39,7 +39,7 @@ export const DispatchReceiptSchema = z.object({
 });
 
 export const ComplianceFindingKindSchema = z.enum([
-  "context-soft", "context-hard", "context-override", "untracked-spawn", "missing-blind-review", "guard-bypass",
+  "context-soft", "context-hard", "context-override", "untracked-spawn", "missing-blind-review", "guard-bypass", "triage-approval",
 ]);
 
 const localizedText = z.object({ en: z.string(), pt: z.string() });

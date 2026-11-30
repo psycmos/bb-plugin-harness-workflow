@@ -19,7 +19,7 @@ function finding(input: ComplianceFindingInput): ComplianceFinding {
 }
 
 function needsBlindReview(unit: DispatchReceiptUnit): boolean {
-  return unit.requiresBlindReview && !unit.reviewCompleted;
+  return unit.spawnedThreadId !== null && unit.requiresBlindReview && !unit.reviewCompleted;
 }
 
 export function auditPendingReviews(receipts: readonly DispatchReceipt[]): ComplianceFinding[] {

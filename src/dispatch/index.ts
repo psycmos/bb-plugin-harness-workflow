@@ -112,10 +112,10 @@ export function buildSpawnArgv(spec: SpawnArgvSpec): string[] {
     spec.model,
     "--reasoning-level",
     spec.reasoningLevel,
-    "--parent-self",
-    "--json",
-    ...spec.workspace.spawnArgs,
   ];
+  if (spec.parentThreadId === undefined) argv.push("--parent-self");
+  else if (spec.parentThreadId !== null) argv.push("--parent-thread", spec.parentThreadId);
+  argv.push("--json", ...spec.workspace.spawnArgs);
   if (spec.provider === "codex" && spec.kind === "code") {
     argv.push("--permission-mode", "full");
   }
@@ -147,6 +147,7 @@ export function computeDispatchReceiptHash(payload: DispatchReceiptPayload): str
     taskKey: payload.taskKey,
     profile: payload.profile,
     excludedProviders: normalizeExcludedProviders(payload.excludedProviders),
+    executionScope: payload.executionScope,
     units: payload.units.map((unit) => ({
       id: unit.id,
       title: unit.title,
@@ -371,6 +372,12 @@ export function prepareDispatch(
     profile: manifest.profile,
     excludedProviders,
     units: staged.map((entry) => entry.receiptUnit),
+    executionScope: {
+      parentThreadId: deps.parentThreadId ?? null,
+      projectId: manifest.projectId ?? null,
+      promptHashes: staged.map(({ unit }) => createHash("sha256")
+        .update(JSON.stringify([unit.prompt?.trim() ?? "", unit.promptFile?.trim() ?? ""])).digest("hex")),
+    },
   });
   const receiptId = `dsp-${receiptHash.slice(0, 12)}`;
 
@@ -398,6 +405,7 @@ export function prepareDispatch(
       kind: unit.kind,
       projectId: manifest.projectId ?? null,
       promptFilePath,
+      parentThreadId: deps.parentThreadId,
     });
     return {
       id: unit.id,

@@ -1,4 +1,5 @@
 import { execFile } from "node:child_process";
+import { readFile } from "node:fs/promises";
 import { createFakePluginHost } from "@get-bb/plugin-sdk/testing";
 import { expect, it, vi } from "vitest";
 import plugin, { createBbRuntimeProbe, createHarnessService, rpcContract } from "../server";
@@ -341,6 +342,11 @@ it("assigns a dynamic worker override unless its pool usage excludes the model",
   await service.team_set_override({ role: "worker", modelId: mockModel.id });
   const chosen = await service.plan_assign({ content: plan });
   expect(chosen).toMatchObject({ ok: true, result: { assignments: [{ author: { modelId: mockModel.id } }] } });
+  const excluded = await service.plan_assign({ content: plan, excludeProviders: ["SAMPLE"] });
+  expect(excluded).toMatchObject({ ok: true, result: {
+    excludedProviders: ["sample"],
+    assignments: [{ author: { modelId: expect.not.stringContaining("sample/") } }],
+  } });
   usage = 100;
   const fallback = await service.plan_assign({ content: plan });
   expect(fallback).toMatchObject({ ok: true, result: { assignments: [{ warnings: [expect.stringContaining("ineligible")] }] } });
@@ -349,7 +355,7 @@ it("assigns a dynamic worker override unless its pool usage excludes the model",
 it("serves serializable rule metadata and applies pack updates", async () => {
   const { service } = setup();
   const before = await service.guard_get(null);
-  expect(before.packs).toHaveLength(5);
+  expect(before.packs).toHaveLength(6);
   for (const pack of before.packs) {
     expect(pack.ruleCount).toBe(pack.rules.length);
     for (const rule of pack.rules) expect(Object.keys(rule).sort()).toEqual(["description", "id", "remediation", "severity", "title"]);
@@ -587,7 +593,7 @@ it("returns an empty Crew mirror when the SDK is unbound, listing fails or Crew 
   }
 });
 
-it("registers 18 RPCs and one CLI with the SDK, honors defaults and broadcasts mutations", async () => {
+it("registers 29 RPCs and one CLI with the SDK, honors defaults and broadcasts mutations", async () => {
   const { bb, harness } = createFakePluginHost({ settings: { defaultLocale: "pt", defaultGuardMode: "enforce" } });
   const registerCli = vi.spyOn(bb.cli, "register");
   const onDispose = vi.spyOn(bb, "onDispose");
@@ -598,7 +604,7 @@ it("registers 18 RPCs and one CLI with the SDK, honors defaults and broadcasts m
       commands: expect.arrayContaining([expect.objectContaining({ name: "attention", usage: expect.stringContaining("bb harness attention clear") })]),
     }));
     expect(harness.registrations.rpcMethods).toEqual(Object.keys(rpcContract));
-    expect(harness.registrations.rpcMethods).toHaveLength(18);
+    expect(harness.registrations.rpcMethods).toHaveLength(29);
     expect(harness.registrations.settingsDescriptors).toEqual({
       defaultLocale: { type: "string", label: "Default language (en or pt)", default: "en" },
     });
@@ -858,7 +864,7 @@ it("recovers the write queue after a failed KV mutation", async () => {
   expect(notify).toHaveBeenCalledExactlyOnceWith("locale");
 });
 
-it("round-trips all 18 RPC outputs through the SDK's validation and JSON boundary", async () => {
+it("round-trips the original 18 RPC outputs through the SDK's validation and JSON boundary", async () => {
   const { bb, harness } = createFakePluginHost();
   await plugin(bb);
   try {
@@ -884,7 +890,7 @@ it("round-trips all 18 RPC outputs through the SDK's validation and JSON boundar
       ["attention_resolve", { id: item.id, status: "resolved", selectedOption: "a" }],
       ["attention_clear_resolved", null],
     ] as const;
-    expect([...harness.registrations.rpcMethods].sort()).toEqual([...calls.map(([name]) => name), "attention_add"].sort());
+    expect(harness.registrations.rpcMethods).toEqual(expect.arrayContaining([...calls.map(([name]) => name), "attention_add"]));
     for (const [method, args] of calls) {
       const result = await harness.callRpc(method, args);
       expect(rpcContract[method].output.safeParse(result).success, method).toBe(true);
@@ -908,4 +914,251 @@ it("reads provider models from providers.list when models is missing", async () 
     sdk: { providers: { list: async () => [{ id: "sample", models: [{ id: "new-model", displayName: "New model" }, null] }] } },
   } as unknown as Parameters<typeof plugin>[0];
   await expect(createBbRuntimeProbe(bb).listProviderModels?.()).resolves.toEqual([mockModel]);
+});
+
+it("tracks and deduplicates hard context reports, validates thresholds and checks the latest snapshot", async () => {
+  const { service, notify } = setup();
+  const threadId = "thread-orchestrator";
+  expect(await service.watchdog_check({ threadId })).toMatchObject({ action: "allow", level: "ok" });
+  const metrics = { threadId, usedTokens: 320_000, modelContextWindow: 500_000 };
+  await service.watchdog_report_context({ ...metrics, nextStep: "Review the handover" });
+  const report = await service.watchdog_report_context({ ...metrics, nextStep: "Review the handover" });
+  expect(report.evaluation).toMatchObject({ action: "block", level: "hard" });
+  expect(report.summary).toMatchObject({ trackedThreads: 1, hardAlerts: 1 });
+  expect(await service.watchdog_check({ threadId })).toMatchObject({ action: "block" });
+  expect(await service.watchdog_check({ threadId, operationKind: "cleanup" })).toMatchObject({ action: "warn" });
+  expect(await service.attention_list(null)).toMatchObject({
+    items: [{ dedupeKey: "watchdog:thread-orchestrator:hard", kind: "blocker", occurrences: 2,
+      detail: expect.stringContaining("Review the handover") }],
+  });
+  await expect(service.watchdog_update_config({ hardTokens: 100_000 })).rejects.toThrow("hardTokens");
+  await service.watchdog_update_config({ policy: "advisory" });
+  expect(await service.watchdog_get(null)).toMatchObject({ config: { policy: "advisory", hardTokens: 300_000 }, snapshots: [report.snapshot] });
+  expect(await service.watchdog_check({ threadId })).toMatchObject({ action: "warn" });
+  expect(notify).toHaveBeenCalledWith("watchdog");
+  expect(notify).toHaveBeenCalledWith("compliance");
+});
+
+const dispatchManifest = {
+  taskKey: "EX-42",
+  request: "Implement the report",
+  units: [
+    { id: "report", title: "Report", ownedPaths: ["src/report.ts"], prompt: "Implement the report." },
+    { id: "format", title: "Format", ownedPaths: ["src/format.ts"], prompt: "Implement formatting." },
+  ],
+};
+
+it("blocks dispatch against the latest context, audits overrides and preserves successful units on partial failure", async () => {
+  const { kv } = setup();
+  const promptFiles: string[] = [];
+  const spawnThread = vi.fn(async (argv: string[]) => {
+    expect(argv).toContain("--json");
+    expect(argv).toContain("--parent-thread");
+    const file = argv[argv.indexOf("--prompt-file") + 1];
+    promptFiles.push(file);
+    expect(await readFile(file, "utf8")).toContain("## Dispatch Receipt");
+    if (argv.some((arg) => arg.includes("format:")) && promptFiles.length === 2) throw new Error("spawn failed");
+    return JSON.stringify({ id: promptFiles.length === 1 ? "thread-report" : "thread-format" });
+  });
+  const service = createHarnessService({ store: createHarnessStore(kv), spawnThread });
+  const threadId = "thread-orchestrator";
+  await service.watchdog_report_context({ threadId, usedTokens: 330_000, modelContextWindow: 500_000 });
+  expect(await service.dispatch_execute({ manifest: dispatchManifest, threadId })).toMatchObject({
+    prepared: { ready: false, blockedBy: "context-budget" }, executed: false, spawned: [],
+  });
+  expect(spawnThread).not.toHaveBeenCalled();
+  const input = { manifest: { ...dispatchManifest, overrideContextLimit: "Finish current delivery" }, threadId };
+  const dry = await service.dispatch_execute({ ...input, dryRun: true });
+  expect(dry).toMatchObject({ prepared: { ready: true }, executed: false, spawned: [] });
+  expect(spawnThread).not.toHaveBeenCalled();
+  expect(await service.dispatch_list(null)).toMatchObject({ receipts: [{ executed: false }] });
+  const first = await service.dispatch_execute(input);
+  expect(first).toMatchObject({ executed: true, spawned: [{ unitId: "report", threadId: "thread-report" }], failures: [{ unitId: "format" }] });
+  const status = await service.compliance_status(null);
+  expect(status).toMatchObject({ summary: { overrideCount: 1, pendingBlindReviews: 1 }, receipts: [
+    { executed: true, units: [{ spawnedThreadId: "thread-report" }, { spawnedThreadId: null }] },
+  ] });
+  expect(status.pendingReviews).toHaveLength(1);
+  expect(await service.compliance_audit_child({ threadId: "thread-report" })).toMatchObject({ finding: null });
+  expect((await service.attention_list(null)).items).toContainEqual(expect.objectContaining({ title: "Context limit overridden" }));
+  expect((await service.dispatch_execute(input)).spawned).toEqual([
+    { unitId: "report", threadId: "thread-report" }, { unitId: "format", threadId: "thread-format" },
+  ]);
+  expect(spawnThread).toHaveBeenCalledTimes(3);
+  for (const file of promptFiles) await expect(readFile(file)).rejects.toMatchObject({ code: "ENOENT" });
+});
+
+it("supports new CLI groups, repeatable exclusions, block exit codes and safe dispatch by default", async () => {
+  const spawnThread = vi.fn(async (_argv: string[]) => JSON.stringify({ id: "thread-cli-worker" }));
+  const service = createHarnessService({ store: createHarnessStore(memoryKv()), spawnThread });
+  const deps = {
+    service, threadId: "thread-cli-parent", projectId: "project-demo",
+    fs: { readFile: async (path: string) => path.endsWith(".json")
+      ? JSON.stringify({ ...dispatchManifest, units: dispatchManifest.units.slice(0, 1) })
+      : plan },
+  };
+  const cli = (...args: string[]) => runHarnessCli(args, deps);
+  const assignment = await cli("plan", "assign", "plan.md", "--exclude-provider", "claude, sample", "--exclude-provider", "codex", "--json");
+  expect(JSON.parse(assignment.stdout!)).toMatchObject({ result: { excludedProviders: ["claude", "codex", "sample"] } });
+  expect(await cli("watchdog", "config", "--policy", "strict", "--soft-tokens", "120000", "--json"))
+    .toMatchObject({ exitCode: 0, stdout: expect.stringContaining('"softTokens":120000') });
+  expect(await cli("watchdog", "status")).toMatchObject({ exitCode: 0, stdout: expect.stringContaining("strict") });
+  expect(await cli("watchdog", "check", "--used-tokens", "150000", "--window", "500000", "--json"))
+    .toMatchObject({ exitCode: 2, stdout: expect.stringContaining('"action":"block"') });
+  expect(await cli("watchdog", "check", "--used-tokens", "150000", "--window", "500000", "--operation", "review"))
+    .toMatchObject({ exitCode: 0, stdout: expect.stringContaining("warn") });
+  expect(await cli("dispatch", "manifest.json", "--used-tokens", "150000", "--window", "500000", "--execute"))
+    .toMatchObject({ exitCode: 2, stdout: expect.stringContaining("context-budget") });
+  expect(await cli("dispatch", "manifest.json", "--exclude-provider", "claude"))
+    .toMatchObject({ exitCode: 0, stdout: expect.stringContaining("Prepared") });
+  expect(spawnThread).not.toHaveBeenCalled();
+  const execution = await cli("dispatch", "manifest.json", "--approved-by-owner", "--execute", "--json");
+  expect(execution.exitCode).toBe(0);
+  expect(spawnThread).toHaveBeenCalledOnce();
+  expect(spawnThread.mock.calls[0]).toEqual([expect.arrayContaining(["--project", deps.projectId, "--parent-thread", deps.threadId])]);
+  const { prepared } = JSON.parse(execution.stdout!);
+  const lab = prepared.units[0].reviewers[0].lab;
+  expect(await cli("compliance", "review", prepared.receiptId, "--unit", "report", "--verdict", "PASS", "--lab", lab))
+    .toMatchObject({ exitCode: 0, stdout: expect.stringContaining("PASS") });
+  expect(await cli("compliance", "status", "--json"))
+    .toMatchObject({ exitCode: 0, stdout: expect.stringContaining('"pendingBlindReviews":0') });
+  expect(await cli("dispatch", ".env")).toMatchObject({ exitCode: 1, stderr: expect.stringContaining("sensitive") });
+});
+
+it("records supported SDK context events passively and unsubscribes on disposal", async () => {
+  const { bb, harness } = createFakePluginHost();
+  type Listener = (event: unknown) => Promise<void>;
+  let listener: Listener | undefined;
+  const unsubscribe = vi.fn();
+  const subscribe = vi.fn((event: string, callback: Listener) => {
+    expect(event).toBe("thread/contextWindowUsage/updated");
+    listener = callback;
+    return unsubscribe;
+  });
+  Object.defineProperty(bb, "sdk", { value: { events: { subscribe } } });
+  await plugin(bb);
+  const threadId = "thread-live";
+  try {
+    expect(subscribe).toHaveBeenCalledOnce();
+    await listener?.({ threadId, contextWindowUsage: { usedTokens: null, modelContextWindow: null } });
+    expect(await harness.callRpc("watchdog_get", null)).toMatchObject({ snapshots: [] });
+    await listener?.({ type: "thread/contextWindowUsage/updated", threadId,
+      contextWindowUsage: { usedTokens: 180_000, modelContextWindow: 500_000 } });
+    expect(await harness.callRpc("watchdog_get", null)).toMatchObject({
+      snapshots: [{ threadId, usedTokens: 180_000, modelContextWindow: 500_000 }],
+      summary: { softAlerts: 1 },
+    });
+  } finally {
+    await harness.lifecycle.dispose();
+  }
+  expect(unsubscribe).toHaveBeenCalledOnce();
+  await expect(listener?.({ threadId, usedTokens: 200_000, modelContextWindow: 500_000 })).resolves.toBeUndefined();
+});
+
+it("round-trips all 11 new RPC outputs through the SDK JSON boundary", async () => {
+  const { bb, harness } = createFakePluginHost();
+  await plugin(bb);
+  try {
+    const threadId = "thread-orchestrator";
+    const dispatch = { manifest: { ...dispatchManifest, units: dispatchManifest.units.slice(0, 1) }, threadId };
+    const call = async <K extends keyof typeof rpcContract>(method: K, input: unknown) => {
+      const output = await harness.callRpc(method, input);
+      expect(rpcContract[method].output.safeParse(output).success, method).toBe(true);
+      return output;
+    };
+    await call("watchdog_get", null);
+    await call("watchdog_update_config", { maxTrackedThreads: 2 });
+    await call("watchdog_report_context", { threadId, usedTokens: 180_000, modelContextWindow: 500_000 });
+    await call("watchdog_check", { threadId });
+    const prepared = rpcContract.dispatch_prepare.output.parse(await call("dispatch_prepare", dispatch));
+    expect(prepared.ready).toBe(true);
+    if (!prepared.ready) throw new Error("Expected a ready dispatch");
+    const exec = vi.mocked(execFile);
+    exec.mockImplementationOnce((_bin, _argv, options, callback) => {
+      expect(options).toEqual({ timeout: 30_000 });
+      callback?.(null, JSON.stringify({ id: "thread-report" }), "");
+      return {} as ReturnType<typeof execFile>;
+    });
+    expect(await call("dispatch_execute", dispatch)).toMatchObject({ executed: true });
+    await call("dispatch_list", null);
+    const { lab } = prepared.units[0].reviewers[0];
+    await call("dispatch_mark_reviewed", { receiptId: prepared.receiptId, unitId: "report", verdict: "PASS", reviewerLab: lab });
+    await call("compliance_status", null);
+    await call("compliance_audit_child", { threadId: "thread-report", parentThreadId: threadId });
+    await call("compliance_clear", null);
+  } finally {
+    await harness.lifecycle.dispose();
+  }
+});
+
+it("deduplicates triage and drift findings, localizes alerts and clears only findings", async () => {
+  const { service } = setup();
+  await service.set_locale({ locale: "pt" });
+  const threadId = "thread-outside-dispatch";
+  const input = { manifest: { ...dispatchManifest, request: suspendedRequest } };
+  for (let n = 0; n < 2; n++) {
+    await expect(service.dispatch_prepare(input)).resolves.toMatchObject({ ready: false, blockedBy: "triage-approval" });
+    await expect(service.compliance_audit_child({ threadId })).resolves.toMatchObject({ finding: { kind: "untracked-spawn" } });
+  }
+  await expect(service.dispatch_prepare({ manifest: { ...input.manifest, approvedByOwner: true } }))
+    .resolves.toMatchObject({ ready: true });
+  expect(await service.compliance_status(null)).toMatchObject({
+    summary: { driftFindings: 2, totalReceipts: 1 }, findings: expect.arrayContaining([
+      expect.objectContaining({ kind: "triage-approval" }), expect.objectContaining({ kind: "untracked-spawn" }),
+    ]),
+  });
+  expect((await service.attention_list(null)).items).toEqual(expect.arrayContaining([
+    expect.objectContaining({ dedupeKey: "compliance:untracked-spawn:thread-outside-dispatch", severity: "high", occurrences: 2 }),
+    expect.objectContaining({ kind: "blocker", occurrences: 2 }),
+  ]));
+  expect((await service.get_overview(null)).alerts).toContainEqual(expect.objectContaining({
+    source: "compliance", title: "Thread filha sem registo",
+  }));
+  expect(await service.compliance_clear(null)).toEqual({ cleared: true });
+  expect(await service.compliance_status(null)).toMatchObject({ findings: [], summary: { driftFindings: 0, totalReceipts: 1 } });
+});
+
+it("keeps newest distinct snapshots and compacts history when the tracking limit is lowered", async () => {
+  const { service } = setup();
+  const metrics = { usedTokens: 1_000, modelContextWindow: 500_000 };
+  await service.watchdog_update_config({ maxTrackedThreads: 2 });
+  for (const [id, day] of [["first", "01"], ["third", "03"], ["second", "02"]]) {
+    await service.watchdog_report_context({ ...metrics, threadId: `thread-${id}`, updatedAt: `2026-10-${day}T00:00:00Z` });
+  }
+  const late = await service.watchdog_report_context({
+    ...metrics, threadId: "thread-third", updatedAt: "2026-10-01T00:00:00Z", usedTokens: 390_000,
+  });
+  expect(late.snapshot).toMatchObject({ usedTokens: 1_000 });
+  expect((await service.watchdog_get(null)).snapshots.map(({ threadId }) => threadId)).toEqual(["thread-second", "thread-third"]);
+  await service.watchdog_update_config({ maxTrackedThreads: 1 });
+  await service.watchdog_update_config({ maxTrackedThreads: 2 });
+  expect((await service.watchdog_get(null)).snapshots.map(({ threadId }) => threadId)).toEqual(["thread-third"]);
+  expect((await service.compliance_status(null)).findings).toEqual([]);
+});
+
+it("bounds receipts by count and findings by both count and encoded KV size", async () => {
+  const { kv, service } = setup();
+  const store = createHarnessStore(kv);
+  expect(await service.dispatch_prepare({ manifest: dispatchManifest })).toMatchObject({ ready: true });
+  const [receipt] = await store.getDispatchReceipts();
+  await store.setDispatchReceipts(Array.from({ length: 110 }, (_, i) => ({ ...receipt, id: `dispatch-${i}` })));
+  const { receipts } = await service.dispatch_list(null);
+  expect(receipts).toHaveLength(100);
+  expect(receipts[0].id).toBe("dispatch-10");
+  expect(receipts.at(-1)?.id).toBe("dispatch-109");
+
+  const { finding } = await service.compliance_audit_child({ threadId: "thread-untracked" });
+  if (!finding) throw new Error("Expected the untracked child finding");
+  const entries = Array.from({ length: 210 }, (_, i) => ({
+    ...finding, id: `finding-${i}`, dedupeKey: `finding-${i}`, timestamp: new Date(i * 1000).toISOString(),
+  }));
+  await store.setComplianceFindings(entries);
+  expect((await service.compliance_status(null)).findings).toHaveLength(200);
+  const detail = { en: "é".repeat(2700), pt: "ç".repeat(2700) };
+  await store.setComplianceFindings(entries.map((entry) => ({ ...entry, detail })));
+  const { findings } = await service.compliance_status(null);
+  expect(findings.length).toBeGreaterThan(0);
+  expect(findings.length).toBeLessThan(200);
+  expect(findings.at(-1)?.id).toBe("finding-209");
+  expect(Buffer.byteLength(JSON.stringify(await kv.get("harness:compliance:findings")))).toBeLessThanOrEqual(256 * 1024);
 });

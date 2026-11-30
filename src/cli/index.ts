@@ -6,7 +6,10 @@ import { parseArgs } from "node:util";
 import { parse } from "yaml";
 import { z } from "zod";
 import { AttentionKindSchema, AttentionSeveritySchema, type AttentionItem, type AttentionOption } from "../attention";
-import { profileIdSchema } from "../engine";
+import { normalizeExcludedProviders, profileIdSchema } from "../engine";
+import { ReceiptUnitReviewSchema } from "../auditor";
+import { DispatchManifestSchema } from "../dispatch/types";
+import { ContextOperationKindSchema, ContextPolicySchema } from "../watchdog/types";
 import { GuardModeSchema } from "../guard";
 import type { createHarnessService } from "../../server";
 
@@ -17,13 +20,17 @@ export interface HarnessCliDeps {
   service: Pick<Service,
     "get_overview" | "decisor_triage" | "plan_validate" | "plan_assign" | "team_get" |
     "guard_get" | "guard_update_config" | "checkGuard" | "diagnostics" |
-    "attention_list" | "attention_add" | "attention_resolve" | "attention_clear_resolved">;
+    "attention_list" | "attention_add" | "attention_resolve" | "attention_clear_resolved" |
+    "watchdog_get" | "watchdog_update_config" | "watchdog_check" |
+    "dispatch_prepare" | "dispatch_execute" | "compliance_status" | "dispatch_mark_reviewed">;
   fs?: {
     readFile?(path: string, encoding: "utf8"): Promise<string>;
     readdir?(path: string): Promise<string[]>;
     stat?(path: string): Promise<{ size: number; isFile(): boolean }>;
   };
   cwd?: string;
+  threadId?: string;
+  projectId?: string;
   pluginDir?: string;
 }
 
@@ -32,7 +39,13 @@ const commands = [
   { name: "status", summary: "Show workflow status", usage: "bb harness status [--json]" },
   { name: "triage", summary: "Triage a request in shadow mode", usage: 'bb harness triage "<request>" [--json]' },
   { name: "plan validate", summary: "Validate a plan contract", usage: "bb harness plan validate <file> [--strict-owned-paths] [--json]" },
-  { name: "plan assign", summary: "Assign a wave", usage: "bb harness plan assign <file> [--wave N] [--profile balanced|economy|quality] [--json]" },
+  { name: "plan assign", summary: "Assign a wave", usage: "bb harness plan assign <file> [--wave N] [--profile balanced|economy|quality] [--exclude-provider a,b] [--json]" },
+  { name: "watchdog status", summary: "Show context policy and tracked threads", usage: "bb harness watchdog status [--json]" },
+  { name: "watchdog config", summary: "Show or update context policy and limits", usage: "bb harness watchdog config [--policy progressive|advisory|strict] [--soft-tokens N] [--soft-percent N] [--hard-tokens N] [--hard-percent N] [--json]" },
+  { name: "watchdog check", summary: "Check context before an operation", usage: 'bb harness watchdog check [--thread <id>] [--used-tokens N] [--window N] [--active-children N] [--operation new-wave|review|rework|cleanup] [--override "<reason>"] [--json]' },
+  { name: "dispatch", summary: "Prepare a dispatch or explicitly execute it", usage: 'bb harness dispatch <manifest.json> [--execute] [--approved-by-owner] [--exclude-provider a,b] [--override-context-limit "<reason>"] [--thread <id>] [--used-tokens N] [--window N] [--json]' },
+  { name: "compliance status", summary: "Show dispatch receipts, findings and pending reviews", usage: "bb harness compliance status [--json]" },
+  { name: "compliance review", summary: "Record a blind review verdict", usage: "bb harness compliance review <receiptId> --unit <unitId> --verdict PASS|REWORK|CHURN --lab <lab> [--json]" },
   { name: "templates", summary: "List team templates and overrides", usage: "bb harness templates [--json]" },
   { name: "guard status", summary: "Show guard mode, packs and audit totals", usage: "bb harness guard status [--json]" },
   { name: "guard mode", summary: "Set guard mode", usage: "bb harness guard mode <advisory|enforce> [--confirm] [--json]" },
@@ -71,6 +84,24 @@ const optionDefinitions = {
   wave: { type: "string" },
   profile: { type: "string" },
   confirm: { type: "boolean" },
+  "exclude-provider": { type: "string", multiple: true },
+  policy: { type: "string" },
+  "soft-tokens": { type: "string" },
+  "soft-percent": { type: "string" },
+  "hard-tokens": { type: "string" },
+  "hard-percent": { type: "string" },
+  thread: { type: "string" },
+  "used-tokens": { type: "string" },
+  window: { type: "string" },
+  "active-children": { type: "string" },
+  operation: { type: "string" },
+  override: { type: "string" },
+  execute: { type: "boolean" },
+  "approved-by-owner": { type: "boolean" },
+  "override-context-limit": { type: "string" },
+  unit: { type: "string" },
+  verdict: { type: "string" },
+  lab: { type: "string" },
   status: { type: "string" },
   kind: { type: "string" },
   title: { type: "string" },
@@ -186,8 +217,18 @@ function formatAttentionItem({ id, title, status, kind, severity, detail, option
   ];
 }
 
+const numericOption = z.string().trim().min(1).pipe(z.coerce.number()).optional();
+
+function formatWatchdog({ config, summary }: Awaited<ReturnType<Service["watchdog_update_config"]>>) {
+  return [
+    `Context Watchdog: ${config.policy}`,
+    `Soft: ${config.softTokens} tokens or ${config.softPercent}% | Hard: ${config.hardTokens} tokens or ${config.hardPercent}%`,
+    `Tracked: ${summary.trackedThreads} | Soft: ${summary.softAlerts} | Hard: ${summary.hardAlerts}`,
+  ];
+}
+
 export async function runHarnessCli(
-  argv: string[], { service, fs: fileSystem, cwd, pluginDir = fileURLToPath(new URL("../../", import.meta.url)) }: HarnessCliDeps,
+  argv: string[], { service, fs: fileSystem, cwd, threadId, projectId, pluginDir = fileURLToPath(new URL("../../", import.meta.url)) }: HarnessCliDeps,
 ): Promise<{ exitCode: number; stdout?: string; stderr?: string }> {
   const io = {
     readFile: fileSystem?.readFile?.bind(fileSystem) ?? fs.readFile,
@@ -206,16 +247,22 @@ export async function runHarnessCli(
     const { values, positionals } = parseArgs({ args: argv, options: optionDefinitions, allowPositionals: true });
     const [command, ...args] = positionals;
     if (values.help || command === undefined || command === "help") return reply({ help }, help);
-    const group = ["plan", "guard", "skills", "attention"].includes(command);
+    const group = ["plan", "guard", "skills", "attention", "watchdog", "compliance"].includes(command);
     const verb = group ? `${command} ${args.shift() ?? ""}` : command;
     const spec = commands.find(({ name }) => name === verb);
     if (!spec) return fail(`Unknown command: ${verb}. Run bb harness help.`);
     for (const flag of Object.keys(values)) {
-      if (!spec.usage.includes(`--${flag}`)) return fail(`Unexpected option --${flag}. Usage: ${spec.usage}`);
+      if (!new Set(spec.usage.match(/--[a-z-]+/g)).has(`--${flag}`)) return fail(`Unexpected option --${flag}. Usage: ${spec.usage}`);
     }
-    const takesArgument = ["triage", "plan validate", "plan assign", "guard mode", "guard check", "attention resolve"].includes(verb);
+    const takesArgument = ["triage", "plan validate", "plan assign", "guard mode", "guard check", "attention resolve", "dispatch", "compliance review"].includes(verb);
     if (args.length !== Number(takesArgument)) return fail(`Usage: ${spec.usage}`);
 
+    const exclusions = values["exclude-provider"]?.flatMap((entry) => entry.split(","));
+    const context = () => ({
+      threadId: values.thread ?? threadId,
+      usedTokens: numericOption.parse(values["used-tokens"]),
+      modelContextWindow: numericOption.parse(values.window),
+    });
     switch (verb) {
       case "status": {
         const result = await service.get_overview(null);
@@ -246,7 +293,7 @@ export async function runHarnessCli(
         const wave = values.wave === undefined ? undefined : z.coerce.number().int().positive().parse(values.wave);
         const profile = profileIdSchema.optional().parse(values.profile);
         const content = await readPlanFile(resolve(cwd ?? process.cwd(), args[0]), fileSystem);
-        const response = await service.plan_assign({ content, wave, profile });
+        const response = await service.plan_assign({ content, wave, profile, excludeProviders: exclusions });
         if (!response.ok) return jsonRequested ? reply(response, response.error, 1) : fail(response.error);
         const { result } = response;
         return reply(response, [
@@ -254,6 +301,82 @@ export async function runHarnessCli(
           ...result.assignments.map(({ taskId, author, reviewers }) =>
             `  ${taskId}: ${author.modelId} | reviewers: ${reviewers.map(({ modelId }) => modelId).join(", ") || "none"}`),
         ].join("\n"));
+      }
+      case "watchdog status": {
+        const result = await service.watchdog_get(null);
+        return reply(result, [
+          ...formatWatchdog(result),
+          ...result.snapshots.map(({ threadId, title, usedTokens, percent }) =>
+            `  ${title ? `${title} (${threadId})` : threadId}: ${usedTokens} tokens (${percent}%)`),
+        ].join("\n"));
+      }
+      case "watchdog config": {
+        const patch = {
+          policy: ContextPolicySchema.optional().parse(values.policy),
+          softTokens: numericOption.parse(values["soft-tokens"]),
+          softPercent: numericOption.parse(values["soft-percent"]),
+          hardTokens: numericOption.parse(values["hard-tokens"]),
+          hardPercent: numericOption.parse(values["hard-percent"]),
+        };
+        if (Object.values(patch).every((value) => value === undefined)) {
+          const { config, summary } = await service.watchdog_get(null);
+          return reply({ config, summary }, formatWatchdog({ config, summary }).join("\n"));
+        }
+        const result = await service.watchdog_update_config(patch);
+        return reply(result, formatWatchdog(result).join("\n"));
+      }
+      case "watchdog check": {
+        const evaluation = await service.watchdog_check({
+          ...context(), activeChildren: numericOption.parse(values["active-children"]),
+          operationKind: ContextOperationKindSchema.optional().parse(values.operation), overrideReason: values.override,
+        });
+        return reply(evaluation, [
+          `${evaluation.action} (${evaluation.level}, ${evaluation.policy}): ${evaluation.reason.en}`,
+          evaluation.recommendation.en,
+        ].join("\n"), evaluation.action === "block" ? 2 : 0);
+      }
+      case "dispatch": {
+        const content = await readPlanFile(resolve(cwd ?? process.cwd(), args[0]), fileSystem);
+        let decoded: unknown;
+        try { decoded = JSON.parse(content); } catch { return fail("Invalid dispatch manifest JSON."); }
+        const manifest = DispatchManifestSchema.parse(decoded);
+        const request = {
+          ...context(), pluginDir,
+          manifest: {
+            ...manifest, projectId: manifest.projectId ?? projectId,
+            excludeProviders: normalizeExcludedProviders([...manifest.excludeProviders, ...(exclusions ?? [])]),
+            approvedByOwner: values["approved-by-owner"] ?? manifest.approvedByOwner,
+            overrideContextLimit: values["override-context-limit"] ?? manifest.overrideContextLimit,
+          },
+        };
+        const execution = values.execute ? await service.dispatch_execute(request) : null;
+        const prepared = execution?.prepared ?? await service.dispatch_prepare(request);
+        const result = execution ?? prepared;
+        if (!prepared.ready) return reply(result, `Blocked (${prepared.blockedBy}): ${prepared.reason}`, 2);
+        const spawned = new Map(execution?.spawned.map(({ unitId, threadId }) => [unitId, threadId]));
+        return reply(result, [
+          `${execution ? "Dispatch" : "Prepared"} ${prepared.receiptId} (${prepared.mode})`,
+          ...prepared.units.map(({ id, author }) => `  ${id}: ${spawned.get(id) ?? author.modelId}`),
+          ...prepared.warnings,
+          ...(execution?.failures ?? []).map(({ unitId, error }) => `  ${unitId}: ${error}`),
+        ].join("\n"), execution?.failures?.length ? 1 : 0);
+      }
+      case "compliance status": {
+        const result = await service.compliance_status(null);
+        const { summary, findings, pendingReviews } = result;
+        return reply(result, [
+          `Dispatch receipts: ${summary.totalReceipts} (${summary.executedReceipts} executed)`,
+          `Pending blind reviews: ${summary.pendingBlindReviews} | Findings: ${findings.length} | Overrides: ${summary.overrideCount}`,
+          ...pendingReviews.map(({ receiptId, detail }) => `  ${receiptId}: ${detail.en}`),
+          ...findings.slice().reverse().map(({ severity, title, detail }) => `  [${severity}] ${title.en}: ${detail.en}`),
+        ].join("\n"));
+      }
+      case "compliance review": {
+        const input = ReceiptUnitReviewSchema.parse({
+          receiptId: args[0], unitId: values.unit, verdict: values.verdict, reviewerLab: values.lab,
+        });
+        const result = await service.dispatch_mark_reviewed(input);
+        return reply(result, `Recorded ${input.verdict} for ${input.receiptId} / ${input.unitId}.`);
       }
       case "templates": {
         const { activeTemplateId, roleOverrides, templates } = await service.team_get(null);

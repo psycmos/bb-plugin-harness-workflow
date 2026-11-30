@@ -65,9 +65,23 @@ O decisor analisa sinais em EN/PT e propõe `direct`, `short_sequence`, `wave_lo
 
 Pedidos de leitura dispensam vetos incorporados quando não expõem credenciais. Termos personalizados podem suspender um pedido de leitura.
 
+## Monitor de contexto
+
+Os limiares predefinidos são 150 000 tokens ou 50% para um aviso e 300 000 tokens ou 75% para um alerta crítico. Basta atingir um dos limiares de cada nível. A política progressiva bloqueia novas ondas no nível crítico. A estrita bloqueia novas ondas em ambos os níveis. A consultiva avisa nos dois níveis. A revisão, o retrabalho e a limpeza podem prosseguir com aviso.
+
+Use `bb harness watchdog status`, `bb harness watchdog config` e `bb harness watchdog check`. A verificação usa o último registo da thread que chamou o comando, quando disponível. Use `--thread` para escolher outra thread ou `--used-tokens` e `--window` para indicar as métricas. Um bloqueio devolve o código de saída 2. O monitor recebe observações nos hosts com subscrições de eventos do SDK. As integrações também podem enviar observações por `watchdog_report_context`.
+
+## Despacho unificado e auditor de conformidade
+
+`bb harness dispatch dispatch.json` prepara um manifesto JSON. Verifica o contexto, a aprovação de pedidos suspensos pela triagem e os caminhos exclusivos das unidades de código. Considera os modelos descobertos no runtime, a utilização da pool e as substituições de papéis elegíveis. Use `--exclude-provider a,b`, que pode repetir, para acrescentar exclusões no manifesto e em `bb harness plan assign`. Confirme as atribuições e os avisos da revisão antes de executar. Um bloqueio devolve o código de saída 2.
+
+Com `--execute`, as unidades de código usam por omissão worktrees separadas. As unidades de leitura ou de artefactos usam espaços pessoais. Cada unidade pode indicar um espaço existente. O plugin escreve o prompt num ficheiro temporário e regista cada ID confirmado pelo BB. Uma falha parcial devolve os IDs confirmados e os erros por unidade. Repetir o mesmo despacho enquanto o recibo estiver disponível retoma as unidades sem ID confirmado. Um timeout ou uma resposta inválida pode deixar uma thread sem ID confirmado. Consulte a lista de threads do BB antes de repetir a unidade.
+
+`bb harness compliance status` mostra recibos, excepções de contexto, threads filhas sinalizadas ao auditor e revisões cegas pendentes. Registe um veredicto com `bb harness compliance review`. Só um `PASS` de outro laboratório conclui a revisão. `REWORK` e `CHURN` mantêm-na pendente. Cada excepção de contexto aplicada pelo despacho gera um achado e um item na caixa de atenção. O armazenamento local conserva até 100 recibos e 200 achados dentro do limite por valor do KV.
+
 ## Guarda de Comandos
 
-O teste a seco avalia o texto do comando sem o executar. Em `advisory`, as ocorrências geram avisos. Após activação explícita, `enforce` bloqueia ocorrências graves ou críticas nas vias abrangidas e avisa nas médias. Os cinco conjuntos de regras estão activos por omissão.
+O teste a seco avalia o texto do comando sem o executar. Em `advisory`, as ocorrências geram avisos. Após activação explícita, `enforce` bloqueia ocorrências graves ou críticas nas vias abrangidas e avisa nas médias. Os seis conjuntos de regras estão activos por omissão.
 
 | Conjunto | Exemplos de efeitos sinalizados |
 | --- | --- |
@@ -76,6 +90,7 @@ O teste a seco avalia o texto do comando sem o executar. Em `advisory`, as ocorr
 | `secrets-exfiltration` | Leitura de credenciais ou envio de segredos para um destino remoto |
 | `database-irreversible` | Alterações destrutivas ou sem limite a dados |
 | `plugin-runtime-safety` | Encaminhar conteúdo remoto para a shell ou dar permissões de escrita globais recursivamente |
+| `harness-discipline` | Criação directa de threads fora do fluxo de trabalho |
 
 O registo de avisos e bloqueios conserva uma pré-visualização limitada. A sanitização mascara credenciais reconhecidas em cabeçalhos, atribuições, argumentos, URLs e formatos conhecidos de tokens, antes de truncar o texto.
 

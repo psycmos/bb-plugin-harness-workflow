@@ -26,6 +26,8 @@ const SOURCE_LABEL: Record<HarnessAlert["source"], { en: string; pt: string }> =
   guard: { en: "Guard", pt: "Guarda" },
   decisor: { en: "Decisor", pt: "Decisor" },
   integration: { en: "Integration", pt: "Integração" },
+  watchdog: { en: "Watchdog", pt: "Monitor de contexto" },
+  compliance: { en: "Compliance", pt: "Conformidade" },
 };
 
 export function OverviewTab() {
@@ -34,6 +36,7 @@ export function OverviewTab() {
   const connected = overview?.integrations.filter((item) => item.status === "connected").length ?? 0;
   const telemetry = overview?.triageTelemetry;
   const guard = overview?.guardSummary;
+  const watchdog = overview?.watchdogSummary;
   const alerts = [...(overview?.alerts ?? [])].sort((a, b) => SEVERITY_ORDER[a.severity] - SEVERITY_ORDER[b.severity]);
   const statusLabel: Record<IntegrationHealth["status"], string> = {
     connected: m.common.connected,
@@ -85,6 +88,12 @@ export function OverviewTab() {
             <div className="text-xs text-muted-foreground">{kpi.label}</div>
             <div className="mt-1 text-2xl font-semibold tabular-nums">{kpi.value}</div>
             <div className="mt-1 text-xs text-muted-foreground">{kpi.hint}</div>
+            {kpi.label === m.overview.errorsAndAlerts && watchdog && (
+              <div className="mt-1 text-xs text-muted-foreground">
+                <div>{m.watchdog.policies[watchdog.policy]} · {m.watchdog.alerts} {watchdog.softAlerts + watchdog.hardAlerts}</div>
+                <div>{m.watchdog.pendingReviews} {overview?.complianceSummary.pendingBlindReviews ?? 0}</div>
+              </div>
+            )}
           </div>
         ))}
       </section>
@@ -92,7 +101,7 @@ export function OverviewTab() {
       <div className="grid min-h-0 flex-1 grid-cols-1 gap-4 @4xl:grid-cols-2">
         <Panel
           title={m.overview.errorsAndAlerts}
-          description={t("Latest guard, decisor and integration alerts.", "Últimos alertas da guarda, do decisor e das integrações.")}
+          description={t("Recent alerts from the Guard, Decisor, Watchdog, Auditor and integrations.", "Alertas recentes da guarda, do decisor, do monitor, do auditor e das integrações.")}
         >
           {overview !== null && alerts.length === 0 ? (
             <EmptyState>{t("No alerts. Everything is running normally.", "Sem alertas. Tudo a correr normalmente.")}</EmptyState>
@@ -108,7 +117,7 @@ export function OverviewTab() {
                       <time className="text-xs text-muted-foreground" dateTime={alert.timestamp} title={alert.timestamp}>{formatTime(alert.timestamp, locale)}</time>
                     </div>
                     <div className="mt-1 min-w-0 break-words [overflow-wrap:anywhere] text-sm font-medium">{alert.title}</div>
-                    <div className="min-w-0 break-words [overflow-wrap:anywhere] text-xs text-muted-foreground">{alert.detail}</div>
+                    <div className="min-w-0 break-words [overflow-wrap:anywhere] whitespace-pre-line text-xs text-muted-foreground">{alert.detail}</div>
                   </div>
                 </li>
               ))}

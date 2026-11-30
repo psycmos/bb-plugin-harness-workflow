@@ -134,6 +134,7 @@ export type SpawnArgvSpec = {
   kind: DispatchUnitKind;
   projectId?: string | null;
   promptFilePath: string;
+  parentThreadId?: string | null;
 };
 
 export type DispatchReceiptUnitPayload = {
@@ -161,6 +162,11 @@ export type DispatchReceiptPayload = {
   profile: ProfileId;
   excludedProviders: string[];
   units: DispatchReceiptUnitPayload[];
+  executionScope?: {
+    parentThreadId: string | null;
+    projectId: string | null;
+    promptHashes: string[];
+  };
 };
 
 export type ContextCheckDecision = {
@@ -180,6 +186,7 @@ export type PrepareDispatchDeps = {
   roleOverrides?: Partial<Record<RoleId, string>>;
   pluginDir: string;
   promptDir?: string;
+  parentThreadId?: string | null;
   now?: Date;
   customVetoKeywords?: readonly string[];
   contextCheck?: ContextCheckFn;
