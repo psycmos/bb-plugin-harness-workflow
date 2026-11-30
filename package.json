@@ -1,6 +1,6 @@
 {
   "name": "bb-plugin-harness-workflow",
-  "version": "0.1.0",
+  "version": "0.1.1",
   "description": "Standalone bilingual (EN/PT) Harness Workflow plugin for BB: wave planning, shadow triage, team templates with dynamic ACP models, portable command guard, CLI, and curated MIT skills.",
   "license": "MIT",
   "type": "module",
@@ -39,6 +39,14 @@
     "app": "./app.tsx",
     "skills": [
       "skills"
+    ]
+  },
+  "bbMarketplace": {
+    "category": "tasks-and-workflows",
+    "secondaryCategories": [
+      "agents-and-providers",
+      "code-and-reviews",
+      "security"
     ]
   },
   "dependencies": {

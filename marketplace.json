@@ -5,9 +5,9 @@
   "description": "Standalone bilingual (EN/PT) Harness Workflow plugin for BB: wave planning, shadow triage, team templates with dynamic ACP models, portable command guard, CLI, and curated MIT skills.",
   "categories": [
     {
-      "id": "workflows",
-      "displayName": "Workflows",
-      "description": "Tools for planning, coordinating, and reviewing engineering work."
+      "id": "tasks-and-workflows",
+      "displayName": "Tasks & Workflows",
+      "description": "Plan, track, route, schedule, or automate work."
     }
   ],
   "collections": [],
@@ -35,10 +35,15 @@
           "range": "^0.1.0"
         }
       },
-      "category": "workflows",
+      "category": "tasks-and-workflows",
+      "secondaryCategories": [
+        "agents-and-providers",
+        "code-and-reviews",
+        "security"
+      ],
       "screenshots": [],
       "publishedAt": "2026-11-30T00:00:00Z",
-      "updatedAt": "2026-11-30T00:00:00Z"
+      "updatedAt": "2026-11-30T14:00:00Z"
     }
   ]
 }

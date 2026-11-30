@@ -90,23 +90,38 @@ describe("portable distribution", () => {
     await Promise.all([access(join(root, pkg.bb.server)), access(join(root, pkg.bb.app))]);
   });
 
-  it("includes the requested version 2 marketplace listing", async () => {
+  it("includes the requested version 2 marketplace listing and bbMarketplace metadata", async () => {
     const manifest = await readJson("marketplace.json");
     const pkg = await readJson("package.json");
+    expect(pkg.bbMarketplace).toStrictEqual({
+      category: "tasks-and-workflows",
+      secondaryCategories: ["agents-and-providers", "code-and-reviews", "security"],
+    });
     expect(manifest.schemaVersion).toBe(2);
     expect(manifest.name).toMatch(/^[a-z0-9-]+$/);
     expect(manifest.displayName.trim()).not.toBe("");
     expect(manifest.description.trim()).not.toBe("");
     expect(manifest.collections).toEqual(expect.any(Array));
-    expect(manifest.categories).toContainEqual(expect.objectContaining({ id: "workflows" }));
+    expect(manifest.categories).toContainEqual(expect.objectContaining({ id: "tasks-and-workflows" }));
     expect(manifest.plugins).toStrictEqual([{
       id: "harness-workflow", displayName: pkg.bb.name, description: pkg.bb.description,
       icon: { url: "./assets/icon.svg" }, tags: ["workflow", "multi-agent", "guardrails", "tdd", "cross-review"],
       author: { name: "BB Harness Workflow Contributors" },
       source: { git: { url: pkg.repository.url, range: "^0.1.0" } },
-      category: "workflows", screenshots: [],
-      publishedAt: "2026-11-30T00:00:00Z", updatedAt: "2026-11-30T00:00:00Z",
+      category: "tasks-and-workflows",
+      secondaryCategories: ["agents-and-providers", "code-and-reviews", "security"],
+      screenshots: [],
+      publishedAt: "2026-11-30T00:00:00Z", updatedAt: "2026-11-30T14:00:00Z",
     }]);
+
+    // Official bb-community PLUGIN_OVERVIEW.md rules: <= 4000 chars, no tables, no raw HTML, only https:// links.
+    const overview = await read("PLUGIN_OVERVIEW.md");
+    expect(overview.length).toBeLessThanOrEqual(4000);
+    expect(overview).not.toMatch(/^\|.*\|$/m);
+    expect(overview).not.toMatch(/<[a-z][^>]*>/i);
+    for (const match of overview.matchAll(/\[[^\]]+\]\(([^)]+)\)/g)) {
+      expect(match[1]).toMatch(/^https:\/\//);
+    }
   });
 
   it("ships exactly the curated skill directories and removes the scaffold", async () => {

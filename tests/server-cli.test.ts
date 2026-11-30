@@ -525,10 +525,12 @@ it("validates a regular plan file through the default filesystem", async () => {
 });
 
 it("smokes the packaged skill and version through the default filesystem", async () => {
+  const { readFileSync } = await import("node:fs");
+  const pkg = JSON.parse(readFileSync("package.json", "utf8")) as { version: string };
   const { service } = setup();
   const result = await runHarnessCli(["doctor", "--json"], { service });
   expect(result.exitCode).toBe(0);
-  expect(JSON.parse(result.stdout!)).toMatchObject({ version: "0.1.0", skillsCount: expect.any(Number) });
+  expect(JSON.parse(result.stdout!)).toMatchObject({ version: pkg.version, skillsCount: expect.any(Number) });
   expect(JSON.parse(result.stdout!).skillsCount).toBeGreaterThan(0);
 });
 
