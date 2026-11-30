@@ -1,3 +1,4 @@
+import { canonicalLab } from "../lab-aliases.js";
 import {
   ComplianceFindingSchema,
   ReceiptUnitReviewSchema,
@@ -58,7 +59,7 @@ export function markReceiptUnitReviewed(
   const unitIndex = receipt.units.findIndex((unit) => unit.id === unitId);
   if (unitIndex === -1) throw new Error(`Dispatch receipt ${receiptId} does not contain unit ${unitId}.`);
   const unit = receipt.units[unitIndex];
-  if (reviewerLab.toLowerCase() === unit.authorLab.trim().toLowerCase()) {
+  if (canonicalLab(reviewerLab) === canonicalLab(unit.authorLab)) {
     throw new Error("Blind review requires a reviewer from a different lab than the author.");
   }
 

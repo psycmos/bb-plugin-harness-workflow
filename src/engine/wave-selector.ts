@@ -1,5 +1,6 @@
 import { parse } from "yaml";
 import { z } from "zod";
+import { resolveLabAlias } from "../lab-aliases";
 import { DEFAULT_MODELS } from "./catalog-data";
 import {
   planContractSchema, roleIdSchema, tierSchema,
@@ -193,19 +194,6 @@ const EXHAUSTED = 95;
 
 type RankedModel = { model: CatalogModel; score: number; usage: number };
 
-const providerAliasGroups: readonly (readonly string[])[] = [
-  ["claude", "claude-code", "anthropic"],
-  ["codex", "openai"],
-  ["gemini", "google"],
-];
-
-const providerAliasMap = new Map<string, readonly string[]>();
-for (const group of providerAliasGroups) {
-  for (const token of group) {
-    providerAliasMap.set(token, group);
-  }
-}
-
 export function normalizeExcludedProviders(excludeProviders?: readonly string[]): string[] {
   if (!excludeProviders?.length) return [];
   return [...new Set(
@@ -226,19 +214,13 @@ export function matchesExcludedProvider(
   const provider = model.provider.trim().toLowerCase();
   const lab = model.lab.trim().toLowerCase();
 
-  for (const token of normalized) {
+  const providerLabs = provider.split(/[-_/]/).map((part) =>
+    part === "antigravity" ? "google" : resolveLabAlias(part));
+  return normalized.some((token) => {
     if (modelId === token || provider === token || lab === token) return true;
-    const aliases = providerAliasMap.get(token);
-    if (!aliases) continue;
-    if (aliases.includes(provider) || aliases.includes(lab)) return true;
-    if (aliases.includes("gemini") && (provider.includes("gemini") || provider.includes("antigravity"))) {
-      return true;
-    }
-    if (aliases.includes("claude") && (provider.includes("claude") || provider.includes("anthropic"))) {
-      return true;
-    }
-  }
-  return false;
+    const canonical = resolveLabAlias(token);
+    return canonical !== undefined && (resolveLabAlias(lab) === canonical || providerLabs.includes(canonical));
+  });
 }
 
 export type AssignmentOptions = {

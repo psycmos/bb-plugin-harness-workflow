@@ -290,6 +290,20 @@ describe("wave assignments", () => {
     expect(matchesExcludedProvider(sonnet, undefined)).toBe(false);
   });
 
+  it.each([
+    ["openai-codex", "openai", "codex"],
+    ["provider_codex", "openai", "codex"],
+    ["anthropic-vertex", "anthropic", "claude"],
+    ["provider/claude-code", "anthropic", "claude-code"],
+    ["google-vertex", "google", "gemini"],
+    ["provider_gemini", "google", "gemini"],
+  ])("excludes %s by either lab alias", (provider, canonical, alias) => {
+    const model = { id: "example/model", provider, lab: "unknown" };
+    expect(matchesExcludedProvider(model, [canonical])).toBe(true);
+    expect(matchesExcludedProvider(model, [alias])).toBe(true);
+    expect(matchesExcludedProvider({ ...model, provider: "unrelated" + provider.replace(/[-_/]/g, "") }, [alias])).toBe(false);
+  });
+
   it("excludes providers from authors, task reviewers and lot reviewers and populates normalized excludedProviders", () => {
     const plan = exampleWave(
       exampleTask({ id: "task-a", tier: "T2", ownedPaths: ["src/a.ts"] }),

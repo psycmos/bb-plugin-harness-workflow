@@ -674,6 +674,8 @@ function matchesBb(command: string, group: string, test: (args: string[]) => boo
   });
 }
 
+const receiptArgumentValue = /^(?:disp-[a-z0-9][a-z0-9-]{5,}|[a-f0-9]{16,64})$/i;
+
 function hasReceiptArgument(args: readonly string[]): boolean {
   for (let i = 0; i < args.length; i++) {
     const arg = args[i];
@@ -683,10 +685,9 @@ function hasReceiptArgument(args: readonly string[]): boolean {
       continue;
     }
     const inlineReceipt = /^--(?:dispatch|harness)-receipt=(.*)$/s.exec(arg);
-    if (inlineReceipt?.[1].trim()) return true;
+    if (inlineReceipt && receiptArgumentValue.test(inlineReceipt[1])) return true;
     if (arg === "--dispatch-receipt" || arg === "--harness-receipt") {
-      const value = args[i + 1]?.trim();
-      if (value && !value.startsWith("-")) return true;
+      if (receiptArgumentValue.test(args[i + 1] ?? "")) return true;
     }
   }
   return false;

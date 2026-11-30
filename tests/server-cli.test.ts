@@ -948,6 +948,94 @@ const dispatchManifest = {
   ],
 };
 
+it("requires known context under strict policy and warns under other policies", async () => {
+  const { service } = setup();
+  const request = { manifest: dispatchManifest, threadId: "thread-unknown" };
+  await service.watchdog_update_config({ policy: "strict" });
+  const blocked = {
+    ready: false, blockedBy: "context-budget",
+    reason: expect.stringMatching(/strict.*--thread.*--used-tokens.*--window.*--override-context-limit/),
+  };
+  await expect(service.dispatch_prepare({ manifest: dispatchManifest })).resolves.toMatchObject(blocked);
+  await expect(service.dispatch_execute({ ...request, usedTokens: 1 })).resolves.toMatchObject({
+    prepared: blocked, executed: false, spawned: [],
+  });
+  await expect(service.dispatch_prepare({
+    ...request, manifest: { ...dispatchManifest, overrideContextLimit: "Approved exception" },
+  })).resolves.toMatchObject({ ready: true, contextDecision: { action: "overridden" } });
+  expect(await service.compliance_status(null)).toMatchObject({
+    summary: { overrideCount: 1 }, receipts: [{ overrideContextReason: "Approved exception" }],
+  });
+  await expect(service.dispatch_prepare({ ...request, usedTokens: 1, modelContextWindow: 100 }))
+    .resolves.toMatchObject({ ready: true });
+  await service.watchdog_report_context({ ...request, usedTokens: 1, modelContextWindow: 100 });
+  await expect(service.dispatch_prepare(request)).resolves.toMatchObject({ ready: true });
+  for (const policy of ["progressive", "advisory"] as const) {
+    await service.watchdog_update_config({ policy });
+    await expect(service.dispatch_prepare({ manifest: dispatchManifest })).resolves.toMatchObject({
+      ready: true, warnings: expect.arrayContaining([expect.stringMatching(/context.*unknown/i)]),
+    });
+  }
+});
+
+it("validates dispatch plugin directories on both RPCs and falls back to the server directory", async () => {
+  const service = createHarnessService({ store: createHarnessStore(memoryKv()), pluginDir: "/bundled" });
+  const request = { manifest: dispatchManifest };
+  for (const pluginDir of ["relative", "/bundled\u0000skills", "/bundled\nskills", "/bundled\u007f", "/" + "a".repeat(512)]) {
+    await expect(service.dispatch_prepare({ ...request, pluginDir })).rejects.toThrow(/pluginDir/);
+    await expect(service.dispatch_execute({ ...request, pluginDir, dryRun: true })).rejects.toThrow(/pluginDir/);
+  }
+  for (const pluginDir of [undefined, "/alternate plugin"]) {
+    const { prepared } = await service.dispatch_execute({ ...request, pluginDir, dryRun: true });
+    expect(prepared).toMatchObject({
+      ready: true, units: expect.arrayContaining([expect.objectContaining({
+        promptText: expect.stringContaining(`${pluginDir ?? "/bundled"}/skills/tdd/SKILL.md`),
+      })]),
+    });
+  }
+});
+
+it.each(["malformed-json", "invalid-id", "receipt-write"] as const)(
+  "reports untracked spawns when %s prevents tracking",
+  async (failure) => {
+    const kv = memoryKv();
+    const spawnThread = vi.fn(async () => {
+      if (failure === "malformed-json") return "password=sample-secret-value";
+      return JSON.stringify({ id: failure === "invalid-id" ? "invalid id" : "thread-report" });
+    });
+    const service = createHarnessService({
+      store: createHarnessStore({
+        ...kv,
+        async set(key, value) {
+          if (failure === "receipt-write" && key === "harness:dispatch:receipts" &&
+              JSON.stringify(value).includes("thread-report")) {
+            throw new Error("password=sample-secret-value");
+          }
+          await kv.set(key, value);
+        },
+      }),
+      spawnThread,
+    });
+    const request = { manifest: { ...dispatchManifest, units: dispatchManifest.units.slice(0, 1) } };
+    for (let attempt = 0; attempt < 2; attempt++) {
+      const result = await service.dispatch_execute(request);
+      expect(result).toMatchObject({
+        executed: false, spawned: [],
+        failures: [{ unitId: "report", code: "untracked-spawn", error: expect.any(String) }],
+      });
+    }
+    expect(spawnThread).toHaveBeenCalledOnce();
+    const status = await service.compliance_status(null);
+    const attention = await service.attention_list(null);
+    expect(status.findings).toEqual([expect.objectContaining({
+      kind: "untracked-spawn", severity: "high", receiptId: status.receipts[0].id,
+      threadId: failure === "receipt-write" ? "thread-report" : null,
+    })]);
+    expect(attention.items).toEqual([expect.objectContaining({ severity: "high", kind: "finding" })]);
+    expect(JSON.stringify({ status, attention })).not.toContain("sample-secret-value");
+  },
+);
+
 it("blocks dispatch against the latest context, audits overrides and preserves successful units on partial failure", async () => {
   const { kv } = setup();
   const promptFiles: string[] = [];
@@ -1009,10 +1097,13 @@ it("supports new CLI groups, repeatable exclusions, block exit codes and safe di
     .toMatchObject({ exitCode: 0, stdout: expect.stringContaining("warn") });
   expect(await cli("dispatch", "manifest.json", "--used-tokens", "150000", "--window", "500000", "--execute"))
     .toMatchObject({ exitCode: 2, stdout: expect.stringContaining("context-budget") });
-  expect(await cli("dispatch", "manifest.json", "--exclude-provider", "claude"))
+  expect(await cli("dispatch", "manifest.json"))
+    .toMatchObject({ exitCode: 2, stdout: expect.stringContaining("requires known context") });
+  const knownContext = ["--used-tokens", "1000", "--window", "500000"];
+  expect(await cli("dispatch", "manifest.json", ...knownContext, "--exclude-provider", "claude"))
     .toMatchObject({ exitCode: 0, stdout: expect.stringContaining("Prepared") });
   expect(spawnThread).not.toHaveBeenCalled();
-  const execution = await cli("dispatch", "manifest.json", "--approved-by-owner", "--execute", "--json");
+  const execution = await cli("dispatch", "manifest.json", ...knownContext, "--approved-by-owner", "--execute", "--json");
   expect(execution.exitCode).toBe(0);
   expect(spawnThread).toHaveBeenCalledOnce();
   expect(spawnThread.mock.calls[0]).toEqual([expect.arrayContaining(["--project", deps.projectId, "--parent-thread", deps.threadId])]);
