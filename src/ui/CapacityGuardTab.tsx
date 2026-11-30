@@ -5,6 +5,7 @@ import { Checkbox } from "../../components/ui/checkbox";
 import { Icon } from "../../components/ui/icon";
 import { cn } from "../../lib/utils";
 import {
+  Badge,
   Modal,
   PACK_IDS,
   Panel,
@@ -109,6 +110,7 @@ export function CapacityGuardTab() {
       : [{ ...pack, enabled: config?.enabledPacks[id] ?? pack.enabled }];
   });
   const pool = guard?.poolCapacity;
+  const hasPoolCapacity = pool !== undefined && pool.available && pool.pools.length > 0;
   const events = guard?.events ?? [];
   return (
     <div
@@ -249,8 +251,11 @@ export function CapacityGuardTab() {
         </div>
 
         <div className="flex min-w-0 flex-col gap-4 lg:col-span-5 lg:@max-4xl:col-span-full @container">
-          <Panel title={m.capacityAndGuard.poolCapacity}>
-            {pool !== undefined && pool.available && pool.pools.length > 0 ? (
+          <Panel
+            title={m.capacityAndGuard.poolCapacity}
+            action={hasPoolCapacity && pool.source !== "standalone" ? <Badge className="font-mono">{pool.source}</Badge> : undefined}
+          >
+            {hasPoolCapacity ? (
               <ul className="space-y-3">
                 {pool.pools.map((item) => {
                   const state = STATE_LABEL[item.state];
@@ -284,12 +289,7 @@ export function CapacityGuardTab() {
                   <Icon name="Info" className="size-4" />
                   {m.overview.standalone}
                 </div>
-                <p className="mt-1 text-xs">
-                  {t(
-                    "The plugin works without account-pool-balanced. When it is installed, pool capacity appears here automatically.",
-                    "O plugin funciona sem account-pool-balanced. Quando estiver instalado, a capacidade da pool aparece aqui automaticamente.",
-                  )}
-                </p>
+                <p className="mt-1 text-xs">{m.capacityAndGuard.poolStandaloneDescription}</p>
               </div>
             )}
           </Panel>

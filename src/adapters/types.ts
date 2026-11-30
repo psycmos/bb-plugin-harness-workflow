@@ -15,6 +15,7 @@ export interface DiscoveredProviderModel {
 export interface BbRuntimeProbe {
   listPlugins: () => Promise<InstalledPluginEntry[]>;
   callPluginRpc?: <T = unknown>(pluginId: string, method: string, input?: unknown) => Promise<T>;
+  readPoolSummaryCli?: (pluginId: string) => Promise<unknown>;
   listProviderModels?: () => Promise<DiscoveredProviderModel[]>;
 }
 
@@ -22,6 +23,7 @@ export type OptionalIntegrationId = "crew" | "firstmate-crew" | "account-pool-ba
 
 export interface IntegrationHealth {
   id: OptionalIntegrationId;
+  detectedPluginId?: string | null;
   installed: boolean;
   running: boolean;
   status: "connected" | "not_installed" | "disabled" | "unavailable";
@@ -31,7 +33,7 @@ export interface IntegrationHealth {
 }
 
 export interface PoolCapacitySnapshot {
-  source: "account-pool-balanced" | "standalone";
+  source: "account-pool-balanced" | "account-pool" | "standalone";
   available: boolean;
   pools: Array<{
     poolKey: string;

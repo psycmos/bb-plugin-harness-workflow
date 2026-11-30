@@ -9,6 +9,7 @@ import type {
 
 const integrationIds = ["crew", "firstmate-crew", "account-pool-balanced"] as const;
 const poolId = "account-pool-balanced";
+type PoolSource = Exclude<PoolCapacitySnapshot["source"], "standalone">;
 
 const details: Record<IntegrationHealth["status"], string> = {
   connected: "Plugin is running.",
@@ -23,13 +24,25 @@ function record(value: unknown): Record<string, unknown> | undefined {
     : undefined;
 }
 
-function findPlugin(plugins: InstalledPluginEntry[], id: OptionalIntegrationId) {
-  const variant = new RegExp(`(?:^|[-_.])${id}(?:$|[-_.])`);
+function findPlugin(plugins: InstalledPluginEntry[], id: OptionalIntegrationId | PoolSource) {
+  const excludeBalanced = id === "account-pool" ? "(?!-balanced(?:$|[-_.]))" : "";
+  const variant = new RegExp(`(?:^|[-_.])${id}${excludeBalanced}(?:$|[-_.])`);
   return plugins.find((plugin) => plugin?.id === id) ?? plugins.find((plugin) => {
     if (typeof plugin?.id !== "string") return false;
     const name = plugin.id.split("/").at(-1) ?? "";
     return variant.test(name) && (id !== "crew" || !name.includes("firstmate-crew"));
   });
+}
+
+function findPoolPlugin(plugins: InstalledPluginEntry[]) {
+  const running = plugins.filter((plugin) => plugin?.status === "running" && plugin.enabled !== false);
+  for (const candidates of [running, plugins]) {
+    for (const source of [poolId, "account-pool"] as const) {
+      const plugin = findPlugin(candidates, source);
+      if (plugin) return { plugin, source };
+    }
+  }
+  return undefined;
 }
 
 function pluginHealth(id: OptionalIntegrationId, plugin: InstalledPluginEntry | undefined): IntegrationHealth {
@@ -41,7 +54,9 @@ function pluginHealth(id: OptionalIntegrationId, plugin: InstalledPluginEntry | 
     } else status = "unavailable";
   }
   return {
-    id, installed: plugin !== undefined, running: status === "connected", status,
+    id,
+    ...(id === poolId ? { detectedPluginId: plugin?.id ?? null } : {}),
+    installed: plugin !== undefined, running: status === "connected", status,
     version: typeof plugin?.version === "string" ? plugin.version : null,
     detail: details[status],
   };
@@ -51,12 +66,41 @@ function isPercent(value: unknown): value is number {
   return typeof value === "number" && value >= 0 && value <= 100;
 }
 
-function normalizePoolCapacity(payload: unknown): PoolCapacitySnapshot | undefined {
+function readyAccountCount(value: unknown): number {
+  return typeof value === "number" && Number.isSafeInteger(value) && value >= 0 ? value : 0;
+}
+
+function normalizePoolCapacity(payload: unknown, source: PoolSource): PoolCapacitySnapshot | undefined {
   const envelope = record(payload);
   const summary = record(envelope?.summary) ?? record(envelope?.data) ?? envelope;
   const rawPools = Array.isArray(payload) ? payload : summary?.pools;
   const poolMap = record(rawPools);
-  if (!Array.isArray(rawPools) && !poolMap) return undefined;
+  if (!Array.isArray(rawPools) && !poolMap) {
+    const providers = record(summary?.providers);
+    if (!providers || summary?.available === false) return undefined;
+
+    const entries = Object.entries(providers);
+    let hasSummary = entries.length === 0;
+    const pools: PoolCapacitySnapshot["pools"] = [];
+    const usageEntries: Array<[string, number]> = [];
+    for (const [poolKey, value] of entries) {
+      const provider = record(value);
+      if (!provider || typeof provider.readyCount !== "number" || !poolKey.trim()) continue;
+      const { readyCount, totalEnabled, minUsedPercent, exhausted } = provider;
+      hasSummary = true;
+      if (totalEnabled === 0 && readyCount === 0) continue;
+
+      const readyAccounts = readyAccountCount(readyCount);
+      const usedPercent = isPercent(minUsedPercent) ? minUsedPercent : null;
+      const state = exhausted === true || readyAccounts === 0 || (usedPercent !== null && usedPercent >= 95)
+        ? "red"
+        : usedPercent === null || usedPercent >= 60 ? "yellow" : "green";
+      pools.push({ poolKey, state, usedPercent, readyAccounts });
+      if (usedPercent !== null) usageEntries.push([poolKey, usedPercent]);
+    }
+    if (!hasSummary) return undefined;
+    return { source, available: true, pools, usageMap: Object.fromEntries(usageEntries) };
+  }
 
   const entries = Array.isArray(rawPools)
     ? rawPools.map((pool): [string, unknown] => ["", pool])
@@ -72,8 +116,7 @@ function normalizePoolCapacity(payload: unknown): PoolCapacitySnapshot | undefin
       poolKey,
       state: state === "green" || state === "yellow" || state === "red" ? state : "unknown",
       usedPercent: isPercent(usedPercent) ? usedPercent : null,
-      readyAccounts: typeof readyAccounts === "number" && Number.isSafeInteger(readyAccounts) && readyAccounts >= 0
-        ? readyAccounts : 0,
+      readyAccounts: readyAccountCount(readyAccounts),
     });
   }
   if (entries.length > 0 && pools.length === 0) return undefined;
@@ -82,20 +125,25 @@ function normalizePoolCapacity(payload: unknown): PoolCapacitySnapshot | undefin
     Object.entries(record(summary?.usageMap) ?? {}).filter((entry): entry is [string, number] =>
       isPercent(entry[1])),
   );
-  return { source: poolId, available: summary?.available !== false, pools, usageMap };
+  return { source, available: summary?.available !== false, pools, usageMap };
 }
 
-async function readPoolCapacity(probe: BbRuntimeProbe, installedId: string) {
-  for (const id of new Set([poolId, installedId])) {
+async function readPoolCapacity(probe: BbRuntimeProbe, installedId: string, source: PoolSource) {
+  for (const id of new Set([installedId, source])) {
     for (const method of ["status", "poolSummary"]) {
       try {
-        if (!probe.callPluginRpc) return undefined;
-        const capacity = normalizePoolCapacity(await probe.callPluginRpc(id, method, null));
+        const capacity = normalizePoolCapacity(await probe.callPluginRpc?.(id, method, null), source);
         if (capacity?.available) return capacity;
       } catch {
         // The other read-only endpoint may still be available.
       }
     }
+  }
+  try {
+    const capacity = normalizePoolCapacity(await probe.readPoolSummaryCli?.(installedId), source);
+    if (capacity?.available) return capacity;
+  } catch {
+    // The public CLI summary may also be unavailable.
   }
   return undefined;
 }
@@ -123,15 +171,12 @@ export async function probeOptionalIntegrations(probe: BbRuntimeProbe): Promise<
 }> {
   const errors: string[] = [];
   let integrations: IntegrationHealth[];
-  let poolPluginId: string = poolId;
+  let pool: ReturnType<typeof findPoolPlugin>;
   try {
     const plugins = await probe.listPlugins();
     if (!Array.isArray(plugins)) throw new TypeError("Expected a list of plugins.");
-    integrations = integrationIds.map((id) => {
-      const plugin = findPlugin(plugins, id);
-      if (id === poolId && plugin) poolPluginId = plugin.id;
-      return pluginHealth(id, plugin);
-    });
+    pool = findPoolPlugin(plugins);
+    integrations = integrationIds.map((id) => pluginHealth(id, id === poolId ? pool?.plugin : findPlugin(plugins, id)));
     for (const health of integrations) {
       if (health.status === "unavailable") errors.push(`${health.id}: Plugin is not running.`);
     }
@@ -145,8 +190,8 @@ export async function probeOptionalIntegrations(probe: BbRuntimeProbe): Promise<
 
   let capacity: PoolCapacitySnapshot = { source: "standalone", available: false, pools: [], usageMap: {} };
   const poolHealth = integrations.find(({ id }) => id === poolId);
-  if (poolHealth?.running) {
-    const snapshot = await readPoolCapacity(probe, poolPluginId);
+  if (pool && poolHealth?.running) {
+    const snapshot = await readPoolCapacity(probe, pool.plugin.id, pool.source);
     if (snapshot) {
       capacity = snapshot;
       poolHealth.summary = { pools: snapshot.pools, usageMap: snapshot.usageMap };

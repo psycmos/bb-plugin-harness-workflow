@@ -1,3 +1,6 @@
+import { execFile } from "node:child_process";
+import { existsSync } from "node:fs";
+import { dirname, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { defineRpcContract, type BbPluginApi } from "@get-bb/plugin-sdk";
 import { z } from "zod";
@@ -24,6 +27,7 @@ import {
 
 const integrationSchema = z.object({
   id: z.enum(["crew", "firstmate-crew", "account-pool-balanced"]),
+  detectedPluginId: z.string().nullable().optional(),
   installed: z.boolean(),
   running: z.boolean(),
   status: z.enum(["connected", "not_installed", "disabled", "unavailable"]),
@@ -32,7 +36,7 @@ const integrationSchema = z.object({
   summary: z.record(z.string(), z.unknown()).optional(),
 });
 const poolCapacitySchema = z.object({
-  source: z.enum(["account-pool-balanced", "standalone"]),
+  source: z.enum(["account-pool-balanced", "account-pool", "standalone"]),
   available: z.boolean(),
   pools: z.array(z.object({
     poolKey: z.string(),
@@ -236,7 +240,17 @@ function normalizeModels(entries: unknown[], providerId?: string) {
   });
 }
 
+function resolveBbCli() {
+  if (process.env.BB_CLI) return process.env.BB_CLI;
+  if (process.argv[1]) {
+    const packagedCli = resolve(dirname(process.argv[1]), "..", "..", "host-daemon", "dist", "bb");
+    if (existsSync(packagedCli)) return packagedCli;
+  }
+  return "bb";
+}
+
 export function createBbRuntimeProbe(bb: BbPluginApi): BbRuntimeProbe {
+  let poolSummary: { expiresAt: number; result: Promise<unknown> } | undefined;
   function readSdk() {
     try {
       return bb.sdk;
@@ -264,10 +278,24 @@ export function createBbRuntimeProbe(bb: BbPluginApi): BbRuntimeProbe {
       try {
         return await call(method) as T;
       } catch (error) {
-        const isPool = pluginId === "account-pool-balanced" || pluginId.endsWith("/account-pool-balanced");
+        const name = pluginId.split("/").at(-1);
+        const isPool = name === "account-pool-balanced" || name === "account-pool";
         if (!isPool || method !== "status") throw error;
         return await call("status.get") as T;
       }
+    },
+    readPoolSummaryCli() {
+      const now = Date.now();
+      if (poolSummary && now < poolSummary.expiresAt) return poolSummary.result;
+
+      const result = new Promise<string>((resolveOutput, reject) => {
+        execFile(resolveBbCli(), ["pool", "status", "--summary"], { timeout: 5000 }, (error, stdout) => {
+          if (error) reject(error);
+          else resolveOutput(stdout);
+        });
+      }).then((stdout): unknown => JSON.parse(stdout)).catch(() => undefined);
+      poolSummary = { expiresAt: now + 30_000, result };
+      return result;
     },
     async listProviderModels() {
       try {
