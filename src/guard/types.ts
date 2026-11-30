@@ -8,7 +8,8 @@ export type GuardRulePackId =
   | "git-safety"
   | "secrets-exfiltration"
   | "database-irreversible"
-  | "plugin-runtime-safety";
+  | "plugin-runtime-safety"
+  | "harness-discipline";
 
 export interface GuardLocalizedText {
   en: string;
@@ -79,6 +80,7 @@ export const GuardRulePackIdSchema = z.enum([
   "secrets-exfiltration",
   "database-irreversible",
   "plugin-runtime-safety",
+  "harness-discipline",
 ]);
 
 export const GuardConfigSchema = z.object({

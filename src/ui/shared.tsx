@@ -198,7 +198,7 @@ export const ROLES: readonly RoleId[] = [
   "firstMate", "coordinator", "integrator", "reviewer", "worker", "triager", "arbiter",
 ];
 export const PACK_IDS: readonly GuardRulePackId[] = [
-  "destructive-fs", "git-safety", "secrets-exfiltration", "database-irreversible", "plugin-runtime-safety",
+  "destructive-fs", "git-safety", "secrets-exfiltration", "database-irreversible", "plugin-runtime-safety", "harness-discipline",
 ];
 export const VARIANTS: readonly TriageVariant[] = ["direct", "short_sequence", "wave_lot", "read_only", "suspended"];
 export const FLAG_LABELS: Record<keyof TriageRecord["flags"], Localized> = {

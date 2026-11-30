@@ -122,6 +122,7 @@ export function summarizeGuardEvents(events: readonly GuardAuditEvent[]): GuardE
       "secrets-exfiltration": 0,
       "database-irreversible": 0,
       "plugin-runtime-safety": 0,
+      "harness-discipline": 0,
     },
     bySeverity: { critical: 0, high: 0, medium: 0 },
   };

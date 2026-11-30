@@ -15,6 +15,7 @@ export const DEFAULT_GUARD_CONFIG: GuardConfig = {
     "secrets-exfiltration": true,
     "database-irreversible": true,
     "plugin-runtime-safety": true,
+    "harness-discipline": true,
   },
   disabledRuleIds: [],
   maxAuditEvents: 200,
@@ -240,7 +241,7 @@ function collect(input: string, depth: number, out: Statement[]): void {
 }
 
 /*
- * The parse of the last command is cached only while an evaluation scope is open, so that the eight
+ * The parse of the last command is cached only while an evaluation scope is open, so that all
  * rules of one evaluation share a single parse. The cache is always emptied in a `finally`, which means
  * no clear-text command stays in module state once `evaluateCommand` has returned.
  */
@@ -658,6 +659,63 @@ function matchChmod777Recursive(command: string): boolean {
   });
 }
 
+function matchesBb(command: string, group: string, test: (args: string[]) => boolean): boolean {
+  return someStage(command, (stage) => {
+    const { program, args } = programOf(stage.tokens);
+    if (program !== "bb" || args[0] !== group) return false;
+
+    const commandArgs: string[] = [];
+    for (let i = 1; i < args.length; i++) {
+      const redirection = redirectionLength(args, i);
+      if (redirection > 0) i += redirection - 1;
+      else commandArgs.push(args[i]);
+    }
+    return test(commandArgs);
+  });
+}
+
+function hasReceiptArgument(args: readonly string[]): boolean {
+  for (let i = 0; i < args.length; i++) {
+    const arg = args[i];
+    if (arg === "--") break;
+    if (arg === "--prompt" || arg === "--title" || arg === "--prompt-file") {
+      i++; // These values may contain receipt flags as literal text.
+      continue;
+    }
+    const inlineReceipt = /^--(?:dispatch|harness)-receipt=(.*)$/s.exec(arg);
+    if (inlineReceipt?.[1].trim()) return true;
+    if (arg === "--dispatch-receipt" || arg === "--harness-receipt") {
+      const value = args[i + 1]?.trim();
+      if (value && !value.startsWith("-")) return true;
+    }
+  }
+  return false;
+}
+
+function matchRawThreadSpawn(command: string): boolean {
+  return matchesBb(command, "thread", ([operation, ...args]) =>
+    (operation === "spawn" || operation === "create") && !hasReceiptArgument(args),
+  );
+}
+
+function matchSyncThreadWait(command: string): boolean {
+  return matchesBb(command, "thread", ([operation]) => operation === "wait");
+}
+
+function matchAdhocIntegratorSend(command: string): boolean {
+  return matchesBb(command, "crew", ([operation, target = "", ...message]) =>
+    operation === "send" &&
+    /integrator|integrador/i.test(target) &&
+    !message.some((arg) => /\b(?:PASS|MERGE_READY|manifesto?)\b/i.test(arg)),
+  );
+}
+
+const PLUGIN_MUTATIONS = new Set(["install", "uninstall", "reload", "enable", "disable"]);
+
+function matchPluginMutateActive(command: string): boolean {
+  return matchesBb(command, "plugin", ([operation]) => PLUGIN_MUTATIONS.has(operation));
+}
+
 /* -------------------------------------------------------------------------- */
 /* Rule catalogue (bilingual EN + PT)                                          */
 /* -------------------------------------------------------------------------- */
@@ -885,6 +943,76 @@ export const GUARD_RULE_PACKS: readonly GuardRulePack[] = [
       ),
     ],
   },
+  {
+    id: "harness-discipline",
+    title: { en: "Harness discipline", pt: "Disciplina do harness" },
+    description: {
+      en: "Commands that bypass dispatch, block orchestration, skip integration checks or change active plugins.",
+      pt: "Comandos que contornam o despacho, bloqueiam a orquestração, saltam verificações de integração ou alteram plugins activos.",
+    },
+    rules: [
+      rule(
+        "raw-thread-spawn",
+        "harness-discipline",
+        "high",
+        { en: "Thread launched without a dispatch receipt", pt: "Thread lançada sem recibo de despacho" },
+        {
+          en: "A direct thread launch without a receipt leaves the child outside the dispatch audit.",
+          pt: "O lançamento directo de uma thread sem recibo deixa a thread filha fora da auditoria de despacho.",
+        },
+        {
+          en: "Route the launch through bb harness dispatch and record its receipt.",
+          pt: "Encaminhe o lançamento por bb harness dispatch e registe o recibo.",
+        },
+        safeMatch(matchRawThreadSpawn),
+      ),
+      rule(
+        "sync-thread-wait",
+        "harness-discipline",
+        "medium",
+        { en: "Synchronous thread wait", pt: "Espera síncrona por uma thread" },
+        {
+          en: "bb thread wait holds the orchestration slot until the child responds.",
+          pt: "bb thread wait mantém o lugar de orquestração ocupado até a thread filha responder.",
+        },
+        {
+          en: "Release the turn to idle and let the child completion event resume orchestration.",
+          pt: "Termine o turno em idle e retome a orquestração quando chegar o evento de conclusão da thread filha.",
+        },
+        safeMatch(matchSyncThreadWait),
+      ),
+      rule(
+        "adhoc-integrator-send",
+        "harness-discipline",
+        "high",
+        { en: "Integrator message without review evidence", pt: "Mensagem ao integrador sem provas da revisão" },
+        {
+          en: "An integration handoff needs a review verdict or a reference to the lot manifest.",
+          pt: "O pedido de integração precisa do veredicto da revisão ou de uma referência ao manifesto do lote.",
+        },
+        {
+          en: "Include the PASS or MERGE_READY result and the manifest reference when handing off the lot.",
+          pt: "Inclua o resultado PASS ou MERGE_READY e a referência ao manifesto ao entregar o lote.",
+        },
+        safeMatch(matchAdhocIntegratorSend),
+      ),
+      rule(
+        "plugin-mutate-active",
+        "harness-discipline",
+        "high",
+        { en: "Active plugin change", pt: "Alteração de plugins activos" },
+        {
+          en: "Installing, removing, reloading, enabling or disabling a plugin can interrupt active work.",
+          pt: "Instalar, remover, recarregar, activar ou desactivar um plugin pode interromper trabalho em curso.",
+        },
+        {
+          en: "Apply the plugin change after active work finishes.",
+          pt: "Aplique a alteração ao plugin quando terminar o trabalho em curso.",
+        },
+        safeMatch(matchPluginMutateActive),
+      ),
+    ],
+  },
 ];
 
 export const GUARD_RULES: readonly GuardRule[] = GUARD_RULE_PACKS.flatMap((pack) => pack.rules);
@@ -936,10 +1064,15 @@ const MASKS: ReadonlyArray<Mask> = [
 
 /** Collapses whitespace, masks credentials and cuts to 180 characters. Safe to persist. */
 export function sanitizeCommandPreview(command: string): string {
-  let text = (typeof command === "string" ? command : "").slice(0, PREVIEW_INPUT_CAP);
+  return sanitizeAuditPreview(command, PREVIEW_MAX);
+}
+
+/** Applies the same redaction to audit fields with a different preview limit. */
+export function sanitizeAuditPreview(value: string, maxLength: number): string {
+  let text = (typeof value === "string" ? value : "").slice(0, PREVIEW_INPUT_CAP);
   text = text.replace(/\s+/g, " ").trim();
   for (const [pattern, replacement] of MASKS) {
     text = typeof replacement === "string" ? text.replace(pattern, replacement) : text.replace(pattern, replacement);
   }
-  return text.length > PREVIEW_MAX ? `${text.slice(0, PREVIEW_MAX - 3)}...` : text;
+  return text.length > maxLength ? `${text.slice(0, maxLength - 3)}...` : text;
 }

@@ -375,6 +375,7 @@ it("preserves disabled packs across partial updates at the SDK boundary", async 
           "secrets-exfiltration": true,
           "database-irreversible": true,
           "plugin-runtime-safety": true,
+          "harness-discipline": true,
         },
       },
     });
