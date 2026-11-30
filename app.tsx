@@ -35,45 +35,47 @@ function Header({ tab, onTab }: { tab: TabId; onTab: (tab: TabId) => void }) {
   return (
     <header className="flex shrink-0 flex-col gap-2 border-b border-border px-4 pb-0 pt-3">
       <div className="flex flex-wrap items-center gap-2">
-        <div className="min-w-0 flex-1">
-          <h1 className="truncate text-sm font-semibold">{m.plugin.name}</h1>
-          <p className="truncate text-xs text-muted-foreground">{m.plugin.tagline}</p>
+        <div className="min-w-[12rem] flex-1">
+          <h1 className="break-words text-sm font-semibold">{m.plugin.name}</h1>
+          <p className="break-words text-xs text-muted-foreground">{m.plugin.tagline}</p>
         </div>
-        <span className="rounded-md bg-muted px-2 py-0.5 text-xs font-medium text-muted-foreground" data-testid="mode-badge">
-          {overview?.mode === "enhanced" ? m.overview.enhanced : m.overview.standalone}
-        </span>
-        <span
-          className={cn(
-            "rounded-md px-2 py-0.5 text-xs font-medium",
-            overview?.guardMode === "enforce" ? "bg-destructive/15 text-destructive" : "bg-muted text-muted-foreground",
-          )}
-          data-testid="guard-badge"
-        >
-          {overview?.guardMode === "enforce" ? m.capacityAndGuard.enforce : m.capacityAndGuard.advisory}
-        </span>
-        <div className="flex rounded-md border border-border p-0.5" role="group" aria-label={m.language.label}>
-          {(["en", "pt"] as const).map((value: Locale) => (
-            <button
-              key={value}
-              type="button"
-              aria-pressed={locale === value}
-              onClick={() => void setLocale(value)}
-              className={cn(
-                "rounded px-2 py-0.5 text-xs font-medium transition-colors",
-                locale === value ? "bg-foreground text-background" : "text-muted-foreground hover:bg-state-hover",
-              )}
-              data-testid={`locale-${value}`}
-            >
-              {value === "en" ? m.language.en : m.language.pt}
-            </button>
-          ))}
+        <div className="flex flex-wrap items-center gap-2">
+          <span className="rounded-md bg-muted px-2 py-0.5 text-xs font-medium text-muted-foreground" data-testid="mode-badge">
+            {overview?.mode === "enhanced" ? m.overview.enhanced : m.overview.standalone}
+          </span>
+          <span
+            className={cn(
+              "rounded-md px-2 py-0.5 text-xs font-medium",
+              overview?.guardMode === "enforce" ? "bg-destructive/15 text-destructive" : "bg-muted text-muted-foreground",
+            )}
+            data-testid="guard-badge"
+          >
+            {overview?.guardMode === "enforce" ? m.capacityAndGuard.enforce : m.capacityAndGuard.advisory}
+          </span>
+          <div className="flex rounded-md border border-border p-0.5" role="group" aria-label={m.language.label}>
+            {(["en", "pt"] as const).map((value: Locale) => (
+              <button
+                key={value}
+                type="button"
+                aria-pressed={locale === value}
+                onClick={() => void setLocale(value)}
+                className={cn(
+                  "rounded px-2 py-0.5 text-xs font-medium transition-colors",
+                  locale === value ? "bg-foreground text-background" : "text-muted-foreground hover:bg-state-hover",
+                )}
+                data-testid={`locale-${value}`}
+              >
+                {value === "en" ? m.language.en : m.language.pt}
+              </button>
+            ))}
+          </div>
+          <Button variant="outline" size="sm" onClick={refresh}>
+            <Icon name="RefreshCw" className="size-3.5" />
+            {m.common.refresh}
+          </Button>
         </div>
-        <Button variant="outline" size="sm" onClick={refresh}>
-          <Icon name="RefreshCw" className="size-3.5" />
-          {m.common.refresh}
-        </Button>
       </div>
-      <div role="tablist" aria-label={m.plugin.name} className="flex gap-1 overflow-x-auto">
+      <div role="tablist" aria-label={m.plugin.name} className="flex gap-1 overflow-x-auto overscroll-x-contain">
         {tabs.map((item) => {
           const selected = item.id === tab;
           return (
@@ -89,7 +91,7 @@ function Header({ tab, onTab }: { tab: TabId; onTab: (tab: TabId) => void }) {
               onClick={() => onTab(item.id)}
               onKeyDown={onKey}
               className={cn(
-                "-mb-px shrink-0 border-b-2 px-3 py-1.5 text-sm transition-colors",
+                "min-h-10 shrink-0 whitespace-nowrap border-b-2 px-3 py-2 text-sm transition-colors",
                 selected ? "border-foreground font-medium text-foreground" : "border-transparent text-muted-foreground hover:text-foreground",
               )}
               data-testid={`tab-button-${item.id}`}
@@ -99,9 +101,11 @@ function Header({ tab, onTab }: { tab: TabId; onTab: (tab: TabId) => void }) {
           );
         })}
       </div>
-      <div className="pb-2">
-        <ErrorLine message={visibleError} onClose={() => setDismissed(error)} />
-      </div>
+      {visibleError === null ? null : (
+        <div className="pb-2">
+          <ErrorLine message={visibleError} onClose={() => setDismissed(error)} />
+        </div>
+      )}
     </header>
   );
 }
@@ -112,7 +116,7 @@ function HarnessWorkflowPage() {
     <HarnessProvider>
       <div className="flex h-full min-h-0 flex-1 flex-col overflow-hidden bg-background text-foreground">
         <Header tab={tab} onTab={setTab} />
-        <main className="min-h-0 flex-1 overflow-hidden p-4">
+        <main className="min-h-0 flex-1 overflow-hidden p-3 sm:p-4 @container">
           <div
             role="tabpanel"
             id={`panel-${tab}`}

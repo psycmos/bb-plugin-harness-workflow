@@ -63,7 +63,7 @@ export function ShadowDeciderTab() {
           <div className="text-muted-foreground">{m.shadowDecider.shadowModeDescription}</div>
         </div>
       </div>
-      <div className="grid min-h-0 flex-1 gap-4 xl:grid-cols-2">
+      <div className="grid min-h-0 flex-1 grid-cols-1 gap-4 @4xl:grid-cols-2">
         <Panel title={m.shadowDecider.trial} description={t("Write a request in English or Portuguese.", "Escreve um pedido em inglês ou português.")}>
           <form onSubmit={submit} className="flex flex-col gap-2">
             <label className="text-xs text-muted-foreground" htmlFor="triage-request">
@@ -71,7 +71,7 @@ export function ShadowDeciderTab() {
             </label>
             <textarea
               id="triage-request"
-              className={cn(inputClass, "min-h-24 resize-y")}
+              className={cn(inputClass, "min-h-24 resize-y sm:min-h-24")}
               value={request}
               onChange={(event) => setRequest(event.target.value)}
               placeholder={m.shadowDecider.inputPlaceholder}
@@ -132,7 +132,7 @@ export function ShadowDeciderTab() {
             </Button>
           }
         >
-          <div className="grid grid-cols-3 gap-3 text-sm">
+          <div className="grid grid-cols-[repeat(auto-fit,minmax(min(100%,8.5rem),1fr))] gap-3 text-sm">
             <div className="rounded-md border border-border p-3">
               <div className="text-xs text-muted-foreground">{m.overview.decisions}</div>
               <div className="text-xl font-semibold tabular-nums">{telemetry?.total ?? 0}</div>
@@ -146,7 +146,7 @@ export function ShadowDeciderTab() {
               <div className="text-xl font-semibold tabular-nums">{Math.round(telemetry?.averageLatencyMs ?? 0)} ms</div>
             </div>
           </div>
-          <ul className="mt-3 grid grid-cols-2 gap-2 text-xs sm:grid-cols-3">
+          <ul className="mt-3 grid grid-cols-[repeat(auto-fit,minmax(min(100%,9rem),1fr))] gap-2 text-xs">
             {VARIANTS.map((variant) => (
               <li key={variant} className="flex items-center justify-between gap-2 rounded-md bg-muted px-2 py-1">
                 <span>{variant}</span>
@@ -164,9 +164,11 @@ export function ShadowDeciderTab() {
               {[...records].reverse().map((record) => (
                 <li key={record.id} className="flex flex-wrap items-center gap-2 py-1.5">
                   <span className="text-xs text-muted-foreground">{formatTime(record.timestamp, locale)}</span>
-                  <Badge>{record.variant}</Badge>
-                  <Badge>{record.tier}</Badge>
-                  <span className="min-w-0 flex-1 truncate text-muted-foreground" title={record.request}>
+                  <div className="flex flex-wrap gap-1">
+                    <Badge>{record.variant}</Badge>
+                    <Badge>{record.tier}</Badge>
+                  </div>
+                  <span className="min-w-0 flex-1 basis-40 break-words [overflow-wrap:anywhere] text-muted-foreground" title={record.request}>
                     {record.request}
                   </span>
                 </li>

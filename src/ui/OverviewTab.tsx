@@ -64,7 +64,7 @@ export function OverviewTab() {
       className="flex h-full min-h-0 flex-1 flex-col gap-4 overflow-y-auto"
       data-testid="tab-overview"
     >
-      <section aria-label={m.overview.kpis} className="grid gap-3 sm:grid-cols-2 xl:grid-cols-4">
+      <section aria-label={m.overview.kpis} className="grid grid-cols-[repeat(auto-fit,minmax(min(100%,11rem),1fr))] gap-3">
         {kpis.map((kpi) => (
           <div key={kpi.label} className="rounded-lg border border-border bg-card p-4">
             <div className="text-xs text-muted-foreground">{kpi.label}</div>
@@ -73,7 +73,7 @@ export function OverviewTab() {
           </div>
         ))}
       </section>
-      <div className="grid min-h-0 flex-1 gap-4 xl:grid-cols-2">
+      <div className="grid min-h-0 flex-1 grid-cols-1 gap-4 @4xl:grid-cols-2">
         <Panel
           title={m.overview.errorsAndAlerts}
           description={t("Latest guard, decisor and integration alerts.", "Últimos alertas da guarda, do decisor e das integrações.")}
@@ -91,8 +91,8 @@ export function OverviewTab() {
                       <Badge>{locale === "pt" ? SOURCE_LABEL[alert.source].pt : SOURCE_LABEL[alert.source].en}</Badge>
                       <time className="text-xs text-muted-foreground" dateTime={alert.timestamp} title={alert.timestamp}>{formatTime(alert.timestamp, locale)}</time>
                     </div>
-                    <div className="mt-1 text-sm font-medium">{alert.title}</div>
-                    <div className="text-xs text-muted-foreground">{alert.detail}</div>
+                    <div className="mt-1 min-w-0 break-words [overflow-wrap:anywhere] text-sm font-medium">{alert.title}</div>
+                    <div className="min-w-0 break-words [overflow-wrap:anywhere] text-xs text-muted-foreground">{alert.detail}</div>
                   </div>
                 </li>
               ))}
@@ -111,21 +111,21 @@ export function OverviewTab() {
               const label = INTEGRATION_LABEL[item.id] ?? { en: item.id, pt: item.id };
               return (
                 <li key={item.id} className="rounded-md border border-border p-3">
-                  <div className="flex items-center justify-between gap-2">
-                    <span className="text-sm font-medium">{locale === "pt" ? label.pt : label.en}</span>
+                  <div className="flex flex-wrap items-center justify-between gap-2">
+                    <span className="min-w-0 break-words [overflow-wrap:anywhere] text-sm font-medium">{locale === "pt" ? label.pt : label.en}</span>
                     <span className={cn("rounded-md px-2 py-0.5 text-xs font-medium", statusTone(item.status))}>
                       {statusLabel[item.status]}
                     </span>
                   </div>
                   <div className="mt-1 flex flex-wrap items-center gap-x-3 gap-y-1 text-xs text-muted-foreground">
-                    <span className="inline-flex items-center gap-1 font-mono">{item.id}</span>
+                    <span className="min-w-0 break-words [overflow-wrap:anywhere] font-mono">{item.id}</span>
                     {item.version === null ? (
                       <span>{t("Version unknown", "Versão desconhecida")}</span>
                     ) : (
                       <span>{t("Version", "Versão")} {item.version}</span>
                     )}
                   </div>
-                  {item.detail === "" ? null : <div className="mt-1 text-xs text-muted-foreground">{localizeIntegrationDetail(item.detail, locale)}</div>}
+                  {item.detail === "" ? null : <div className="mt-1 min-w-0 break-words [overflow-wrap:anywhere] text-xs text-muted-foreground">{localizeIntegrationDetail(item.detail, locale)}</div>}
                 </li>
               );
             })}
