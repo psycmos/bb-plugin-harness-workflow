@@ -168,6 +168,21 @@ describe("blind review audit", () => {
     expect(DispatchReceiptSchema.safeParse({ ...receiptInput, createdAt: "yesterday" }).success).toBe(false);
   });
 
+  it.each([
+    ["anthropic", "claude"],
+    [" Claude-Code ", "Anthropic"],
+    ["openai", "codex"],
+    ["google", "gemini"],
+    ["zai", "zhipu"],
+  ])("rejects reviews from the same lab under aliases %s and %s", (authorLab, reviewerLab) => {
+    const receipt = DispatchReceiptSchema.parse({
+      ...receiptInput, units: [{ ...receiptInput.units[0], authorLab }],
+    });
+    expect(() => markReceiptUnitReviewed([receipt], {
+      receiptId: receipt.id, unitId: "unit-a", verdict: "PASS", reviewerLab,
+    })).toThrow(/different lab/i);
+  });
+
   it("tracks review only for executed receipts and keeps REWORK and CHURN pending until an independent PASS", () => {
     const receipt = DispatchReceiptSchema.parse(receiptInput);
     const draft = DispatchReceiptSchema.parse({ ...receiptInput, id: "receipt-draft", executed: false });

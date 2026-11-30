@@ -3,7 +3,7 @@ import { execFile } from "node:child_process";
 import { existsSync } from "node:fs";
 import { mkdtemp, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
-import { dirname, join, resolve } from "node:path";
+import { dirname, isAbsolute, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { defineRpcContract, type BbPluginApi } from "@get-bb/plugin-sdk";
 import { z } from "zod";
@@ -145,7 +145,10 @@ const watchdogState = z.object({ config: WatchdogConfigSchema, summary: watchdog
 
 const dispatchInput = contextMetrics.extend({
   manifest: DispatchManifestSchema,
-  pluginDir: z.string().min(1).max(4096).optional(),
+  pluginDir: z.string().min(1).max(512)
+    .refine((path) => isAbsolute(path) && !/[\x00-\x1f\x7f]/.test(path),
+      "pluginDir must be an absolute path without control characters.")
+    .optional(),
 });
 const strings = z.array(z.string());
 const preparedFields = {
@@ -188,7 +191,9 @@ const preparedDispatchSchema = z.discriminatedUnion("ready", [
 const complianceState = z.object({ receipts: z.array(DispatchReceiptSchema), summary: ComplianceSummarySchema });
 const spawnResultSchema = z.object({ id: snapshotFields.threadId.regex(/^[A-Za-z0-9][A-Za-z0-9._-]*$/) });
 const spawnedUnitSchema = z.object({ unitId: z.string(), threadId: z.string() });
-const spawnFailureSchema = z.object({ unitId: z.string(), error: z.string() });
+const spawnFailureSchema = z.object({
+  unitId: z.string(), error: z.string(), code: z.literal("untracked-spawn").optional(),
+});
 
 export const rpcContract = defineRpcContract({
   get_overview: {
@@ -682,13 +687,13 @@ export function createHarnessService({
     return { config, snapshots, summary: summarizeWatchdog(snapshots, config) };
   }
 
-  async function contextSnapshot(input: z.infer<typeof contextMetrics>) {
+  async function contextSnapshot(input: z.infer<typeof contextMetrics>, allowIncomplete = false) {
     const snapshots = input.threadId ? await store.getWatchdogSnapshots() : [];
     const previous = snapshots.find(({ threadId }) => threadId === input.threadId);
     const usedTokens = input.usedTokens ?? previous?.usedTokens;
     const modelContextWindow = input.modelContextWindow ?? previous?.modelContextWindow;
     if (usedTokens === undefined || modelContextWindow === undefined) {
-      if (input.usedTokens !== undefined || input.modelContextWindow !== undefined) {
+      if (!allowIncomplete && (input.usedTokens !== undefined || input.modelContextWindow !== undefined)) {
         throw new Error("Context checks require both usedTokens and modelContextWindow.");
       }
       return null;
@@ -724,10 +729,11 @@ export function createHarnessService({
   }
 
   async function recordContextFinding(
-    evaluation: WatchdogEvaluation, briefing: z.infer<typeof localizedText>,
+    evaluation: Pick<WatchdogEvaluation, "action" | "level" | "reason" | "threadId" | "overrideReason">,
+    briefing: z.infer<typeof localizedText>,
     { timestamp, taskKey = null, receiptId = null }: { timestamp: string; taskKey?: string | null; receiptId?: string | null },
   ) {
-    if (evaluation.level === "ok") return;
+    if (evaluation.level === "ok" && evaluation.action !== "overridden") return;
     const { threadId, level, overrideReason } = evaluation;
     const override = evaluation.action === "overridden";
     const kind = override ? "context-override" : level === "hard" ? "context-hard" : "context-soft";
@@ -761,16 +767,37 @@ export function createHarnessService({
     const { manifest, pluginDir: skillsDir, ...metrics } = dispatchInput.parse(input);
     const [{ catalog, capacity }, team] = await Promise.all([runtime(), store.getTeam()]);
     return mutate(async () => {
-      const [config, snapshot] = await Promise.all([store.getWatchdogConfig(), contextSnapshot(metrics)]);
+      const [config, snapshot] = await Promise.all([store.getWatchdogConfig(), contextSnapshot(metrics, true)]);
       const evaluation = snapshot && evaluateContextBudget(snapshot, config, {
         operationKind: manifest.operationKind, overrideReason: manifest.overrideContextLimit,
       });
+      let contextDecision: z.infer<typeof preparedFields.contextDecision> = null;
+      let overrideReason = evaluation?.overrideReason ?? null;
+      if (evaluation) {
+        const { action, level, reason } = evaluation;
+        contextDecision = { action, level, reason };
+      } else if (config.policy !== "strict" || manifest.operationKind === "new-wave") {
+        const strict = config.policy === "strict";
+        const justification = manifest.overrideContextLimit;
+        if (strict && justification) {
+          overrideReason = sanitizeAttentionText(justification, 240) || "[redacted]";
+        }
+        contextDecision = {
+          action: strict ? (overrideReason ? "overridden" : "block") : "warn",
+          level: "ok",
+          reason: strict && !overrideReason ? {
+            en: "The strict Watchdog policy requires known context. Use --thread with a saved snapshot, --used-tokens and --window, or --override-context-limit.",
+            pt: "A política strict do Watchdog exige contexto conhecido. Usa --thread com um snapshot guardado, --used-tokens e --window, ou --override-context-limit.",
+          } : {
+            en: "Dispatch context is unknown. Supply --thread with a saved snapshot or both --used-tokens and --window.",
+            pt: "O contexto do despacho é desconhecido. Usa --thread com um snapshot guardado ou indica --used-tokens e --window.",
+          },
+        };
+      }
       const prepared = prepareDispatch(manifest, {
         pluginDir: skillsDir ?? pluginDir, models: catalog, poolUsage: capacity.usageMap,
         roleOverrides: availableOverrides(team, catalog),
-        contextCheck: evaluation
-          ? () => ({ action: evaluation.action, level: evaluation.level, reason: evaluation.reason })
-          : undefined,
+        contextCheck: contextDecision ? () => contextDecision : undefined,
         parentThreadId: metrics.threadId ?? null,
       });
       const timestamp = new Date().toISOString();
@@ -781,6 +808,11 @@ export function createHarnessService({
         await recordContextFinding(evaluation, buildHandoverBriefing(snapshot, { taskKey: taskKey ?? undefined }), {
           timestamp, taskKey, receiptId,
         });
+      }
+      if (!snapshot && contextDecision?.action === "overridden") {
+        await recordContextFinding({
+          ...contextDecision, threadId: metrics.threadId ?? "current-context", overrideReason,
+        }, contextDecision.reason, { timestamp, taskKey, receiptId });
       }
       if (!prepared.ready) {
         if (prepared.blockedBy === "triage-approval") {
@@ -804,7 +836,7 @@ export function createHarnessService({
         id: prepared.receiptId, receiptHash: prepared.receiptHash, createdAt: previous?.createdAt ?? timestamp,
         mode: prepared.mode, operationKind: prepared.operationKind, taskKey, profile: prepared.profile,
         excludedProviders: prepared.excludedProviders, executed: previous?.executed ?? false,
-        overrideContextReason: evaluation?.overrideReason ?? previous?.overrideContextReason ?? null,
+        overrideContextReason: overrideReason ?? previous?.overrideContextReason ?? null,
         units: previous?.units ?? prepared.units.map((unit) => ({
           id: unit.id, kind: unit.kind, title: unit.title, tier: unit.tier, domain: unit.domain,
           authorModelId: unit.author.modelId, authorLab: unit.author.lab,
@@ -827,32 +859,77 @@ export function createHarnessService({
   async function spawnPrepared(prepared: PrepareDispatchReady, initialReceipt: DispatchReceipt) {
     const spawned: z.infer<typeof spawnedUnitSchema>[] = [];
     const failures: z.infer<typeof spawnFailureSchema>[] = [];
+    const previousFindings = await store.getComplianceFindings();
     let receipt = initialReceipt;
     let promptDir: string | undefined;
+
+    async function reportUntrackedSpawn(dedupeKey: string, unitId: string, threadId: string | null) {
+      const detail = threadId === null ? {
+        en: "BB accepted the spawn but returned no valid thread ID.",
+        pt: "O BB aceitou o lançamento mas não devolveu um ID de thread válido.",
+      } : {
+        en: "BB returned a thread ID but saving dispatch progress failed.",
+        pt: "O BB devolveu um ID de thread mas falhou a gravação do progresso do despacho.",
+      };
+      let error = detail.en;
+      try {
+        await mutate(() => recordFinding({
+          kind: "untracked-spawn", severity: "high", timestamp: new Date().toISOString(),
+          threadId, taskKey: receipt.taskKey, receiptId: receipt.id, dedupeKey,
+          title: { en: "Untracked dispatch spawn", pt: "Lançamento de despacho sem registo" },
+          detail,
+        }, `compliance:${dedupeKey}`));
+      } catch {
+        error += " The compliance finding or Attention item could not be saved.";
+      }
+      failures.push({ unitId, code: "untracked-spawn", error });
+    }
+
     try {
       for (const [index, unit] of prepared.units.entries()) {
         let threadId = receipt.units[index].spawnedThreadId;
         if (threadId === null) {
+          const scope = createHash("sha256").update(JSON.stringify([receipt.receiptHash, unit.id])).digest("hex");
+          const dedupeKey = `untracked-spawn:dispatch:${scope}`;
+          if (previousFindings.some((finding) => finding.dedupeKey === dedupeKey)) {
+            failures.push({
+              unitId: unit.id, code: "untracked-spawn",
+              error: "An earlier spawn is untracked. Reconcile it before retrying this unit.",
+            });
+            continue;
+          }
+
+          let response: Awaited<ReturnType<typeof spawnThread>>;
           try {
             promptDir ??= await mkdtemp(join(tmpdir(), "harness-dispatch-"));
             const file = join(promptDir, `${index}.md`);
             await writeFile(file, unit.promptText, { encoding: "utf8", flag: "wx", mode: 0o600 });
-            const response = await spawnThread([...unit.spawnArgs.slice(0, -1), file]);
-            threadId = spawnResultSchema.parse(JSON.parse(typeof response === "string" ? response : response.stdout)).id;
+            response = await spawnThread([...unit.spawnArgs.slice(0, -1), file]);
           } catch {
             failures.push({ unitId: unit.id, error: "BB did not confirm a spawned thread ID." });
             continue;
           }
+          try {
+            threadId = spawnResultSchema.parse(JSON.parse(typeof response === "string" ? response : response.stdout)).id;
+          } catch {
+            await reportUntrackedSpawn(dedupeKey, unit.id, null);
+            continue;
+          }
           const confirmedId = threadId;
-          receipt = await mutate(async () => {
-            const latest = (await store.getDispatchReceipts()).find(({ id }) => id === receipt.id) ?? receipt;
-            const updated = {
-              ...latest, executed: true,
-              units: latest.units.map((entry) => entry.id === unit.id ? { ...entry, spawnedThreadId: confirmedId } : entry),
-            };
-            await saveReceipt(updated);
-            return updated;
-          });
+          try {
+            receipt = await mutate(async () => {
+              const latest = (await store.getDispatchReceipts()).find(({ id }) => id === receipt.id) ?? receipt;
+              const updated = {
+                ...latest, executed: true,
+                units: latest.units.map((entry) => entry.id === unit.id ? { ...entry, spawnedThreadId: confirmedId } : entry),
+              };
+              await saveReceipt(updated);
+              return updated;
+            });
+          } catch {
+            await reportUntrackedSpawn(dedupeKey, unit.id, confirmedId);
+            continue;
+          }
         }
         spawned.push({ unitId: unit.id, threadId });
       }
