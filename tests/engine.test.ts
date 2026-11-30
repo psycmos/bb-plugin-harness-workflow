@@ -2,9 +2,9 @@ import { describe, expect, it } from "vitest";
 import { readdirSync } from "node:fs";
 import {
   DEFAULT_MODELS, DEFAULT_ROLE_GUIDE, DEFAULT_TEAM_TEMPLATES, assignWave,
-  getEffectiveRolePolicy, mergeDynamicModels, parsePlanContract, validatePlanContract,
+  getEffectiveRolePolicy, matchesExcludedProvider, mergeDynamicModels, parsePlanContract, validatePlanContract,
   summarizeTriageTelemetry, triageRecordSchema, triageRequest,
-  catalogModelSchema, roleGuideEntrySchema, teamTemplateSchema,
+  catalogModelSchema, roleGuideEntrySchema, teamTemplateSchema, waveAssignmentResultSchema,
   type CatalogModel, type PlanTask, type Tier,
 } from "../src/engine/index";
 
@@ -249,6 +249,98 @@ describe("wave assignments", () => {
     expect(() => assignWave(exampleWave(exampleTask({ ownedPaths: [] })))).toThrow(/ownedPaths/);
     expect(() => assignWave(exampleWave(exampleTask()), { wave: 2 })).toThrow(/wave 2/i);
     expect(() => assignWave(exampleWave(exampleTask()), { models: [] })).toThrow(/eligible author/i);
+  });
+
+  it("matches excluded providers across case, whitespace, direct IDs, labs and aliases", () => {
+    const sonnet = DEFAULT_MODELS.find((m) => m.id === "claude-code/claude-sonnet-4-6")!;
+    const openrouterClaude: CatalogModel = {
+      ...sonnet, id: "openrouter/anthropic/claude-sonnet-4-6", provider: "openrouter", lab: "anthropic",
+    };
+    const codex = DEFAULT_MODELS.find((m) => m.id === "codex/gpt-5.4")!;
+    const geminiFlash = DEFAULT_MODELS.find((m) => m.id === "acp-opencode/google/gemini-3-flash-preview")!;
+    const antigravityModel: CatalogModel = {
+      ...geminiFlash, id: "antigravity/custom-model", provider: "antigravity", model: "custom-model", lab: "unknown",
+    };
+    const geminiCliModel: CatalogModel = {
+      ...geminiFlash, id: "gemini-cli/custom-model", provider: "gemini-cli", model: "custom-model", lab: "unknown",
+    };
+    const qwen = DEFAULT_MODELS.find((m) => m.id === "acp-opencode/ollama/qwen3-coder")!;
+
+    expect(matchesExcludedProvider(sonnet, ["  CLAUDE  "])).toBe(true);
+    expect(matchesExcludedProvider(openrouterClaude, ["claude"])).toBe(true);
+    expect(matchesExcludedProvider(openrouterClaude, ["claude-code"])).toBe(true);
+    expect(matchesExcludedProvider(sonnet, ["Anthropic"])).toBe(true);
+    expect(matchesExcludedProvider(codex, ["claude"])).toBe(false);
+
+    expect(matchesExcludedProvider(codex, ["OPENAI"])).toBe(true);
+    expect(matchesExcludedProvider(codex, [" codex "])).toBe(true);
+    expect(matchesExcludedProvider(sonnet, ["codex"])).toBe(false);
+
+    expect(matchesExcludedProvider(geminiFlash, ["gemini"])).toBe(true);
+    expect(matchesExcludedProvider(geminiFlash, ["Google"])).toBe(true);
+    expect(matchesExcludedProvider(antigravityModel, ["gemini"])).toBe(true);
+    expect(matchesExcludedProvider(antigravityModel, ["google"])).toBe(true);
+    expect(matchesExcludedProvider(geminiCliModel, ["google"])).toBe(true);
+    expect(matchesExcludedProvider(qwen, ["gemini"])).toBe(false);
+
+    expect(matchesExcludedProvider(codex, ["codex/gpt-5.4"])).toBe(true);
+    expect(matchesExcludedProvider(DEFAULT_MODELS[0], ["codex/gpt-5.4"])).toBe(false);
+    expect(matchesExcludedProvider(qwen, ["acp-opencode"])).toBe(true);
+    expect(matchesExcludedProvider(sonnet, ["", "   "])).toBe(false);
+    expect(matchesExcludedProvider(sonnet, undefined)).toBe(false);
+  });
+
+  it("excludes providers from authors, task reviewers and lot reviewers and populates normalized excludedProviders", () => {
+    const plan = exampleWave(
+      exampleTask({ id: "task-a", tier: "T2", ownedPaths: ["src/a.ts"] }),
+      exampleTask({ id: "task-b", tier: "T3", ownedPaths: ["src/b.ts"] }),
+    );
+    const result = assignWave(plan, {
+      profile: "quality",
+      models: DEFAULT_MODELS,
+      excludeProviders: ["  Claude ", "claude", "OPENAI"],
+    });
+    expect(waveAssignmentResultSchema.parse(result)).toEqual(result);
+    expect(result.excludedProviders).toEqual(["claude", "openai"]);
+    for (const assignment of result.assignments) {
+      expect(assignment.author.lab).not.toBe("anthropic");
+      expect(assignment.author.lab).not.toBe("openai");
+      expect(assignment.author.provider).not.toBe("claude-code");
+      expect(assignment.author.provider).not.toBe("codex");
+      for (const reviewer of assignment.reviewers) {
+        expect(reviewer.lab).not.toBe("anthropic");
+        expect(reviewer.lab).not.toBe("openai");
+      }
+    }
+    for (const reviewer of result.lotReview.reviewers) {
+      expect(reviewer.lab).not.toBe("anthropic");
+      expect(reviewer.lab).not.toBe("openai");
+    }
+  });
+
+  it("warns and falls back when worker or reviewer roleOverrides are excluded, and throws only if zero authors remain", () => {
+    const plan = exampleWave(exampleTask({ tier: "T2" }));
+    const result = assignWave(plan, {
+      models: DEFAULT_MODELS,
+      roleOverrides: {
+        worker: "claude-code/claude-sonnet-4-6",
+        reviewer: "claude-code/claude-opus-4-6",
+      },
+      excludeProviders: ["claude"],
+    });
+    expect(result.assignments[0].author.provider).not.toBe("claude-code");
+    expect(result.assignments[0].author.lab).not.toBe("anthropic");
+    expect(result.assignments[0].reviewers.every((r) => r.lab !== "anthropic")).toBe(true);
+    expect(result.lotReview.reviewers.every((r) => r.lab !== "anthropic")).toBe(true);
+    expect(result.assignments[0].warnings).toEqual(expect.arrayContaining([
+      expect.stringMatching(/worker override.*claude-code\/claude-sonnet-4-6.*excluded/i),
+      expect.stringMatching(/reviewer override.*claude-code\/claude-opus-4-6.*excluded/i),
+    ]));
+
+    expect(() => assignWave(plan, {
+      models: DEFAULT_MODELS,
+      excludeProviders: ["claude", "codex", "google", "open-weights"],
+    })).toThrow(/no eligible author/i);
   });
 });
 

@@ -1,0 +1,445 @@
+import { join } from "node:path";
+import { describe, expect, it, vi } from "vitest";
+import { DEFAULT_MODELS } from "../src/engine/index";
+import {
+  DispatchManifestSchema,
+  DispatchModeSchema,
+  DispatchOperationKindSchema,
+  DispatchUnitInputSchema,
+  DispatchUnitKindSchema,
+  DispatchWorkspaceModeSchema,
+  buildSpawnArgv,
+  computeDispatchReceiptHash,
+  prepareDispatch,
+  resolveUnitSkills,
+  resolveUnitWorkspace,
+} from "../src/dispatch/index";
+
+const pluginDir = join("plugins", "harness-workflow");
+
+describe("dispatch schemas", () => {
+  it("parses valid enums and applies unit and manifest defaults", () => {
+    expect(DispatchModeSchema.options).toEqual(["wave-graph", "draft-pr", "readonly-artifact", "t1-fast"]);
+    expect(DispatchUnitKindSchema.options).toEqual(["code", "readonly", "artifact"]);
+    expect(DispatchOperationKindSchema.options).toEqual(["new-wave", "review", "rework", "cleanup"]);
+    expect(DispatchWorkspaceModeSchema.options).toEqual(["new-worktree", "existing-workspace", "personal-workspace"]);
+
+    const manifest = DispatchManifestSchema.parse({
+      taskKey: "EX-10",
+      request: "Implement search helper",
+      units: [{ id: "u1", title: "Search helper", prompt: "Implement src/search.ts" }],
+    });
+    expect(manifest).toMatchObject({
+      taskKey: "EX-10",
+      mode: "draft-pr",
+      operationKind: "new-wave",
+      profile: "balanced",
+      baseBranch: "origin/main",
+      excludeProviders: [],
+      approvedByOwner: false,
+    });
+    expect(manifest.units[0]).toMatchObject({
+      id: "u1",
+      kind: "code",
+      tier: "T2",
+      domain: "general",
+      ownedPaths: [],
+      verifyCmd: "npm test",
+      extraSkills: [],
+    });
+  });
+
+  it("requires prompt or promptFile, valid unit IDs, unique IDs and safe extraSkills", () => {
+    expect(DispatchUnitInputSchema.safeParse({ id: "u1", title: "No instructions" }).success).toBe(false);
+    expect(DispatchUnitInputSchema.safeParse({ id: "u1", title: "Blank", prompt: "   " }).success).toBe(false);
+    expect(DispatchUnitInputSchema.safeParse({ id: "u1", title: "Via file", promptFile: "prompts/u1.md" }).success).toBe(true);
+    expect(DispatchUnitInputSchema.safeParse({ id: "bad id!", title: "Bad", prompt: "go" }).success).toBe(false);
+    expect(DispatchUnitInputSchema.safeParse({ id: "u1", title: "Traversal", prompt: "go", extraSkills: ["../secret"] }).success).toBe(false);
+
+    const dup = DispatchManifestSchema.safeParse({
+      taskKey: "EX-10",
+      request: "Implement helpers",
+      units: [
+        { id: "dup", title: "First", prompt: "one" },
+        { id: "dup", title: "Second", prompt: "two" },
+      ],
+    });
+    expect(dup.success).toBe(false);
+  });
+});
+
+describe("resolveUnitWorkspace", () => {
+  it("reuses an explicit workspacePath without creating a new worktree", () => {
+    expect(resolveUnitWorkspace({ kind: "code", workspacePath: "  /workspaces/workspace-alpha  " })).toEqual({
+      mode: "existing-workspace",
+      target: "/workspaces/workspace-alpha",
+      spawnArgs: ["--environment", "/workspaces/workspace-alpha"],
+    });
+  });
+
+  it("allocates a new Git worktree for code units without workspacePath", () => {
+    expect(resolveUnitWorkspace({ kind: "code" })).toEqual({
+      mode: "new-worktree",
+      target: "origin/main",
+      spawnArgs: ["--new-environment", "worktree", "--base-branch", "origin/main"],
+    });
+    expect(resolveUnitWorkspace({ kind: "code", baseBranch: "feat/demo", workspacePath: "   " }, "origin/dev")).toEqual({
+      mode: "new-worktree",
+      target: "feat/demo",
+      spawnArgs: ["--new-environment", "worktree", "--base-branch", "feat/demo"],
+    });
+  });
+
+  it("uses personal workspace with zero Git worktrees for readonly and artifact units", () => {
+    for (const kind of ["readonly", "artifact"] as const) {
+      expect(resolveUnitWorkspace({ kind })).toEqual({
+        mode: "personal-workspace",
+        target: null,
+        spawnArgs: ["--new-environment", "personal"],
+      });
+    }
+  });
+});
+
+describe("resolveUnitSkills", () => {
+  it("resolves mandatory skills deterministically by kind, tier, domain and extraSkills", () => {
+    const codeT3UiBug = resolveUnitSkills(
+      { kind: "code", tier: "T3", domain: "frontend-bugfix", extraSkills: ["retro", "tdd"] },
+      pluginDir,
+    );
+    expect(codeT3UiBug.skillNames).toEqual([
+      "side-findings",
+      "tdd",
+      "global-agent-guardrails",
+      "risky-changes",
+      "designs",
+      "systematic-debugging",
+      "retro",
+    ]);
+    expect(codeT3UiBug.skillPaths).toEqual(
+      codeT3UiBug.skillNames.map((name) => join(pluginDir, "skills", name, "SKILL.md")),
+    );
+    for (const path of codeT3UiBug.skillPaths) {
+      expect(codeT3UiBug.promptAppendix).toContain(path);
+    }
+
+    const readonlyUnit = resolveUnitSkills({ kind: "readonly", tier: "T1", domain: "audit", extraSkills: [] }, pluginDir);
+    expect(readonlyUnit.skillNames).toEqual(["side-findings", "occams-razor"]);
+
+    const uiArtifact = resolveUnitSkills({ kind: "artifact", tier: "T1", domain: "mockup-layout", extraSkills: [] }, pluginDir);
+    expect(uiArtifact.skillNames).toEqual(["side-findings", "designs"]);
+
+    const docsArtifact = resolveUnitSkills({ kind: "artifact", tier: "T1", domain: "docs", extraSkills: [] }, pluginDir);
+    expect(docsArtifact.skillNames).toEqual(["side-findings"]);
+  });
+});
+
+describe("buildSpawnArgv", () => {
+  it("builds safe argv arrays and only enables codex full permission mode for code units", () => {
+    const worktree = resolveUnitWorkspace({ kind: "code", baseBranch: "origin/main" });
+    const codexCode = buildSpawnArgv({
+      title: "[EX-1] u1: Build parser; $(echo safe)",
+      provider: "codex",
+      model: "gpt-5.4",
+      reasoningLevel: "high",
+      workspace: worktree,
+      kind: "code",
+      projectId: "project-demo",
+      promptFilePath: "prompts/u1.md",
+    });
+    expect(codexCode).toEqual([
+      "thread", "spawn",
+      "--title", "[EX-1] u1: Build parser; $(echo safe)",
+      "--provider", "codex",
+      "--model", "gpt-5.4",
+      "--reasoning-level", "high",
+      "--parent-self",
+      "--json",
+      "--new-environment", "worktree", "--base-branch", "origin/main",
+      "--permission-mode", "full",
+      "--project", "project-demo",
+      "--prompt-file", "prompts/u1.md",
+    ]);
+
+    const codexReadonly = buildSpawnArgv({
+      title: "audit",
+      provider: "codex",
+      model: "gpt-5.4-mini",
+      reasoningLevel: "medium",
+      workspace: resolveUnitWorkspace({ kind: "readonly" }),
+      kind: "readonly",
+      promptFilePath: "prompts/audit.md",
+    });
+    expect(codexReadonly).not.toContain("--permission-mode");
+    expect(codexReadonly).not.toContain("--project");
+
+    const claudeCode = buildSpawnArgv({
+      title: "impl",
+      provider: "claude-code",
+      model: "claude-sonnet-4-6",
+      reasoningLevel: "medium",
+      workspace: worktree,
+      kind: "code",
+      promptFilePath: "prompts/impl.md",
+    });
+    expect(claudeCode).not.toContain("--permission-mode");
+  });
+});
+
+describe("computeDispatchReceiptHash", () => {
+  it("produces a canonical SHA-256 hex digest insensitive to key and excludedProvider order", () => {
+    const unitA = {
+      id: "u1", title: "Core", kind: "code" as const, tier: "T2" as const, domain: "core",
+      ownedPaths: ["src/core.ts"], verifyCmd: "npm test",
+      workspaceMode: "new-worktree" as const, workspaceTarget: "origin/main",
+      provider: "codex", model: "gpt-5.4", lab: "openai", reasoningLevel: "medium" as const,
+      requiresBlindReview: true, skillNames: ["side-findings", "tdd", "global-agent-guardrails"],
+    };
+    const h1 = computeDispatchReceiptHash({
+      mode: "draft-pr", operationKind: "new-wave", taskKey: "EX-1", profile: "balanced",
+      excludedProviders: ["openai", "claude"], units: [unitA],
+    });
+    const h2 = computeDispatchReceiptHash({
+      units: [{ ...unitA }], excludedProviders: ["claude", "openai"],
+      profile: "balanced", taskKey: "EX-1", operationKind: "new-wave", mode: "draft-pr",
+    });
+    const h3 = computeDispatchReceiptHash({
+      mode: "wave-graph", operationKind: "new-wave", taskKey: "EX-1", profile: "balanced",
+      excludedProviders: ["claude", "openai"], units: [unitA],
+    });
+    expect(h1).toMatch(/^[a-f0-9]{64}$/);
+    expect(h1).toBe(h2);
+    expect(h1).not.toBe(h3);
+  });
+});
+
+describe("prepareDispatch", () => {
+  const now = new Date("2026-06-01T12:00:00.000Z");
+
+  it("blocks when contextCheck returns block and forwards operationKind and overrideReason", () => {
+    const contextCheck = vi.fn(() => ({
+      action: "block" as const,
+      level: "hard" as const,
+      reason: { en: "Context budget exhausted", pt: "Orçamento de contexto esgotado" },
+    }));
+    const result = prepareDispatch(
+      {
+        taskKey: "EX-20",
+        request: "Implement parser helper",
+        operationKind: "new-wave",
+        overrideContextLimit: null,
+        units: [{ id: "u1", title: "Parser", ownedPaths: ["src/parser.ts"], prompt: "Build parser" }],
+      },
+      { pluginDir, models: DEFAULT_MODELS, now, contextCheck },
+    );
+    expect(contextCheck).toHaveBeenCalledWith({ operationKind: "new-wave", overrideReason: null });
+    expect(result.ready).toBe(false);
+    if (!result.ready) {
+      expect(result.blockedBy).toBe("context-budget");
+      expect(result.contextDecision?.action).toBe("block");
+    }
+  });
+
+  it("blocks suspended shadow triage requests unless approvedByOwner is true", () => {
+    const manifest = {
+      taskKey: "EX-21",
+      request: "Deploy to production right now",
+      units: [{ id: "u1", title: "Release", ownedPaths: ["src/release.ts"], prompt: "Prepare release" }],
+    };
+    const blocked = prepareDispatch(manifest, { pluginDir, models: DEFAULT_MODELS, now });
+    expect(blocked.ready).toBe(false);
+    if (!blocked.ready) {
+      expect(blocked.blockedBy).toBe("triage-approval");
+      expect(blocked.triage?.variant).toBe("suspended");
+    }
+
+    const approved = prepareDispatch({ ...manifest, approvedByOwner: true }, { pluginDir, models: DEFAULT_MODELS, now });
+    expect(approved.ready).toBe(true);
+    if (approved.ready) {
+      expect(approved.triage.variant).toBe("suspended");
+    }
+  });
+
+  it("enforces taskKey for code units and non-readonly-artifact modes, while allowing untracked readonly-artifact runs", () => {
+    const missingForDraftPr = prepareDispatch(
+      {
+        mode: "draft-pr",
+        request: "Audit authentication flow read-only",
+        units: [{ id: "audit", title: "Audit", kind: "readonly", prompt: "Inspect auth" }],
+      },
+      { pluginDir, models: DEFAULT_MODELS, now },
+    );
+    expect(missingForDraftPr.ready).toBe(false);
+    if (!missingForDraftPr.ready) expect(missingForDraftPr.blockedBy).toBe("missing-task-key");
+
+    const missingForCodeInReadonlyMode = prepareDispatch(
+      {
+        mode: "readonly-artifact",
+        request: "Fix typo in README",
+        units: [{ id: "code1", title: "Fix", kind: "code", ownedPaths: ["README.md"], prompt: "Fix typo" }],
+      },
+      { pluginDir, models: DEFAULT_MODELS, now },
+    );
+    expect(missingForCodeInReadonlyMode.ready).toBe(false);
+    if (!missingForCodeInReadonlyMode.ready) expect(missingForCodeInReadonlyMode.blockedBy).toBe("missing-task-key");
+
+    const allowedReadonly = prepareDispatch(
+      {
+        mode: "readonly-artifact",
+        request: "Audit the module structure read-only",
+        units: [
+          { id: "audit", title: "Audit", kind: "readonly", domain: "architecture", prompt: "Inspect architecture" },
+          { id: "mockup", title: "Mockup", kind: "artifact", domain: "ui-mockup", prompt: "Draw wireframe" },
+        ],
+      },
+      { pluginDir, models: DEFAULT_MODELS, now },
+    );
+    expect(allowedReadonly.ready).toBe(true);
+    if (allowedReadonly.ready) {
+      expect(allowedReadonly.taskKey).toBeNull();
+      expect(allowedReadonly.units).toHaveLength(2);
+      expect(allowedReadonly.units[0].ownedPaths).toEqual([]);
+      expect(allowedReadonly.units[0].workspace.mode).toBe("personal-workspace");
+      expect(allowedReadonly.units[0].requiresBlindReview).toBe(false);
+      expect(allowedReadonly.units[1].ownedPaths).toEqual([]);
+      expect(allowedReadonly.units[1].skills.skillNames).toEqual(["side-findings", "designs"]);
+      expect(allowedReadonly.units[1].requiresBlindReview).toBe(false);
+    }
+  });
+
+  it("blocks overlapping, empty, non-relative ownedPaths or destructive verifyCmd on code units", () => {
+    const overlapping = prepareDispatch(
+      {
+        taskKey: "EX-30",
+        request: "Implement UI and parser",
+        units: [
+          { id: "u1", title: "UI dir", ownedPaths: ["src/ui/"], prompt: "Edit UI" },
+          { id: "u2", title: "UI button", ownedPaths: ["src/ui/Button.tsx"], prompt: "Edit button" },
+        ],
+      },
+      { pluginDir, models: DEFAULT_MODELS, now },
+    );
+    expect(overlapping.ready).toBe(false);
+    if (!overlapping.ready) {
+      expect(overlapping.blockedBy).toBe("invalid-owned-paths");
+      expect(overlapping.validation?.valid).toBe(false);
+    }
+
+    const emptyOwned = prepareDispatch(
+      {
+        taskKey: "EX-31",
+        request: "Implement parser",
+        units: [{ id: "u1", title: "Parser", ownedPaths: [], prompt: "Edit parser" }],
+      },
+      { pluginDir, models: DEFAULT_MODELS, now },
+    );
+    expect(emptyOwned.ready).toBe(false);
+    if (!emptyOwned.ready) expect(emptyOwned.blockedBy).toBe("invalid-owned-paths");
+
+    const destructiveCmd = prepareDispatch(
+      {
+        taskKey: "EX-32",
+        request: "Implement parser",
+        units: [{ id: "u1", title: "Parser", ownedPaths: ["src/p.ts"], verifyCmd: "rm -rf ./dist", prompt: "Edit parser" }],
+      },
+      { pluginDir, models: DEFAULT_MODELS, now },
+    );
+    expect(destructiveCmd.ready).toBe(false);
+    if (!destructiveCmd.ready) expect(destructiveCmd.blockedBy).toBe("invalid-owned-paths");
+  });
+
+  it("prepares a full multi-unit dispatch with provider exclusions, blind review for draft-pr code, injected skills and receipt hash", () => {
+    const contextCheck = () => ({
+      action: "overridden" as const,
+      level: "soft" as const,
+      reason: { en: "Soft threshold overridden by owner", pt: "Limiar suave ultrapassado pelo dono" },
+    });
+    const result = prepareDispatch(
+      {
+        taskKey: "EX-50",
+        request: "Implement frontend widget and audit docs",
+        mode: "draft-pr",
+        operationKind: "new-wave",
+        profile: "balanced",
+        projectId: "project-demo",
+        baseBranch: "origin/main",
+        excludeProviders: ["Claude", " claude "],
+        overrideContextLimit: "Finishing active sprint",
+        units: [
+          {
+            id: "ui-widget",
+            title: "Build filter widget",
+            kind: "code",
+            tier: "T2",
+            domain: "frontend-ui",
+            ownedPaths: ["src/ui/Filter.tsx"],
+            verifyCmd: "npm test",
+            prompt: "Build the Filter widget with TDD.",
+          },
+          {
+            id: "reuse-wt",
+            title: "Fix backend bug",
+            kind: "code",
+            tier: "T3",
+            domain: "backend-bug",
+            ownedPaths: ["src/api/filter.ts"],
+            workspacePath: "/workspaces/workspace-alpha",
+            verifyCmd: "npm test",
+            prompt: "Fix the filter query bug.",
+          },
+          {
+            id: "doc-audit",
+            title: "Audit docs",
+            kind: "readonly",
+            tier: "T1",
+            domain: "docs",
+            prompt: "Check documentation consistency.",
+          },
+        ],
+      },
+      { pluginDir, models: DEFAULT_MODELS, now, contextCheck },
+    );
+
+    expect(result.ready).toBe(true);
+    if (!result.ready) return;
+
+    expect(result.blockedBy).toBeNull();
+    expect(result.excludedProviders).toEqual(["claude"]);
+    expect(result.receiptId).toMatch(/^dsp-[a-f0-9]{12}$/);
+    expect(result.receiptHash).toMatch(/^[a-f0-9]{64}$/);
+    expect(result.warnings).toContain("Soft threshold overridden by owner");
+
+    for (const unit of result.units) {
+      expect(unit.author.lab).not.toBe("anthropic");
+      expect(unit.author.provider).not.toBe("claude-code");
+      expect(unit.reviewers.every((r) => r.lab !== "anthropic")).toBe(true);
+      expect(unit.promptText).toContain(result.receiptId);
+      expect(unit.promptText).toContain(result.receiptHash);
+      expect(unit.spawnArgs).toContain("--project");
+      expect(unit.spawnArgs).toContain("project-demo");
+    }
+    expect(result.lotReview.reviewers.every((r) => r.lab !== "anthropic")).toBe(true);
+
+    const [uiUnit, bugUnit, auditUnit] = result.units;
+    expect(uiUnit.requiresBlindReview).toBe(true);
+    expect(uiUnit.workspace.mode).toBe("new-worktree");
+    expect(uiUnit.skills.skillNames).toEqual(["side-findings", "tdd", "global-agent-guardrails", "designs"]);
+    expect(uiUnit.promptText).toContain("Build the Filter widget with TDD.");
+    expect(uiUnit.promptText).toContain(join(pluginDir, "skills", "designs", "SKILL.md"));
+
+    expect(bugUnit.requiresBlindReview).toBe(true);
+    expect(bugUnit.workspace.mode).toBe("existing-workspace");
+    expect(bugUnit.spawnArgs).toContain("--environment");
+    expect(bugUnit.spawnArgs).toContain("/workspaces/workspace-alpha");
+    expect(bugUnit.skills.skillNames).toEqual([
+      "side-findings", "tdd", "global-agent-guardrails", "risky-changes", "systematic-debugging",
+    ]);
+
+    expect(auditUnit.requiresBlindReview).toBe(false);
+    expect(auditUnit.ownedPaths).toEqual([]);
+    expect(auditUnit.workspace.mode).toBe("personal-workspace");
+    expect(auditUnit.spawnArgs).toContain("--new-environment");
+    expect(auditUnit.spawnArgs).toContain("personal");
+    expect(auditUnit.spawnArgs).not.toContain("--permission-mode");
+  });
+});
