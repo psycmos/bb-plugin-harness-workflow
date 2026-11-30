@@ -16,6 +16,9 @@ import {
   type OverrideRoleId,
 } from "./shared";
 
+const roleCellClass = "block min-w-0 p-0 @3xl:table-cell @3xl:px-4 @3xl:py-2.5 @3xl:align-top";
+const cardLabelClass = "mb-1 block text-[11px] font-medium uppercase tracking-wide text-muted-foreground @3xl:hidden";
+
 export function TeamTemplatesTab() {
   const { rpc, locale, m, team, setTeam, report } = useHarness();
   const t = useT(locale);
@@ -45,20 +48,28 @@ export function TeamTemplatesTab() {
   };
   const closeGuide = useCallback(() => setGuideOpen(false), []);
   const templates = team?.templates ?? [];
+  const models = team?.models ?? [];
+  const catalogModels = models.filter((model) => model.dynamic !== true);
+  const dynamicModels = models.filter((model) => model.dynamic === true);
+  const modelOptions = (entries: typeof models) => entries.map((model) => (
+    <option key={model.id} value={model.id}>{modelLabel(model, locale)}</option>
+  ));
+  const templateDefaultLabel = t("Template default", "Omissão do template");
+  const actionsLabel = t("Actions", "Acções");
   const activeTemplate = templates.find((item) => item.id === team?.activeTemplateId);
   const orderOf = (roleId: RoleId) => guide.find((entry) => entry.id === roleId)?.order ?? 99;
   const guide = team?.roleGuide ?? [];
   const roles: RoleId[] = [...ROLES].sort((a, b) => orderOf(a) - orderOf(b));
   return (
     <div className="flex h-full min-h-0 flex-1 flex-col gap-4 overflow-y-auto" data-testid="tab-team">
-      <div className="flex items-center justify-between gap-2">
+      <div className="flex flex-wrap items-center justify-between gap-2">
         <h3 className="text-sm font-semibold">{m.teamAndTemplates.roleGuideTitle}</h3>
         <Button variant="outline" size="sm" onClick={() => openGuide(null)} aria-label={m.teamAndTemplates.openRoleGuide}>
           <Icon name="Info" className="size-4" />
           {m.teamAndTemplates.roleGuideButton}
         </Button>
       </div>
-      <section aria-label={m.teamAndTemplates.selectTemplate} className="grid gap-3 sm:grid-cols-2 xl:grid-cols-4">
+      <section aria-label={m.teamAndTemplates.selectTemplate} className="grid min-w-0 grid-cols-[repeat(auto-fit,minmax(min(100%,14rem),1fr))] gap-3">
         {templates.map((template) => {
           const isActive = template.id === team?.activeTemplateId;
           return (
@@ -69,7 +80,7 @@ export function TeamTemplatesTab() {
               disabled={busy !== null || isActive}
               aria-pressed={isActive}
               className={cn(
-                "flex flex-col items-start gap-2 rounded-lg border bg-card p-4 text-left transition-colors hover:bg-state-hover disabled:cursor-default disabled:hover:bg-card",
+                "flex min-w-0 flex-col items-start gap-2 break-words [overflow-wrap:anywhere] rounded-lg border bg-card p-4 text-left transition-colors hover:bg-state-hover disabled:cursor-default disabled:hover:bg-card",
                 isActive ? "border-foreground" : "border-border",
               )}
             >
@@ -89,95 +100,105 @@ export function TeamTemplatesTab() {
       <Panel
         title={m.teamAndTemplates.models}
         description={m.teamAndTemplates.roleGuideDescription}
-        className="min-h-0"
         bodyClassName="p-0"
       >
-        <div className="overflow-x-auto">
-          <table className="w-full text-sm">
-            <thead>
-              <tr className="border-b border-border text-left text-xs text-muted-foreground">
-                <th className="px-4 py-2 font-medium">{m.teamAndTemplates.role}</th>
-                <th className="px-4 py-2 font-medium">{m.teamAndTemplates.model}</th>
-                <th className="px-4 py-2 font-medium">{t("Template default", "Omissão do template")}</th>
-                <th className="px-4 py-2 font-medium">{t("Actions", "Acções")}</th>
-              </tr>
-            </thead>
-            <tbody>
-              {roles.map((roleId) => {
-                const entry = guideFor(guide, roleId);
-                const override = team?.roleOverrides[roleId as OverrideRoleId] ?? null;
-                const defaultId = activeTemplate?.roles[roleId as OverrideRoleId] ?? null;
-                const currentId = override ?? defaultId;
-                const current = team?.models.find((model) => model.id === currentId);
-                const isManual = roleId === "firstMate" || entry.manualOnly === true;
-                return (
-                  <tr key={roleId} className="border-b border-border last:border-b-0">
-                    <td className="px-4 py-2 align-top">
-                      <div className="flex items-center gap-2">
-                        <button
-                          type="button"
-                          onClick={() => openGuide(roleId)}
-                          aria-label={`${m.teamAndTemplates.openRoleGuide}: ${pick(locale, entry.title)}`}
-                          title={m.teamAndTemplates.openRoleGuide}
-                          className="inline-flex size-6 shrink-0 items-center justify-center rounded-full border border-border text-xs text-muted-foreground hover:bg-state-hover hover:text-foreground"
-                        >
-                          {m.teamAndTemplates.roleGuideButton}
-                        </button>
-                        <div className="min-w-0">
-                          <div className="font-medium">{pick(locale, entry.title)}</div>
-                          <div className="text-xs text-muted-foreground">{roleId}</div>
-                        </div>
+        <table role="table" className="block w-full text-sm @3xl:table @3xl:table-fixed">
+          <thead role="rowgroup" className="sr-only @3xl:not-sr-only">
+            <tr role="row" className="border-b border-border text-left text-xs text-muted-foreground">
+              <th role="columnheader" scope="col" className="px-4 py-2 font-medium">{m.teamAndTemplates.role}</th>
+              <th role="columnheader" scope="col" className="px-4 py-2 font-medium @3xl:w-1/3">{m.teamAndTemplates.model}</th>
+              <th role="columnheader" scope="col" className="px-4 py-2 font-medium">{templateDefaultLabel}</th>
+              <th role="columnheader" scope="col" className="px-4 py-2 font-medium @3xl:w-1/5">{actionsLabel}</th>
+            </tr>
+          </thead>
+          <tbody role="rowgroup" className="grid gap-3 p-3 @3xl:table-row-group @3xl:p-0">
+            {roles.map((roleId) => {
+              const entry = guideFor(guide, roleId);
+              const override = team?.roleOverrides[roleId as OverrideRoleId] ?? null;
+              const defaultId = activeTemplate?.roles[roleId as OverrideRoleId] ?? null;
+              const currentId = override ?? defaultId;
+              const current = team?.models.find((model) => model.id === currentId);
+              const isManual = roleId === "firstMate" || entry.manualOnly === true;
+              return (
+                <tr
+                  key={roleId}
+                  role="row"
+                  className={cn(
+                    "grid min-w-0 gap-2.5 rounded-lg border border-border bg-card/50 p-3 @3xl:table-row @3xl:rounded-none @3xl:border-0 @3xl:border-b @3xl:bg-transparent @3xl:p-0 last:@3xl:border-b-0",
+                    roleId === "firstMate" && "bg-primary/5 @3xl:bg-primary/5",
+                  )}
+                >
+                  <td role="cell" className={roleCellClass}>
+                    <div className="flex items-center gap-2">
+                      <button
+                        type="button"
+                        onClick={() => openGuide(roleId)}
+                        aria-label={`${m.teamAndTemplates.openRoleGuide}: ${pick(locale, entry.title)}`}
+                        title={m.teamAndTemplates.openRoleGuide}
+                        className="inline-flex size-8 shrink-0 sm:size-7 items-center justify-center rounded-full border border-border text-xs text-muted-foreground hover:bg-state-hover hover:text-foreground"
+                      >
+                        {m.teamAndTemplates.roleGuideButton}
+                      </button>
+                      <div className="min-w-0 break-words [overflow-wrap:anywhere]">
+                        <div className="font-medium">{pick(locale, entry.title)}</div>
+                        <div className="text-xs text-muted-foreground">{roleId}</div>
                       </div>
-                    </td>
-                    <td className="px-4 py-2 align-top">
-                      {isManual ? (
-                        <span className="text-xs text-muted-foreground">{t("Manual selection", "Selecção manual")}</span>
-                      ) : (
-                        <select
-                          aria-label={`${m.teamAndTemplates.selectModel}: ${pick(locale, entry.title)}`}
-                          className={selectClass}
-                          value={currentId ?? ""}
-                          disabled={busy !== null}
-                          onChange={(event) => setOverride(roleId as OverrideRoleId, event.target.value)}
-                        >
-                          {currentId !== null && current === undefined ? (
-                            <option value={currentId}>{currentId}</option>
-                          ) : null}
-                          {(team?.models ?? []).map((model) => (
-                            <option key={model.id} value={model.id}>
-                              {modelLabel(model, locale)}
-                            </option>
-                          ))}
-                        </select>
-                      )}
-                      {current !== undefined && current.dynamic === true ? (
-                        <span className="mt-1 inline-flex items-center gap-1 text-xs text-muted-foreground">
-                          <Icon name="Sparkles" className="size-3" />
-                          {t("ACP / Dynamic", "ACP / Dinâmico")}
-                        </span>
-                      ) : null}
-                    </td>
-                    <td className="px-4 py-2 align-top text-xs text-muted-foreground">{defaultId ?? "–"}</td>
-                    <td className="px-4 py-2 align-top">
-                      {isManual ? (
-                        <span className="text-xs text-muted-foreground">{m.teamAndTemplates.manualFirstMateWarning}</span>
-                      ) : (
-                        <Button
-                          variant="ghost"
-                          size="sm"
-                          disabled={busy !== null || override === null}
-                          onClick={() => setOverride(roleId as OverrideRoleId, null)}
-                        >
-                          {m.common.reset}
-                        </Button>
-                      )}
-                    </td>
-                  </tr>
-                );
-              })}
-            </tbody>
-          </table>
-        </div>
+                    </div>
+                  </td>
+                  <td role="cell" className={roleCellClass}>
+                    <span aria-hidden="true" className={cardLabelClass}>{m.teamAndTemplates.model}</span>
+                    {isManual ? (
+                      <span className="text-xs text-muted-foreground">{t("Manual selection", "Selecção manual")}</span>
+                    ) : (
+                      <select
+                        aria-label={`${m.teamAndTemplates.selectModel}: ${pick(locale, entry.title)}`}
+                        className={selectClass}
+                        value={currentId ?? ""}
+                        disabled={busy !== null}
+                        onChange={(event) => setOverride(roleId as OverrideRoleId, event.target.value)}
+                      >
+                        {currentId !== null && current === undefined ? (
+                          <option value={currentId}>{currentId}</option>
+                        ) : null}
+                        {catalogModels.length > 0 && dynamicModels.length > 0 ? (
+                          <>
+                            <optgroup label={t("Catalog", "Catálogo")}>{modelOptions(catalogModels)}</optgroup>
+                            <optgroup label={t("ACP / Dynamic", "ACP / Dinâmico")}>{modelOptions(dynamicModels)}</optgroup>
+                          </>
+                        ) : modelOptions(models)}
+                      </select>
+                    )}
+                    {current !== undefined && current.dynamic === true ? (
+                      <span className="mt-1 inline-flex items-center gap-1 text-xs text-muted-foreground">
+                        <Icon name="Sparkles" className="size-3" />
+                        {t("ACP / Dynamic", "ACP / Dinâmico")}
+                      </span>
+                    ) : null}
+                  </td>
+                  <td role="cell" className={cn(roleCellClass, "break-words [overflow-wrap:anywhere] text-xs text-muted-foreground")}>
+                    <span aria-hidden="true" className={cardLabelClass}>{templateDefaultLabel}</span>
+                    {defaultId ?? "–"}
+                  </td>
+                  <td role="cell" className={cn(roleCellClass, "break-words [overflow-wrap:anywhere]")}>
+                    <span aria-hidden="true" className={cardLabelClass}>{actionsLabel}</span>
+                    {isManual ? (
+                      <span className="text-xs text-muted-foreground">{m.teamAndTemplates.manualFirstMateWarning}</span>
+                    ) : (
+                      <Button
+                        variant="ghost"
+                        size="sm"
+                        disabled={busy !== null || override === null}
+                        onClick={() => setOverride(roleId as OverrideRoleId, null)}
+                      >
+                        {m.common.reset}
+                      </Button>
+                    )}
+                  </td>
+                </tr>
+              );
+            })}
+          </tbody>
+        </table>
         <p className="px-4 pb-3 text-xs text-muted-foreground">{m.teamAndTemplates.manualFirstMateWarning}</p>
       </Panel>
       {guideOpen ? (

@@ -247,6 +247,72 @@ beforeEach(() => {
   cleanup();
 });
 
+describe("Modern Web Guidance responsive layout", () => {
+  it("uses the main panel as the query container", async () => {
+    const view = await mount(createBackend());
+    expect(view.getByRole("main")).toHaveClass("@container");
+  });
+
+  it("opens the role guide in a native dialog", async () => {
+    const view = await mount(createBackend());
+    openTab(view, "team");
+    fireEvent.click(view.getByRole("button", { name: "Open role guide" }));
+    const dialog = await view.findByRole("dialog");
+    expect(dialog).toBeInstanceOf(HTMLDialogElement);
+    expect(dialog).toHaveAttribute("open");
+  });
+
+  it("opens the Enforce confirmation in a native dialog", async () => {
+    const view = await mount(createBackend());
+    openTab(view, "guard");
+    fireEvent.click(view.getByRole("radio", { name: "Enforce" }));
+    const dialog = view.getByRole("alertdialog");
+    expect(dialog).toBeInstanceOf(HTMLDialogElement);
+    expect(dialog).toHaveAttribute("open");
+  });
+
+  it("renders one responsive roles table with separate catalog and ACP options", async () => {
+    const view = await mount(createBackend());
+    openTab(view, "team");
+    const table = view.getByRole("table");
+    expect(table).toHaveClass("block", "@3xl:table");
+    expect(table.querySelector("thead")).toHaveClass("sr-only", "@3xl:not-sr-only");
+    const selects = within(table).getAllByRole("combobox");
+    expect(selects).toHaveLength(6);
+    const catalog = within(selects[0]).getByRole("group", { name: "Catalog" });
+    const dynamic = within(selects[0]).getByRole("group", { name: "ACP / Dynamic" });
+    expect(within(catalog).getAllByRole("option")).toHaveLength(baseModels.length);
+    expect(within(dynamic).getByRole("option", { name: /Local agent/ })).toHaveAttribute("value", "acp/local-agent");
+  });
+
+  it("wraps audit and dry-run commands and stacks the form on narrow screens", async () => {
+    const view = await mount(createBackend());
+    openTab(view, "guard");
+    const feed = within(view.getByTestId("audit-feed"));
+    expect(feed.getByRole("table")).toHaveClass("block", "@2xl:table");
+    const preview = feed.getByText("git push --force");
+    expect(preview).toHaveClass("break-all", "[overflow-wrap:anywhere]");
+    expect(preview).not.toHaveClass("truncate");
+
+    const input = view.getByTestId("dry-run-input") as HTMLInputElement;
+    expect(input.form).toHaveClass("flex-col", "sm:flex-row");
+    fireEvent.change(input, { target: { value: "git push --force" } });
+    fireEvent.click(view.getByTestId("dry-run-submit"));
+    const result = await view.findByTestId("dry-run-result");
+    const command = within(result).getByText("git push --force");
+    expect(command).toHaveClass("break-all", "[overflow-wrap:anywhere]");
+    expect(command).not.toHaveClass("truncate");
+  });
+
+  it("auto-fits the shadow decider KPIs", async () => {
+    const view = await mount(createBackend());
+    openTab(view, "decider");
+    const metrics = within(view.getByRole("tabpanel")).getByText("Suspension rate").parentElement?.parentElement;
+    expect(metrics).toHaveClass("grid-cols-[repeat(auto-fit,minmax(min(100%,8.5rem),1fr))]");
+    expect(metrics).not.toHaveClass("grid-cols-3");
+  });
+});
+
 describe("Harness Workflow navPanel", () => {
   it("registers exactly one navPanel named Harness Workflow", async () => {
     const app = await pluginApp;

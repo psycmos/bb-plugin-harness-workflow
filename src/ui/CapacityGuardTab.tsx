@@ -36,6 +36,9 @@ const SEVERITY_CLASS: Record<Severity, string> = {
   info: "bg-muted text-muted-foreground",
 };
 
+const auditCellClass = "block min-w-0 p-0 @2xl:table-cell @2xl:px-3 @2xl:py-2 @2xl:align-top";
+const auditLabelClass = "mb-1 block font-medium text-muted-foreground @2xl:hidden";
+
 export function CapacityGuardTab() {
   const { rpc, locale, m, guard, guardStatus, setGuard, refresh, report } = useHarness();
   const t = useT(locale);
@@ -113,7 +116,7 @@ export function CapacityGuardTab() {
       className="flex h-full min-h-0 flex-1 flex-col gap-4 overflow-y-auto"
     >
       <div className="grid min-h-0 flex-1 gap-4 lg:grid-cols-12">
-        <div className="flex min-w-0 flex-col gap-4 lg:col-span-7">
+        <div className="flex min-w-0 flex-col gap-4 lg:col-span-7 lg:@max-4xl:col-span-full">
           <Panel
             title={m.capacityAndGuard.guardMode}
             description={
@@ -131,7 +134,7 @@ export function CapacityGuardTab() {
                     disabled={!ready || pending}
                     onClick={() => chooseMode(value)}
                     className={cn(
-                      "rounded px-3 py-1 text-xs font-medium transition-colors disabled:opacity-50",
+                      "min-h-9 rounded px-3 py-1 text-xs font-medium transition-colors disabled:opacity-50",
                       mode === value ? "bg-foreground text-background" : "text-muted-foreground hover:bg-state-hover",
                     )}
                   >
@@ -201,16 +204,16 @@ export function CapacityGuardTab() {
           </Panel>
 
           <Panel title={m.capacityAndGuard.commandTester} description={t("Checks the command against the rules without running it.", "Verifica o comando face às regras sem o executar.")}>
-            <form onSubmit={runDry} className="flex items-center gap-2">
+            <form onSubmit={runDry} className="flex flex-col gap-2 sm:flex-row sm:items-center sm:@max-sm:flex-col sm:@max-sm:items-stretch">
               <input
-                className={inputClass}
+                className={cn(inputClass, "min-w-0 flex-1")}
                 value={command}
                 onChange={(event) => setCommand(event.target.value)}
                 placeholder={m.capacityAndGuard.commandLabel}
                 aria-label={m.capacityAndGuard.commandLabel}
                 data-testid="dry-run-input"
               />
-              <Button type="submit" size="sm" disabled={!ready || pending || command.trim() === ""} data-testid="dry-run-submit">
+              <Button type="submit" size="sm" className="min-h-10 shrink-0 sm:min-h-9" disabled={!ready || pending || command.trim() === ""} data-testid="dry-run-submit">
                 {m.capacityAndGuard.dryRun}
               </Button>
             </form>
@@ -220,7 +223,7 @@ export function CapacityGuardTab() {
                   <span className={cn("rounded-md px-2 py-0.5 text-xs font-medium", DECISION_CLASS[dryRun.decision.action])}>
                     {dryRun.decision.action === "allow" ? m.common.allow : dryRun.decision.action === "warn" ? m.common.warn : m.common.block}
                   </span>
-                  <code className="min-w-0 flex-1 truncate rounded bg-background px-2 py-0.5 font-mono text-xs" title={dryRun.decision.commandPreview}>
+                  <code className="min-w-0 flex-1 break-all [overflow-wrap:anywhere] rounded bg-background px-2 py-0.5 font-mono text-xs" title={dryRun.decision.commandPreview}>
                     {dryRun.decision.commandPreview}
                   </code>
                 </div>
@@ -245,7 +248,7 @@ export function CapacityGuardTab() {
           </Panel>
         </div>
 
-        <div className="flex min-w-0 flex-col gap-4 lg:col-span-5">
+        <div className="flex min-w-0 flex-col gap-4 lg:col-span-5 lg:@max-4xl:col-span-full @container">
           <Panel title={m.capacityAndGuard.poolCapacity}>
             {pool !== undefined && pool.available && pool.pools.length > 0 ? (
               <ul className="space-y-3">
@@ -254,8 +257,8 @@ export function CapacityGuardTab() {
                   const used = item.usedPercent;
                   return (
                     <li key={item.poolKey} className="rounded-md border border-border p-3">
-                      <div className="flex items-center justify-between gap-2 text-sm">
-                        <span className="font-mono text-xs">{item.poolKey}</span>
+                      <div className="flex flex-wrap items-center justify-between gap-2 text-sm">
+                        <span className="min-w-0 break-words [overflow-wrap:anywhere] font-mono text-xs">{item.poolKey}</span>
                         <span className="inline-flex items-center gap-1.5 text-xs font-medium">
                           <span className={cn("size-2 rounded-full", state.dot)} />
                           {locale === "pt" ? state.pt : state.en}
@@ -267,7 +270,7 @@ export function CapacityGuardTab() {
                           style={{ width: `${Math.min(100, Math.max(0, used ?? 0))}%` }}
                         />
                       </div>
-                      <div className="mt-1 flex justify-between text-xs text-muted-foreground">
+                      <div className="mt-1 flex flex-wrap justify-between gap-x-2 gap-y-1 text-xs text-muted-foreground">
                         <span>{m.capacityAndGuard.usedPercent}: {used === null ? "–" : `${Math.round(used)}%`}</span>
                         <span>{m.capacityAndGuard.readyAccounts}: {item.readyAccounts}</span>
                       </div>
@@ -306,34 +309,46 @@ export function CapacityGuardTab() {
                 {m.common.empty}
               </div>
             ) : (
-              <div className="min-h-0 flex-1 overflow-auto" data-testid="audit-feed">
-                <table className="w-full text-xs">
-                  <thead className="sticky top-0 bg-card text-left text-muted-foreground">
-                    <tr>
-                      <th className="px-4 py-2 font-medium">{m.capacityAndGuard.timestamp}</th>
-                      <th className="px-4 py-2 font-medium">{m.capacityAndGuard.decision}</th>
-                      <th className="px-4 py-2 font-medium">{m.capacityAndGuard.rule}</th>
-                      <th className="px-4 py-2 font-medium">{m.capacityAndGuard.command}</th>
+              <div className="min-h-0 flex-1 overflow-y-auto overscroll-contain" data-testid="audit-feed">
+                <table role="table" className="block w-full text-xs @2xl:table @2xl:table-fixed">
+                  <thead role="rowgroup" className="sr-only @2xl:not-sr-only @2xl:sticky @2xl:top-0 @2xl:bg-card text-left text-muted-foreground">
+                    <tr role="row">
+                      <th role="columnheader" scope="col" className="px-3 py-2 font-medium @2xl:w-1/6">{m.capacityAndGuard.timestamp}</th>
+                      <th role="columnheader" scope="col" className="px-3 py-2 font-medium">{m.capacityAndGuard.decision}</th>
+                      <th role="columnheader" scope="col" className="px-3 py-2 font-medium">{m.capacityAndGuard.rule}</th>
+                      <th role="columnheader" scope="col" className="px-3 py-2 font-medium @2xl:w-2/5">{m.capacityAndGuard.command}</th>
                     </tr>
                   </thead>
-                  <tbody>
+                  <tbody role="rowgroup" className="grid gap-2.5 p-3 @2xl:table-row-group @2xl:p-0">
                     {[...events].reverse().map((event) => (
-                      <tr key={event.id} className="border-t border-border align-top">
-                        <td className="whitespace-nowrap px-4 py-2 text-muted-foreground">{formatTime(event.timestamp, locale)}</td>
-                        <td className="px-4 py-2">
-                          <span className={cn("rounded-md px-1.5 py-0.5 font-medium", DECISION_CLASS[event.action])}>
-                            {event.action === "block" ? m.common.block : m.common.warn}
-                          </span>
-                          <span className={cn("ml-1 rounded-md px-1.5 py-0.5 font-medium", SEVERITY_CLASS[event.highestSeverity])}>
-                            {m.common.severity[event.highestSeverity]}
-                          </span>
+                      <tr
+                        key={event.id}
+                        role="row"
+                        className="grid min-w-0 gap-1.5 rounded-md border border-border bg-muted/20 p-3 @2xl:table-row @2xl:rounded-none @2xl:border-0 @2xl:border-t @2xl:bg-transparent @2xl:p-0"
+                      >
+                        <td role="cell" className={cn(auditCellClass, "text-muted-foreground")}>
+                          <span aria-hidden="true" className={auditLabelClass}>{m.capacityAndGuard.timestamp}</span>
+                          <time dateTime={event.timestamp} className="[overflow-wrap:anywhere]">{formatTime(event.timestamp, locale)}</time>
                         </td>
-                        <td className="px-4 py-2">
+                        <td role="cell" className={auditCellClass}>
+                          <span aria-hidden="true" className={auditLabelClass}>{m.capacityAndGuard.decision}</span>
+                          <div className="flex flex-wrap gap-1">
+                            <span className={cn("rounded-md px-1.5 py-0.5 font-medium", DECISION_CLASS[event.action])}>
+                              {event.action === "block" ? m.common.block : m.common.warn}
+                            </span>
+                            <span className={cn("rounded-md px-1.5 py-0.5 font-medium", SEVERITY_CLASS[event.highestSeverity])}>
+                              {m.common.severity[event.highestSeverity]}
+                            </span>
+                          </div>
+                        </td>
+                        <td role="cell" className={cn(auditCellClass, "[overflow-wrap:anywhere]")}>
+                          <span aria-hidden="true" className={auditLabelClass}>{m.capacityAndGuard.rule}</span>
                           <div className="font-mono">{event.ruleIds.join(", ") || "–"}</div>
                           <div className="text-muted-foreground">{locale === "pt" && event.source === "ui-tester" ? m.capacityAndGuard.commandTester : event.source}</div>
                         </td>
-                        <td className="max-w-48 px-4 py-2">
-                          <code className="block truncate font-mono" title={event.commandPreview}>
+                        <td role="cell" className={auditCellClass}>
+                          <span aria-hidden="true" className={auditLabelClass}>{m.capacityAndGuard.command}</span>
+                          <code className="block break-all [overflow-wrap:anywhere] font-mono" title={event.commandPreview}>
                             {event.commandPreview}
                           </code>
                         </td>

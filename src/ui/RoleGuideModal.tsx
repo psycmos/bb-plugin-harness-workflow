@@ -70,19 +70,19 @@ export function RoleGuideModal({
   ];
   return (
     <Modal open={open} onClose={onClose} titleId="role-guide-title" initialFocus={closeButton}>
-      <div className="flex items-start justify-between gap-4">
+      <div className="flex items-start justify-between gap-4 break-words [overflow-wrap:anywhere]">
         <div className="min-w-0">
           <h2 id="role-guide-title" className="text-base font-semibold leading-none">
             {m.teamAndTemplates.roleGuideTitle}
           </h2>
           <p className="mt-1.5 text-sm text-muted-foreground">{m.teamAndTemplates.roleGuideDescription}</p>
         </div>
-        <Button ref={closeButton} variant="ghost" size="icon" className="size-7 shrink-0" onClick={onClose} aria-label={m.common.close}>
+        <Button ref={closeButton} variant="ghost" size="icon" className="size-9 shrink-0" onClick={onClose} aria-label={m.common.close}>
           <Icon name="X" className="size-4" />
         </Button>
       </div>
-      <div className="grid gap-4 sm:grid-cols-[11rem_minmax(0,1fr)]">
-        <nav className="flex flex-row gap-1 overflow-x-auto sm:flex-col" aria-label={m.teamAndTemplates.roleGuideTitle}>
+      <div className="grid grid-cols-1 gap-4 sm:grid-cols-[11rem_minmax(0,1fr)]">
+        <nav className="flex min-w-0 flex-row gap-1 overflow-x-auto overscroll-x-contain pb-1 sm:flex-col" aria-label={m.teamAndTemplates.roleGuideTitle}>
           {ROLES.map((roleId) => {
             const item = guideFor(guide, roleId);
             const isActive = roleId === active;
@@ -93,17 +93,17 @@ export function RoleGuideModal({
                 onClick={() => setSelected(roleId)}
                 aria-current={isActive ? "page" : undefined}
                 className={cn(
-                  "flex shrink-0 items-center gap-2 rounded-md px-2 py-1.5 text-left text-sm hover:bg-state-hover",
+                  "flex min-h-9 shrink-0 items-center gap-2 break-words [overflow-wrap:anywhere] rounded-md px-2 py-1.5 text-left text-sm hover:bg-state-hover",
                   isActive ? "bg-state-active font-medium text-foreground" : "text-muted-foreground",
                 )}
               >
                 <Icon name="Info" className="size-3.5 shrink-0" />
-                {pick(locale, item.title)}
+                <span className="min-w-0">{pick(locale, item.title)}</span>
               </button>
             );
           })}
         </nav>
-        <div className="min-w-0 space-y-3">
+        <div className="min-w-0 space-y-3 break-words [overflow-wrap:anywhere]">
           <div>
             <h3 className="text-sm font-semibold">{pick(locale, entry.title)}</h3>
             {entry.manualOnly === true || active === "firstMate" ? (

@@ -316,8 +316,8 @@ export function Panel({
   return (
     <Card className={cn("flex min-w-0 flex-col", className)}>
       <CardHeader className="px-4 py-3">
-        <div className="flex items-center justify-between gap-2">
-          <CardTitle className="text-sm">{title}</CardTitle>
+        <div className="flex flex-wrap items-center justify-between gap-2">
+          <CardTitle className="min-w-0 text-sm">{title}</CardTitle>
           {action}
         </div>
         {description === undefined ? null : (
@@ -375,52 +375,59 @@ export function Modal({
   className?: string;
   role?: "dialog" | "alertdialog";
 }) {
-  const ref = useRef<HTMLDivElement | null>(null);
+  const dialogRef = useRef<HTMLDialogElement>(null);
   useEffect(() => {
-    if (!open) return;
-    const previouslyFocused = document.activeElement as HTMLElement | null;
-    (initialFocus?.current ?? ref.current)?.focus();
-    const onKey = (event: KeyboardEvent) => {
-      if (event.key === "Escape") {
+    const dialog = dialogRef.current;
+    if (!open || dialog === null) return;
+    const previouslyFocused = dialog.ownerDocument.activeElement as HTMLElement | null;
+    if (typeof dialog.showModal === "function") dialog.showModal();
+    else dialog.setAttribute("open", "");
+    (initialFocus?.current ?? dialog).focus();
+    return () => {
+      if (dialog.open) {
+        if (typeof dialog.close === "function") dialog.close();
+        else dialog.removeAttribute("open");
+      }
+      previouslyFocused?.focus?.();
+    };
+  }, [open, initialFocus]);
+  if (!open) return null;
+  return (
+    <dialog
+      ref={dialogRef}
+      role={role}
+      aria-modal="true"
+      aria-labelledby={titleId}
+      aria-describedby={descriptionId}
+      onCancel={(event) => {
+        event.preventDefault();
+        onClose();
+      }}
+      onKeyDown={(event) => {
+        if (event.key !== "Escape" || event.defaultPrevented) return;
         event.preventDefault();
         event.stopPropagation();
         onClose();
-      }
-    };
-    document.addEventListener("keydown", onKey, true);
-    return () => {
-      document.removeEventListener("keydown", onKey, true);
-      previouslyFocused?.focus?.();
-    };
-  }, [open, onClose, initialFocus]);
-  if (!open) return null;
-  return (
-    <div
-      className="fixed inset-0 z-50 flex items-center justify-center bg-black/40 p-4"
-      onMouseDown={(event) => { if (event.target === event.currentTarget) onClose(); }}
+      }}
+      onClick={(event) => {
+        if (event.target !== dialogRef.current) return;
+        const { left, right, top, bottom } = event.currentTarget.getBoundingClientRect();
+        if (event.clientX < left || event.clientX >= right || event.clientY < top || event.clientY >= bottom) onClose();
+      }}
+      className={cn(
+        "m-auto box-border w-[min(42rem,calc(100vw-1.5rem))] max-h-[calc(100dvh-2rem)] overflow-y-auto overscroll-contain rounded-lg border border-border bg-background p-4 text-foreground shadow-lg backdrop:bg-black/50 focus:outline-none sm:p-6",
+        className,
+      )}
     >
-      <div
-        ref={ref}
-        role={role}
-        aria-modal="true"
-        aria-labelledby={titleId}
-        aria-describedby={descriptionId}
-        tabIndex={-1}
-        className={cn(
-          "flex max-h-full w-full max-w-2xl flex-col gap-4 overflow-y-auto rounded-lg border border-border bg-background p-6 text-foreground shadow-sm focus:outline-none",
-          className,
-        )}
-      >
-        {children}
-      </div>
-    </div>
+      <div className="space-y-4">{children}</div>
+    </dialog>
   );
 }
 
 export const selectClass =
-  "h-8 w-full min-w-0 rounded-md border border-input bg-background px-2 text-sm text-foreground focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring disabled:cursor-not-allowed disabled:opacity-50";
+  "box-border min-h-10 w-full max-w-full min-w-0 rounded-md border border-input bg-background px-2 text-sm text-foreground focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring disabled:cursor-not-allowed disabled:opacity-50 sm:min-h-9";
 export const inputClass =
-  "w-full rounded-md border border-input bg-background px-3 py-1.5 text-sm text-foreground placeholder:text-muted-foreground focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring";
+  "box-border min-h-10 w-full max-w-full min-w-0 rounded-md border border-input bg-background px-3 py-1.5 text-sm text-foreground placeholder:text-muted-foreground focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring sm:min-h-9";
 
 export const modelLabel = (model: CatalogModelLike, locale: Locale) => {
   const parts = [model.label, `${model.lab} · ${model.modelClass}`];
