@@ -85,11 +85,11 @@ The adapter lists installed BB plugins and reports `crew`, `firstmate-crew` and 
 
 ## Attention & Decisions inbox
 
-`bb harness attention list|add|resolve` keeps findings and decisions visible in **Harness Workflow → Overview**. A *finding* records a bug, risk or debt with severity, evidence (`file:line`) and impact. A *decision* records a question with two or three options, the recommended one first, and the unit that waits for it. A `--dedupe` key prevents duplicates. Items that need you in an installed `crew` (`needsYou`) appear through a read-only mirror. Harness Workflow never writes to `crew`.
+`bb harness attention list|add|resolve|clear` keeps findings and decisions visible in **Harness Workflow → Overview**. A *finding* records a bug, risk or debt with severity, evidence (`file:line`) and impact. A *decision* records a question with two or three options, the recommended one first, and the unit that waits for it. A `--dedupe` key prevents duplicates. Items that need you in an installed `crew` (`needsYou`) appear through a read-only mirror. Harness Workflow never writes to `crew`.
 
 ```sh
 bb harness attention add --kind finding --severity high --task <KEY> --title "<issue>" --scope "<area>" --evidence "<file:line>" --detail "<impact and minimal fix>" --dedupe "<stable-key>"
-bb harness attention add --kind decision --severity high --task <KEY> --title "<question>" --scope "<area>" --blocks "Only <unit> waits; independent work continues" --option "a:Recommended" --option "b:Alternative" --detail "<trade-offs>" --dedupe "<stable-key>"
+bb harness attention add --kind decision --severity high --task <KEY> --title "<question>" --scope "<area>" --blocks "Only <unit> waits; independent work continues" --option "a*:Recommended" --option "b:Alternative" --detail "<trade-offs>" --dedupe "<stable-key>"
 bb harness attention resolve <id> --option a
 ```
 

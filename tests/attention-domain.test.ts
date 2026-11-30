@@ -389,3 +389,23 @@ it("redacts a folded authorization header with a short opaque token", () => {
   expect(result).not.toContain(token);
   expect(result).toContain("\nFollow-up");
 });
+
+it("preserves normal prose with auth/author/authority prefixes and crew @auth labels", () => {
+  for (const text of [
+    "Auth: switch login flow",
+    "Author: Alice",
+    "Authority: owner must approve",
+    "Authentication: OAuth2 vs passkey",
+    "worker@auth: approval, review",
+  ]) {
+    expect(sanitizeAttentionText(text, 240)).toBe(text);
+  }
+});
+
+it("normalizes whitespace-only selectedOption to null on resolve", () => {
+  const { items, item } = upsertAttentionItem([], {
+    kind: "finding", severity: "medium", title: "Trim option", source: "cli",
+  }, now);
+  const resolved = resolveAttentionItem(items, { id: item.id, status: "resolved", selectedOption: "   " }, now);
+  expect(resolved.item?.selectedOption).toBeNull();
+});

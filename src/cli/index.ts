@@ -40,7 +40,7 @@ const commands = [
   { name: "attention list", summary: "List open attention and the read-only Crew mirror. Use --status to include closed items", usage: "bb harness attention list [--status open|resolved|dismissed|all] [--json]" },
   {
     name: "attention add", summary: "Raise a decision, finding or blocker",
-    usage: 'bb harness attention add --kind <decision|finding|blocker> --title "<title>" [--severity critical|high|medium|info] [--detail "<text>"] [--task <KEY>] [--scope "<area>"] [--evidence "<file:line>"] [--blocks "<waiting scope>"] [--option "<key:label>" ...] [--dedupe "<key>"] [--source cli|agent|wave] [--json]',
+    usage: 'bb harness attention add --kind <decision|finding|blocker> --title "<title>" [--severity critical|high|medium|info] [--detail "<text>"] [--task <KEY>] [--scope "<area>"] [--evidence "<file:line>"] [--blocks "<waiting scope>"] [--option "<key[*]:label>" ...] [--dedupe "<key>"] [--source cli|agent|wave] [--json]',
   },
   { name: "attention resolve", summary: "Resolve, dismiss or reopen an attention item", usage: 'bb harness attention resolve <id> [--option "<key>"] [--note "<text>"] [--dismiss] [--reopen] [--json]' },
   { name: "attention clear", summary: "Clear resolved and dismissed attention items", usage: "bb harness attention clear [--json]" },

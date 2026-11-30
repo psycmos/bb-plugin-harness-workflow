@@ -140,7 +140,7 @@ function AddItemModal({ open, onClose }: { open: boolean; onClose: () => void })
         ))}
         <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
           {field(m.attention.task, (
-            <input className={cn(inputClass, "font-mono")} value={taskKey} maxLength={40} onChange={(event) => setTaskKey(event.target.value)} aria-label={m.attention.task} placeholder="ECO-1262" />
+            <input className={cn(inputClass, "font-mono")} value={taskKey} maxLength={40} onChange={(event) => setTaskKey(event.target.value)} aria-label={m.attention.task} placeholder="EX-1" />
           ))}
           {field(m.attention.scope, (
             <input className={inputClass} value={scope} maxLength={120} onChange={(event) => setScope(event.target.value)} aria-label={m.attention.scope} />

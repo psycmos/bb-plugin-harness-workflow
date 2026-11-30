@@ -6,7 +6,7 @@ Harness Workflow is a standalone, zero-fork, bilingual (**EN + PT**) multi-agent
 
 - **1 sidebar panel (`navPanel`):** Overview (with the Attention & Decisions inbox), Team & Templates (with bilingual role guide modals), Shadow Decider, and full-height Capacity & Guard.
 - **18 typed RPC methods:** Zod-validated access to status, locale, team templates, wave planning, shadow triage, guard rules, and the attention inbox.
-- **1 CLI command (`bb harness`):** `status`, `triage`, `plan validate`, `plan assign`, `templates`, `guard status|mode|check`, `attention list|add|resolve`, `skills list`, and `doctor`.
+- **1 CLI command (`bb harness`):** `status`, `triage`, `plan validate`, `plan assign`, `templates`, `guard status|mode|check`, `attention list|add|resolve|clear`, `skills list`, and `doctor`.
 - **1 declarative setting:** default interface language (`defaultLocale`, `en` or `pt`).
 - **1 realtime channel:** `harness-changed` for live view refreshes across open panels.
 - **15 curated MIT skills:** portable workflow guidance from intake and wave planning to TDD, cross-lab review, guardrails, retrospective, and `side-findings`.

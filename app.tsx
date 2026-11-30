@@ -49,7 +49,9 @@ function Header({ tab, onTab }: { tab: TabId; onTab: (tab: TabId) => void }) {
               data-testid="attention-badge"
             >
               <Icon name="Bell" className="size-3" />
-              {locale === "pt" ? `${pendingCount} pendentes` : `${pendingCount} pending`}
+              {locale === "pt"
+                ? (pendingCount === 1 ? "1 pendente" : `${pendingCount} pendentes`)
+                : `${pendingCount} pending`}
             </button>
           ) : null}
           <span className="rounded-md bg-muted px-2 py-0.5 text-xs font-medium text-muted-foreground" data-testid="mode-badge">

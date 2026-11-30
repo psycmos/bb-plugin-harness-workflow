@@ -39,7 +39,7 @@ The 15th skill, `side-findings`, decides in seconds what to do with anything not
 
 ```sh
 bb harness attention list
-bb harness attention add --kind decision --severity high --task <KEY> --title "<question>" --scope "<area>" --blocks "Only <unit> waits; independent work continues" --option "a:Recommended" --option "b:Alternative" --dedupe "<stable-key>"
+bb harness attention add --kind decision --severity high --task <KEY> --title "<question>" --scope "<area>" --blocks "Only <unit> waits; independent work continues" --option "a*:Recommended" --option "b:Alternative" --dedupe "<stable-key>"
 bb harness attention resolve <id> --option a
 ```
 
@@ -72,7 +72,7 @@ bb plugin config harness-workflow
 | `bb harness plan validate` | Plan contract errors and warnings |
 | `bb harness plan assign` | Authors and reviewers for a wave |
 | `bb harness templates` | Team templates and role recommendations |
-| `bb harness attention list\|add\|resolve` | Findings and decisions inbox |
+| `bb harness attention list\|add\|resolve\|clear` | Findings and decisions inbox |
 | `bb harness guard check` | Command dry run and matched rules |
 | `bb harness doctor` | Installation diagnostics and integration health |
 

@@ -13,6 +13,7 @@ export * from "./types.js";
 export const HISTORY_LIMIT = 200;
 
 const secretName = "[a-z0-9_-]*(?:token|secret|password|passwd|api[-_]?key|access[-_]?key|private[-_]?key|auth|credentials?)[a-z0-9_-]*";
+const colonSecretName = "(?:authorization|x-api-key|x-auth-token|api[-_]?key|access[-_]?key|private[-_]?key|password|passwd|secret|token|cookie|set-cookie|credentials?)";
 const quotedValue = String.raw`"(?:\\.|[^"\\])*(?:"|$)|'[^']*(?:'|$)`;
 const shellToken = String.raw`(?:\\[^\r\n]|[^\s;|&"'\\]|${quotedValue})+`;
 const mysqlInvocation = new RegExp(String.raw`\b(?:mysql|mysqldump|mysqladmin|mariadb)(?:[ \t]+${shellToken})+`, "g");
@@ -25,7 +26,7 @@ const secretFields: ReadonlyArray<[RegExp, string]> = [
   [new RegExp(String.raw`((?:"(?:${secretName}|cookie|set-cookie)"|'(?:${secretName}|cookie|set-cookie)')\s*:\s*)(?:${quotedValue}|[^\s,}\]]+)`, "gi"), '$1"***"'],
   [new RegExp(String.raw`(\bBearer\s+)(?:${quotedValue}|[^\s"'\\,;]+)`, "gi"), "$1***"],
   [/(\bBasic\s+)[a-z0-9+/=]{2,}/gi, "$1***"],
-  [new RegExp(String.raw`((?<![\w"'-])(?:${secretName}|cookie|set-cookie)\s*:\s*)(?:${quotedValue}|[^\r\n]+)`, "gi"), "$1***"],
+  [new RegExp(String.raw`((?<![\w"'@-])${colonSecretName}\s*:\s*)(?:${quotedValue}|[^\r\n]+)`, "gi"), "$1***"],
   [new RegExp(String.raw`((?:"${secretName}"|'${secretName}'|(?<![\w-])${secretName})\s*=\s*)${shellToken}`, "gi"), "$1***"],
   [new RegExp(String.raw`(--?(?:password|passwd|token|secret|api-?key|access-?key))(=|\s+)${shellToken}`, "gi"), "$1$2***"],
   [/(:\/\/[^\s:/@]+):[^\s@/]+@/g, "$1:***@"],
@@ -160,7 +161,7 @@ export function resolveAttentionItem(
     status: input.status,
     updatedAt,
     resolvedAt: reopening ? null : updatedAt,
-    selectedOption: reopening ? null : input.selectedOption ?? null,
+    selectedOption: reopening ? null : (input.selectedOption?.trim() || null),
     resolutionNote: reopening ? null : input.resolutionNote ?? null,
   }));
   items[index] = item;

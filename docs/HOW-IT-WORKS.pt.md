@@ -85,11 +85,11 @@ O adaptador lista os plugins BB instalados e mostra o estado de `crew`, `firstma
 
 ## Caixa de Atenção & Decisões
 
-`bb harness attention list|add|resolve` mantém achados e decisões visíveis em **Harness Workflow → Overview**. Um *achado* regista um erro, risco ou dívida com gravidade, evidência (`file:line`) e impacto. Uma *decisão* regista uma pergunta com duas ou três opções, a recomendada em primeiro lugar, e a unidade que espera por ela. A chave `--dedupe` evita duplicados. Os itens que precisam de ti numa `crew` instalada (`needsYou`) aparecem através de um espelho só de leitura. O Harness Workflow nunca escreve na `crew`.
+`bb harness attention list|add|resolve|clear` mantém achados e decisões visíveis em **Harness Workflow → Overview**. Um *achado* regista um erro, risco ou dívida com gravidade, evidência (`file:line`) e impacto. Uma *decisão* regista uma pergunta com duas ou três opções, a recomendada em primeiro lugar, e a unidade que espera por ela. A chave `--dedupe` evita duplicados. Os itens que precisam de ti numa `crew` instalada (`needsYou`) aparecem através de um espelho só de leitura. O Harness Workflow nunca escreve na `crew`.
 
 ```sh
 bb harness attention add --kind finding --severity high --task <KEY> --title "<problema>" --scope "<área>" --evidence "<file:line>" --detail "<impacto e correcção mínima>" --dedupe "<chave-estável>"
-bb harness attention add --kind decision --severity high --task <KEY> --title "<pergunta>" --scope "<área>" --blocks "Só <unidade> espera; o trabalho independente continua" --option "a:Recomendada" --option "b:Alternativa" --detail "<prós e contras>" --dedupe "<chave-estável>"
+bb harness attention add --kind decision --severity high --task <KEY> --title "<pergunta>" --scope "<área>" --blocks "Só <unidade> espera; o trabalho independente continua" --option "a*:Recomendada" --option "b:Alternativa" --detail "<prós e contras>" --dedupe "<chave-estável>"
 bb harness attention resolve <id> --option a
 ```
 

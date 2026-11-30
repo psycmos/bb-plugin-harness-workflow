@@ -102,9 +102,9 @@ function attentionFixture(): AttentionItem[] {
       status: "open",
       title: "Pick the cache strategy",
       detail: "Two viable approaches.\nSecond line.",
-      taskKey: "ECO-1262",
+      taskKey: "EX-1",
       scope: "catalog",
-      evidence: "docs/defesas/cache.md#L12",
+      evidence: "docs/cache.md#L12",
       blocksScope: "checkout cache rollout",
       options: [
         { key: "a", label: "Edge cache with short TTL", recommended: true },
@@ -852,10 +852,10 @@ describe("Attention & Decisions inbox", () => {
     expect(kpi).toHaveTextContent("1 decision · 1 finding");
     const decision = await view.findByTestId("attention-item-att-1");
     expect(decision).toHaveTextContent("Pick the cache strategy");
-    expect(decision).toHaveTextContent("ECO-1262");
+    expect(decision).toHaveTextContent("EX-1");
     expect(decision).toHaveTextContent("catalog");
     expect(decision).toHaveTextContent("×2");
-    expect(decision).toHaveTextContent("docs/defesas/cache.md#L12");
+    expect(decision).toHaveTextContent("docs/cache.md#L12");
     expect(within(decision).getByTestId("attention-blocks-scope")).toHaveTextContent("checkout cache rollout");
     expect(within(decision).getByText("Recommended")).toBeInTheDocument();
     expect(within(decision).getByTestId("attention-option-att-1-a")).toHaveAttribute("aria-pressed", "true");
@@ -932,7 +932,7 @@ describe("Attention & Decisions inbox", () => {
     const dialog = await view.findByRole("dialog");
     expect(dialog.tagName).toBe("DIALOG");
     fireEvent.change(within(dialog).getByLabelText("Title"), { target: { value: "Choose the queue" } });
-    fireEvent.change(within(dialog).getByLabelText("Task"), { target: { value: "ECO-9" } });
+    fireEvent.change(within(dialog).getByLabelText("Task"), { target: { value: "EX-9" } });
     fireEvent.change(within(dialog).getByLabelText("Waiting scope"), { target: { value: "queue migration" } });
     fireEvent.change(within(dialog).getByLabelText("Options"), { target: { value: "a*:First\nb:Second" } });
     fireEvent.click(within(dialog).getByRole("button", { name: "Save" }));
@@ -942,7 +942,7 @@ describe("Attention & Decisions inbox", () => {
       severity: "medium",
       title: "Choose the queue",
       source: "ui",
-      taskKey: "ECO-9",
+      taskKey: "EX-9",
       blocksScope: "queue migration",
       options: [{ key: "a", label: "First", recommended: true }, { key: "b", label: "Second" }],
     });
