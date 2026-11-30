@@ -6,6 +6,12 @@ import {
   GuardRulePackIdSchema, sanitizeCommandPreview,
 } from "../guard";
 
+import {
+  DEFAULT_WATCHDOG_CONFIG, ThreadContextSnapshotSchema, WatchdogConfigSchema,
+  type ThreadContextSnapshot, type WatchdogConfig,
+} from "../watchdog";
+import { ComplianceFindingSchema, DispatchReceiptSchema, type ComplianceFinding, type DispatchReceipt } from "../auditor";
+
 export interface KvLike {
   get<T>(key: string): Promise<T | undefined>;
   set(key: string, value: unknown): Promise<void>;
@@ -14,7 +20,7 @@ export interface KvLike {
 export const HARNESS_CHANGED_CHANNEL = "harness-changed";
 export { HISTORY_LIMIT };
 // The SDK also caps each stored JSON value at 256 KiB.
-const KV_VALUE_LIMIT = 256 * 1024;
+export const KV_VALUE_LIMIT = 256 * 1024;
 
 export const overrideRoleSchema = roleIdSchema.exclude(["firstMate"]);
 export const roleOverridesSchema = z.partialRecord(overrideRoleSchema, z.string().min(1));
@@ -79,6 +85,10 @@ function history<T>(
 }
 
 interface StoredValues {
+  "harness:watchdog:config": WatchdogConfig;
+  "harness:watchdog:snapshots": ThreadContextSnapshot[];
+  "harness:dispatch:receipts": DispatchReceipt[];
+  "harness:compliance:findings": ComplianceFinding[];
   "harness:attention": AttentionItem[];
   "harness:locale": z.infer<typeof localeSchema>;
   "harness:team": HarnessTeam;
@@ -96,7 +106,38 @@ export function createHarnessStore(kv: KvLike, onChanged?: (topic: string) => vo
     return value;
   }
 
+  async function getWatchdogConfig() {
+    return WatchdogConfigSchema.safeParse(await kv.get("harness:watchdog:config")).data
+      ?? { ...DEFAULT_WATCHDOG_CONFIG };
+  }
+
   return {
+    getWatchdogConfig,
+    setWatchdogConfig(config: WatchdogConfig) {
+      return write("harness:watchdog:config", "watchdog", WatchdogConfigSchema.parse(config));
+    },
+    async getWatchdogSnapshots() {
+      const limit = (await getWatchdogConfig()).maxTrackedThreads;
+      return history(await kv.get("harness:watchdog:snapshots"), ThreadContextSnapshotSchema, limit);
+    },
+    async setWatchdogSnapshots(snapshots: ThreadContextSnapshot[]) {
+      const limit = (await getWatchdogConfig()).maxTrackedThreads;
+      const chronological = [...snapshots].sort((a, b) => Date.parse(a.updatedAt) - Date.parse(b.updatedAt));
+      return write("harness:watchdog:snapshots", "watchdog", history(chronological, ThreadContextSnapshotSchema, limit));
+    },
+    async getDispatchReceipts() {
+      return history(await kv.get("harness:dispatch:receipts"), DispatchReceiptSchema, 100);
+    },
+    setDispatchReceipts(receipts: DispatchReceipt[]) {
+      return write("harness:dispatch:receipts", "dispatch", history(receipts, DispatchReceiptSchema, 100));
+    },
+    async getComplianceFindings() {
+      return history(await kv.get("harness:compliance:findings"), ComplianceFindingSchema);
+    },
+    setComplianceFindings(findings: ComplianceFinding[]) {
+      const chronological = [...findings].sort((a, b) => Date.parse(a.timestamp) - Date.parse(b.timestamp));
+      return write("harness:compliance:findings", "compliance", history(chronological, ComplianceFindingSchema));
+    },
     async getAttentionItems() {
       return history(await kv.get("harness:attention"), storedAttentionItemSchema, HISTORY_LIMIT, isOpenAttention);
     },

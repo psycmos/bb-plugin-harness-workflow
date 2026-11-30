@@ -1,0 +1,243 @@
+import { z } from "zod";
+import {
+  profileIdSchema,
+  tierSchema,
+  type CatalogModel,
+  type LocalizedText,
+  type ProfileId,
+  type ReasoningLevel,
+  type RoleId,
+  type TaskAssignment,
+  type Tier,
+  type TriageRecord,
+  type ValidationResult,
+  type WaveAssignmentResult,
+} from "../engine/types";
+
+const safeSkillSlug = /^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$/;
+const unitIdPattern = /^[A-Za-z0-9._-]{1,64}$/;
+const controlChars = /[\x00-\x1f]/;
+
+export const DispatchModeSchema = z.enum(["wave-graph", "draft-pr", "readonly-artifact", "t1-fast"]);
+export const DispatchUnitKindSchema = z.enum(["code", "readonly", "artifact"]);
+export const DispatchOperationKindSchema = z.enum(["new-wave", "review", "rework", "cleanup"]);
+export const DispatchWorkspaceModeSchema = z.enum(["new-worktree", "existing-workspace", "personal-workspace"]);
+export const DispatchBlockedReasonSchema = z.enum([
+  "context-budget",
+  "triage-approval",
+  "missing-task-key",
+  "invalid-owned-paths",
+]);
+
+export const DispatchUnitInputSchema = z.object({
+  id: z.string().trim().regex(unitIdPattern, "Unit id must match ^[A-Za-z0-9._-]{1,64}$"),
+  title: z.string().trim().min(1).max(160),
+  kind: DispatchUnitKindSchema.default("code"),
+  tier: tierSchema.default("T2"),
+  domain: z.string().trim().min(1).default("general"),
+  ownedPaths: z.array(z.string()).default([]),
+  verifyCmd: z.string().default("npm test"),
+  workspacePath: z
+    .string()
+    .max(512)
+    .refine((value) => !controlChars.test(value), "workspacePath must not contain control characters")
+    .optional(),
+  baseBranch: z
+    .string()
+    .trim()
+    .min(1)
+    .max(120)
+    .refine((value) => !value.startsWith("-") && !controlChars.test(value), "baseBranch must be a valid git ref")
+    .optional(),
+  prompt: z.string().max(32_000).optional(),
+  promptFile: z
+    .string()
+    .max(512)
+    .refine((value) => !controlChars.test(value), "promptFile must not contain control characters")
+    .optional(),
+  extraSkills: z
+    .array(z.string().trim().regex(safeSkillSlug, "Skill name must be a safe slug"))
+    .default([]),
+}).refine(
+  (unit) => Boolean(unit.prompt?.trim() || unit.promptFile?.trim()),
+  { message: "Unit must provide a non-empty prompt or promptFile", path: ["prompt"] },
+);
+
+export const DispatchManifestSchema = z.object({
+  taskKey: z.string().trim().max(40).nullable().optional(),
+  title: z.string().trim().max(160).optional(),
+  request: z.string().trim().min(1).max(4000),
+  mode: DispatchModeSchema.default("draft-pr"),
+  operationKind: DispatchOperationKindSchema.default("new-wave"),
+  profile: profileIdSchema.default("balanced"),
+  projectId: z
+    .string()
+    .trim()
+    .min(1)
+    .max(80)
+    .refine((value) => !value.startsWith("-") && !controlChars.test(value), "projectId must be a safe identifier")
+    .optional(),
+  baseBranch: z
+    .string()
+    .trim()
+    .min(1)
+    .max(120)
+    .refine((value) => !value.startsWith("-") && !controlChars.test(value), "baseBranch must be a valid git ref")
+    .default("origin/main"),
+  excludeProviders: z.array(z.string()).default([]),
+  approvedByOwner: z.boolean().default(false),
+  overrideContextLimit: z.string().trim().max(240).nullable().optional(),
+  units: z.array(DispatchUnitInputSchema).min(1).max(16),
+}).superRefine((manifest, ctx) => {
+  const seen = new Set<string>();
+  for (const [index, unit] of manifest.units.entries()) {
+    if (seen.has(unit.id)) {
+      ctx.addIssue({
+        code: "custom",
+        path: ["units", index, "id"],
+        message: `Duplicate unit id: ${unit.id}`,
+      });
+    } else {
+      seen.add(unit.id);
+    }
+  }
+});
+
+export type DispatchMode = z.infer<typeof DispatchModeSchema>;
+export type DispatchUnitKind = z.infer<typeof DispatchUnitKindSchema>;
+export type DispatchOperationKind = z.infer<typeof DispatchOperationKindSchema>;
+export type DispatchWorkspaceMode = z.infer<typeof DispatchWorkspaceModeSchema>;
+export type DispatchBlockedReason = z.infer<typeof DispatchBlockedReasonSchema>;
+export type DispatchUnitInput = z.input<typeof DispatchUnitInputSchema>;
+export type DispatchUnit = z.output<typeof DispatchUnitInputSchema>;
+export type DispatchManifestInput = z.input<typeof DispatchManifestSchema>;
+export type DispatchManifest = z.output<typeof DispatchManifestSchema>;
+
+export type ResolvedUnitWorkspace = {
+  mode: DispatchWorkspaceMode;
+  target: string | null;
+  spawnArgs: string[];
+};
+
+export type ResolvedUnitSkills = {
+  skillNames: string[];
+  skillPaths: string[];
+  promptAppendix: string;
+};
+
+export type SpawnArgvSpec = {
+  title: string;
+  provider: string;
+  model: string;
+  reasoningLevel: ReasoningLevel;
+  workspace: ResolvedUnitWorkspace;
+  kind: DispatchUnitKind;
+  projectId?: string | null;
+  promptFilePath: string;
+  parentThreadId?: string | null;
+};
+
+export type DispatchReceiptUnitPayload = {
+  id: string;
+  title: string;
+  kind: DispatchUnitKind;
+  tier: Tier;
+  domain: string;
+  ownedPaths: string[];
+  verifyCmd: string;
+  workspaceMode: DispatchWorkspaceMode;
+  workspaceTarget: string | null;
+  provider: string;
+  model: string;
+  lab: string;
+  reasoningLevel: ReasoningLevel;
+  requiresBlindReview: boolean;
+  skillNames: string[];
+};
+
+export type DispatchReceiptPayload = {
+  mode: DispatchMode;
+  operationKind: DispatchOperationKind;
+  taskKey: string | null;
+  profile: ProfileId;
+  excludedProviders: string[];
+  units: DispatchReceiptUnitPayload[];
+  executionScope?: {
+    parentThreadId: string | null;
+    projectId: string | null;
+    promptHashes: string[];
+  };
+};
+
+export type ContextCheckDecision = {
+  action: "allow" | "warn" | "block" | "overridden";
+  reason: LocalizedText;
+  level: "ok" | "soft" | "hard";
+};
+
+export type ContextCheckFn = (args: {
+  operationKind: DispatchOperationKind;
+  overrideReason: string | null;
+}) => ContextCheckDecision;
+
+export type PrepareDispatchDeps = {
+  models?: readonly CatalogModel[];
+  poolUsage?: Record<string, number>;
+  roleOverrides?: Partial<Record<RoleId, string>>;
+  pluginDir: string;
+  promptDir?: string;
+  parentThreadId?: string | null;
+  now?: Date;
+  customVetoKeywords?: readonly string[];
+  contextCheck?: ContextCheckFn;
+};
+
+export type PreparedDispatchUnit = {
+  id: string;
+  title: string;
+  kind: DispatchUnitKind;
+  tier: Tier;
+  domain: string;
+  ownedPaths: string[];
+  verifyCmd: string;
+  workspace: ResolvedUnitWorkspace;
+  skills: ResolvedUnitSkills;
+  author: TaskAssignment["author"];
+  reviewers: TaskAssignment["reviewers"];
+  requiresBlindReview: boolean;
+  promptFilePath: string;
+  promptText: string;
+  spawnArgs: string[];
+  warnings: string[];
+};
+
+export type PrepareDispatchBlocked = {
+  ready: false;
+  blockedBy: DispatchBlockedReason;
+  reason: string;
+  contextDecision: ContextCheckDecision | null;
+  triage: TriageRecord | null;
+  validation: ValidationResult | null;
+  excludedProviders: string[];
+  warnings: string[];
+};
+
+export type PrepareDispatchReady = {
+  ready: true;
+  blockedBy: null;
+  receiptId: string;
+  receiptHash: string;
+  mode: DispatchMode;
+  operationKind: DispatchOperationKind;
+  taskKey: string | null;
+  profile: ProfileId;
+  triage: TriageRecord;
+  contextDecision: ContextCheckDecision | null;
+  validation: ValidationResult | null;
+  excludedProviders: string[];
+  lotReview: WaveAssignmentResult["lotReview"];
+  units: PreparedDispatchUnit[];
+  warnings: string[];
+};
+
+export type PrepareDispatchResult = PrepareDispatchBlocked | PrepareDispatchReady;

@@ -1,4 +1,6 @@
-import { useCallback, useRef, useState, type FormEvent } from "react";
+import { useCallback, useId, useRef, useState, type FormEvent } from "react";
+import { evaluateContextBudget } from "../watchdog";
+import type { ContextPolicy, WatchdogConfig } from "../watchdog";
 import type { GuardRulePackId } from "../guard/index";
 import { Button } from "../../components/ui/button";
 import { Checkbox } from "../../components/ui/checkbox";
@@ -6,6 +8,7 @@ import { Icon } from "../../components/ui/icon";
 import { cn } from "../../lib/utils";
 import {
   Badge,
+  EmptyState,
   Modal,
   PACK_IDS,
   Panel,
@@ -39,6 +42,131 @@ const SEVERITY_CLASS: Record<Severity, string> = {
 
 const auditCellClass = "block min-w-0 p-0 @2xl:table-cell @2xl:px-3 @2xl:py-2 @2xl:align-top";
 const auditLabelClass = "mb-1 block font-medium text-muted-foreground @2xl:hidden";
+
+const policies: readonly ContextPolicy[] = ["progressive", "advisory", "strict"];
+const limits = [
+  { key: "softTokens", min: 10_000, step: 1 },
+  { key: "softPercent", min: 10, max: 95, step: "any" },
+  { key: "hardTokens", min: 10_000, step: 1 },
+  { key: "hardPercent", min: 10, max: 99, step: "any" },
+] as const;
+type WatchdogDraft = { policy?: ContextPolicy } & Partial<Record<(typeof limits)[number]["key"], string>>;
+
+function ContextWatchdogPanel() {
+  const titleId = useId();
+  const { rpc, locale, m, watchdog, watchdogLoadError, setWatchdog, refresh } = useHarness();
+  const labels = m.watchdog;
+  const [draft, setDraft] = useState<WatchdogDraft>({});
+  const [saving, setSaving] = useState(false);
+  const [error, setError] = useState<"invalidLimits" | "saveError" | null>(null);
+  const numbers = new Intl.NumberFormat(locale === "pt" ? "pt-PT" : "en-GB");
+  const change = (patch: WatchdogDraft) => {
+    setDraft((previous) => ({ ...previous, ...patch }));
+    setError(null);
+  };
+  const save = async (event: FormEvent<HTMLFormElement>) => {
+    event.preventDefault();
+    if (!watchdog || saving) return;
+    const patch: Partial<WatchdogConfig> = {};
+    if (draft.policy !== undefined) patch.policy = draft.policy;
+    for (const { key } of limits) {
+      if (draft[key] !== undefined) patch[key] = Number(draft[key]);
+    }
+    const next = { ...watchdog.config, ...patch };
+    if (next.hardTokens < next.softTokens || next.hardPercent < next.softPercent) {
+      setError("invalidLimits");
+      return;
+    }
+    setSaving(true);
+    setError(null);
+    try {
+      const result = await rpc.call("watchdog_update_config", patch);
+      setWatchdog((previous) => previous && { ...previous, ...result });
+      setDraft({});
+      refresh();
+    } catch {
+      setError("saveError");
+    } finally {
+      setSaving(false);
+    }
+  };
+  return (
+    <section aria-labelledby={titleId} className="min-w-0 @container">
+      <Panel title={<span id={titleId}>{labels.title}</span>}>
+        {watchdogLoadError ? (
+          <div className="mb-3 flex flex-wrap items-center gap-2">
+            <span role="alert" className="text-sm text-destructive">{labels.loadError}</span>
+            <Button size="sm" variant="outline" onClick={refresh}>{m.common.retry}</Button>
+          </div>
+        ) : !watchdog ? <p role="status" className="text-sm text-muted-foreground">{m.common.loading}</p> : null}
+        {watchdog && (
+          <>
+            <form onSubmit={save} className="space-y-3">
+              <fieldset role="radiogroup" aria-label={labels.policy} className="min-w-0" disabled={saving}>
+                <legend className="text-xs font-medium">{labels.policy}</legend>
+                <div className="flex flex-wrap gap-x-4 gap-y-1">
+                  {policies.map((policy) => (
+                    <label key={policy} className="flex min-h-9 items-center gap-2 text-sm">
+                      <input
+                        type="radio"
+                        name={titleId}
+                        value={policy}
+                        checked={(draft.policy ?? watchdog.config.policy) === policy}
+                        onChange={() => change({ policy })}
+                        className="size-4 shrink-0 accent-primary"
+                      />
+                      <span>{labels.policies[policy]}{policy === "progressive" ? ` (${labels.recommended})` : ""}</span>
+                    </label>
+                  ))}
+                </div>
+              </fieldset>
+              <div className="grid grid-cols-1 gap-2 @xs:grid-cols-2">
+                {limits.map(({ key, ...range }) => (
+                  <label key={key} className="grid min-w-0 gap-1 text-xs font-medium">
+                    {labels.limits[key]}
+                    <input
+                      {...range}
+                      className={inputClass}
+                      type="number"
+                      required
+                      disabled={saving}
+                      value={draft[key] ?? watchdog.config[key]}
+                      onChange={(event) => change({ [key]: event.target.value })}
+                    />
+                  </label>
+                ))}
+              </div>
+              {error && <p role="alert" className="text-xs text-destructive">{labels[error]}</p>}
+              <Button size="sm" type="submit" disabled={saving || Object.keys(draft).length === 0}>{m.common.save}</Button>
+            </form>
+            <div className="mt-4 space-y-2 border-t border-border pt-3">
+              <h3 className="text-xs font-medium">{labels.tracked} · {watchdog.summary.trackedThreads}</h3>
+              {watchdog.snapshots.length === 0 ? <EmptyState>{labels.empty}</EmptyState> : (
+                <ul className="divide-y divide-border">
+                  {[...watchdog.snapshots].reverse().map((snapshot) => {
+                    const { level } = evaluateContextBudget(snapshot, watchdog.config);
+                    return (
+                      <li key={snapshot.threadId} className="flex flex-wrap items-center justify-between gap-x-3 gap-y-1 py-2">
+                        <div className="min-w-0 [overflow-wrap:anywhere]">
+                          {snapshot.title && <div className="text-sm font-medium">{snapshot.title}</div>}
+                          <div className="font-mono text-xs text-muted-foreground">{snapshot.threadId}</div>
+                          <div className="text-xs text-muted-foreground">{numbers.format(snapshot.usedTokens)} tokens</div>
+                        </div>
+                        <Badge tone={level === "hard" ? "high" : level === "soft" ? "medium" : "info"}>
+                          {numbers.format(snapshot.percent)}% · {labels.levels[level]}
+                        </Badge>
+                      </li>
+                    );
+                  })}
+                </ul>
+              )}
+            </div>
+          </>
+        )}
+      </Panel>
+    </section>
+  );
+}
 
 export function CapacityGuardTab() {
   const { rpc, locale, m, guard, guardStatus, setGuard, refresh, report } = useHarness();
@@ -117,7 +245,7 @@ export function CapacityGuardTab() {
       data-testid="tab-guard"
       className="flex h-full min-h-0 flex-1 flex-col gap-4 overflow-y-auto"
     >
-      <div className="grid min-h-0 flex-1 gap-4 lg:grid-cols-12">
+      <div className="grid min-h-0 flex-1 grid-cols-1 gap-4 lg:grid-cols-12">
         <div className="flex min-w-0 flex-col gap-4 lg:col-span-7 lg:@max-4xl:col-span-full">
           <Panel
             title={m.capacityAndGuard.guardMode}
@@ -251,6 +379,7 @@ export function CapacityGuardTab() {
         </div>
 
         <div className="flex min-w-0 flex-col gap-4 lg:col-span-5 lg:@max-4xl:col-span-full @container">
+          <ContextWatchdogPanel />
           <Panel
             title={m.capacityAndGuard.poolCapacity}
             action={hasPoolCapacity && pool.source !== "standalone" ? <Badge className="font-mono">{pool.source}</Badge> : undefined}

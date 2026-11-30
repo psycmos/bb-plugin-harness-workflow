@@ -1,6 +1,9 @@
+import { createHash } from "node:crypto";
 import { execFile } from "node:child_process";
 import { existsSync } from "node:fs";
-import { dirname, resolve } from "node:path";
+import { mkdtemp, rm, writeFile } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { defineRpcContract, type BbPluginApi } from "@get-bb/plugin-sdk";
 import { z } from "zod";
@@ -19,7 +22,7 @@ import {
   getEffectiveRolePolicy, localeSchema, mergeDynamicModels, parsePlanContract, planContractSchema,
   profileIdSchema, roleGuideEntrySchema, summarizeTriageTelemetry, teamTemplateSchema,
   triageRecordSchema, triageRequest, triageVariantSchema, validatePlanContract,
-  validationResultSchema, waveAssignmentResultSchema,
+  taskAssignmentSchema, tierSchema, validationResultSchema, waveAssignmentResultSchema,
 } from "./src/engine";
 import {
   appendAuditEvent, evaluateCommand, GuardAuditEventSchema, GuardConfigSchema, GuardModeSchema,
@@ -27,8 +30,24 @@ import {
   type GuardAuditSource,
 } from "./src/guard";
 import {
-  createHarnessStore, HARNESS_CHANGED_CHANNEL, overrideRoleSchema, roleOverridesSchema, type HarnessTeam,
+  createHarnessStore, HARNESS_CHANGED_CHANNEL, KV_VALUE_LIMIT, overrideRoleSchema, roleOverridesSchema, type HarnessTeam,
 } from "./src/server/storage";
+
+import {
+  buildHandoverBriefing, ContextOperationKindSchema, evaluateContextBudget, summarizeWatchdog,
+  ThreadContextSnapshotSchema, upsertContextSnapshot, WatchdogConfigSchema, WatchdogEvaluationSchema,
+  type ThreadContextSnapshot, type WatchdogEvaluation,
+} from "./src/watchdog";
+import {
+  auditPendingReviews, auditUntrackedChild, ComplianceFindingSchema, ComplianceSummarySchema, DispatchReceiptSchema,
+  markReceiptUnitReviewed, ReceiptUnitReviewSchema, summarizeCompliance, upsertComplianceFinding,
+  type ComplianceFindingInput, type DispatchReceipt,
+} from "./src/auditor";
+
+import {
+  DispatchBlockedReasonSchema, DispatchManifestSchema, DispatchModeSchema, DispatchUnitKindSchema,
+  DispatchWorkspaceModeSchema, prepareDispatch, type PrepareDispatchReady,
+} from "./src/dispatch";
 
 const integrationSchema = z.object({
   id: z.enum(["crew", "firstmate-crew", "account-pool-balanced"]),
@@ -54,7 +73,7 @@ const poolCapacitySchema = z.object({
 const alertSchema = z.object({
   id: z.string(),
   severity: z.enum(["critical", "high", "medium", "info"]),
-  source: z.enum(["guard", "decisor", "integration"]),
+  source: z.enum(["guard", "decisor", "integration", "watchdog", "compliance"]),
   title: z.string(),
   detail: z.string(),
   timestamp: z.string(),
@@ -89,10 +108,87 @@ const assignmentInput = z.object({
   content: z.string().min(1).max(MAX_PLAN_SIZE),
   wave: z.number().int().positive().optional(),
   profile: profileIdSchema.optional(),
+  excludeProviders: z.array(z.string()).optional(),
 });
 const planError = z.object({ ok: z.literal(false), error: z.string() });
 const cleared = z.object({ cleared: z.literal(true) });
 const guardCommandSchema = z.string().min(1).max(4000);
+
+const snapshotFields = ThreadContextSnapshotSchema.in.shape;
+const contextMetrics = z.object({
+  threadId: snapshotFields.threadId.optional(),
+  usedTokens: snapshotFields.usedTokens.optional(),
+  modelContextWindow: snapshotFields.modelContextWindow.optional(),
+  activeChildren: snapshotFields.activeChildren.removeDefault().optional(),
+});
+const contextOperation = z.object({
+  operationKind: ContextOperationKindSchema.optional(),
+  overrideReason: z.string().trim().max(240).optional(),
+});
+const watchdogConfigPatch = z.object({
+  policy: WatchdogConfigSchema.shape.policy.removeDefault(),
+  softTokens: WatchdogConfigSchema.shape.softTokens.removeDefault(),
+  softPercent: WatchdogConfigSchema.shape.softPercent.removeDefault(),
+  hardTokens: WatchdogConfigSchema.shape.hardTokens.removeDefault(),
+  hardPercent: WatchdogConfigSchema.shape.hardPercent.removeDefault(),
+  maxTrackedThreads: WatchdogConfigSchema.shape.maxTrackedThreads.removeDefault(),
+}).partial();
+const watchdogSummarySchema = z.object({
+  policy: WatchdogConfigSchema.shape.policy.removeDefault(),
+  trackedThreads: z.number(),
+  softAlerts: z.number(),
+  hardAlerts: z.number(),
+  highestUsedTokens: z.number(),
+  highestPercent: z.number(),
+});
+const watchdogState = z.object({ config: WatchdogConfigSchema, summary: watchdogSummarySchema });
+
+const dispatchInput = contextMetrics.extend({
+  manifest: DispatchManifestSchema,
+  pluginDir: z.string().min(1).max(4096).optional(),
+});
+const strings = z.array(z.string());
+const preparedFields = {
+  contextDecision: WatchdogEvaluationSchema.pick({ action: true, level: true, reason: true }).nullable(),
+  validation: validationResultSchema.nullable(),
+  excludedProviders: strings,
+  warnings: strings,
+};
+const preparedDispatchSchema = z.discriminatedUnion("ready", [
+  z.object({
+    ...preparedFields,
+    ready: z.literal(false),
+    blockedBy: DispatchBlockedReasonSchema,
+    reason: z.string(),
+    triage: triageRecordSchema.nullable(),
+  }),
+  z.object({
+    ...preparedFields,
+    ready: z.literal(true),
+    blockedBy: z.null(),
+    receiptId: z.string(),
+    receiptHash: z.string(),
+    mode: DispatchModeSchema,
+    operationKind: ContextOperationKindSchema,
+    taskKey: z.string().nullable(),
+    profile: profileIdSchema,
+    triage: triageRecordSchema,
+    lotReview: waveAssignmentResultSchema.shape.lotReview,
+    units: z.array(z.object({
+      id: z.string(), title: z.string(), kind: DispatchUnitKindSchema, tier: tierSchema,
+      domain: z.string(), ownedPaths: strings, verifyCmd: z.string(),
+      workspace: z.object({ mode: DispatchWorkspaceModeSchema, target: z.string().nullable(), spawnArgs: strings }),
+      skills: z.object({ skillNames: strings, skillPaths: strings, promptAppendix: z.string() }),
+      ...taskAssignmentSchema.pick({ author: true, reviewers: true, warnings: true }).shape,
+      requiresBlindReview: z.boolean(),
+      promptFilePath: z.string(), promptText: z.string(), spawnArgs: strings,
+    })),
+  }),
+]);
+const complianceState = z.object({ receipts: z.array(DispatchReceiptSchema), summary: ComplianceSummarySchema });
+const spawnResultSchema = z.object({ id: snapshotFields.threadId.regex(/^[A-Za-z0-9][A-Za-z0-9._-]*$/) });
+const spawnedUnitSchema = z.object({ unitId: z.string(), threadId: z.string() });
+const spawnFailureSchema = z.object({ unitId: z.string(), error: z.string() });
 
 export const rpcContract = defineRpcContract({
   get_overview: {
@@ -108,6 +204,8 @@ export const rpcContract = defineRpcContract({
       guardSummary: guardSummarySchema,
       triageTelemetry: telemetrySchema,
       attentionSummary: AttentionSummarySchema,
+      watchdogSummary: watchdogSummarySchema,
+      complianceSummary: ComplianceSummarySchema,
       alerts: z.array(alertSchema).max(20),
     }),
   },
@@ -154,6 +252,60 @@ export const rpcContract = defineRpcContract({
       planError,
     ]),
   },
+  watchdog_get: {
+    input: z.null(),
+    output: watchdogState.extend({ snapshots: z.array(ThreadContextSnapshotSchema) }),
+  },
+  watchdog_update_config: { input: watchdogConfigPatch, output: watchdogState },
+  watchdog_report_context: {
+    input: contextOperation.extend({
+      threadId: snapshotFields.threadId,
+      title: snapshotFields.title,
+      usedTokens: snapshotFields.usedTokens,
+      modelContextWindow: snapshotFields.modelContextWindow,
+      activeChildren: contextMetrics.shape.activeChildren,
+      updatedAt: snapshotFields.updatedAt.optional(),
+      taskKey: z.string().trim().max(40).optional(),
+      nextStep: z.string().max(1500).optional(),
+    }),
+    output: z.object({
+      snapshot: ThreadContextSnapshotSchema,
+      evaluation: WatchdogEvaluationSchema,
+      briefing: localizedText,
+      summary: watchdogSummarySchema,
+    }),
+  },
+  watchdog_check: {
+    input: contextMetrics.merge(contextOperation),
+    output: WatchdogEvaluationSchema,
+  },
+  dispatch_prepare: { input: dispatchInput, output: preparedDispatchSchema },
+  dispatch_execute: {
+    input: dispatchInput.extend({ dryRun: z.boolean().optional() }),
+    output: z.object({
+      prepared: preparedDispatchSchema, executed: z.boolean(), spawned: z.array(spawnedUnitSchema),
+      failures: z.array(spawnFailureSchema).optional(),
+    }),
+  },
+  dispatch_list: { input: z.null(), output: complianceState },
+  dispatch_mark_reviewed: {
+    input: ReceiptUnitReviewSchema,
+    output: z.object({ receipt: DispatchReceiptSchema, summary: ComplianceSummarySchema }),
+  },
+  compliance_status: {
+    input: z.null(),
+    output: complianceState.extend({
+      findings: z.array(ComplianceFindingSchema), pendingReviews: z.array(ComplianceFindingSchema),
+    }),
+  },
+  compliance_audit_child: {
+    input: z.object({
+      threadId: snapshotFields.threadId, title: snapshotFields.title,
+      parentThreadId: snapshotFields.threadId.optional(), timestamp: snapshotFields.updatedAt.optional(),
+    }),
+    output: z.object({ finding: ComplianceFindingSchema.nullable(), summary: ComplianceSummarySchema }),
+  },
+  compliance_clear: { input: z.null(), output: cleared },
   guard_get: {
     input: z.null(),
     output: z.object({
@@ -440,12 +592,29 @@ export function createBbRuntimeProbe(bb: BbPluginApi): BbRuntimeProbe {
   };
 }
 
+function resolvePluginDir() {
+  const entryDir = new URL(".", import.meta.url);
+  return fileURLToPath(entryDir.pathname.endsWith("/dist/") ? new URL("..", entryDir) : entryDir);
+}
+
+function spawnBbThread(argv: string[]): Promise<string> {
+  return new Promise((resolveOutput, reject) => {
+    execFile(resolveBbCli(), argv, { timeout: 30_000 }, (error, stdout) => {
+      if (error) reject(new Error("BB thread spawn failed."));
+      else resolveOutput(stdout);
+    });
+  });
+}
+
 export function createHarnessService({
   store, probe = { listPlugins: async () => [] }, defaultLocale = "en",
+  spawnThread = spawnBbThread, pluginDir = resolvePluginDir(),
 }: {
   store: ReturnType<typeof createHarnessStore>;
   probe?: BbRuntimeProbe;
   defaultLocale?: z.infer<typeof localeSchema>;
+  spawnThread?: (argv: string[]) => Promise<string | { stdout: string }>;
+  pluginDir?: string;
 }) {
   // Queue read-modify-write operations shared by CLI and RPC. A failed write
   // must not prevent subsequent operations from running.
@@ -453,6 +622,14 @@ export function createHarnessService({
   function mutate<T>(operation: () => Promise<T>): Promise<T> {
     const result = pending.then(operation);
     pending = result.catch(() => undefined);
+    return result;
+  }
+
+  // Serialise spawns separately so context and inbox writes can continue between units.
+  let dispatchPending: Promise<unknown> = Promise.resolve();
+  function executeDispatch<T>(operation: () => Promise<T>): Promise<T> {
+    const result = dispatchPending.then(operation);
+    dispatchPending = result.catch(() => undefined);
     return result;
   }
 
@@ -500,11 +677,197 @@ export function createHarnessService({
     });
   }
 
+  async function watchdogStateForStore() {
+    const [config, snapshots] = await Promise.all([store.getWatchdogConfig(), store.getWatchdogSnapshots()]);
+    return { config, snapshots, summary: summarizeWatchdog(snapshots, config) };
+  }
+
+  async function contextSnapshot(input: z.infer<typeof contextMetrics>) {
+    const snapshots = input.threadId ? await store.getWatchdogSnapshots() : [];
+    const previous = snapshots.find(({ threadId }) => threadId === input.threadId);
+    const usedTokens = input.usedTokens ?? previous?.usedTokens;
+    const modelContextWindow = input.modelContextWindow ?? previous?.modelContextWindow;
+    if (usedTokens === undefined || modelContextWindow === undefined) {
+      if (input.usedTokens !== undefined || input.modelContextWindow !== undefined) {
+        throw new Error("Context checks require both usedTokens and modelContextWindow.");
+      }
+      return null;
+    }
+    return ThreadContextSnapshotSchema.parse({
+      ...previous,
+      threadId: input.threadId ?? "current-context",
+      usedTokens, modelContextWindow,
+      activeChildren: input.activeChildren ?? previous?.activeChildren,
+      updatedAt: new Date().toISOString(),
+    });
+  }
+
+  // Called within mutate so the finding and inbox upserts share the service's write queue.
+  async function recordFinding(input: ComplianceFindingInput, attentionKey: string, blocker = false) {
+    const findings = upsertComplianceFinding(await store.getComplianceFindings(), input);
+    await store.setComplianceFindings(findings);
+    const locale = await store.getLocale(defaultLocale);
+    const dedupeKey = attentionKey.length <= 120 ? attentionKey
+      : `harness:${createHash("sha256").update(attentionKey).digest("hex")}`;
+    const kind = blocker ? "blocker" : "finding";
+    const { item, items } = upsertAttentionItem(await store.getAttentionItems(), {
+      kind,
+      severity: input.severity,
+      title: input.title[locale],
+      detail: input.detail[locale],
+      taskKey: input.taskKey,
+      dedupeKey,
+      source: "agent",
+    });
+    await store.setAttentionItems(item.kind === kind ? items
+      : items.map((entry) => entry.id === item.id ? { ...entry, kind } : entry));
+  }
+
+  async function recordContextFinding(
+    evaluation: WatchdogEvaluation, briefing: z.infer<typeof localizedText>,
+    { timestamp, taskKey = null, receiptId = null }: { timestamp: string; taskKey?: string | null; receiptId?: string | null },
+  ) {
+    if (evaluation.level === "ok") return;
+    const { threadId, level, overrideReason } = evaluation;
+    const override = evaluation.action === "overridden";
+    const kind = override ? "context-override" : level === "hard" ? "context-hard" : "context-soft";
+    const attentionKey = override && receiptId ? `watchdog:${threadId}:${level}:override:${receiptId}` : `watchdog:${threadId}:${level}`;
+    await recordFinding({
+      kind, timestamp, threadId, taskKey, receiptId, severity: level === "hard" ? "high" : "medium",
+      dedupeKey: `${kind}:${JSON.stringify([threadId, receiptId])}`,
+      title: override ? { en: "Context limit overridden", pt: "Excepção ao limite de contexto" } : evaluation.reason,
+      detail: {
+        en: override ? `${briefing.en}\nOverride reason: ${overrideReason}` : briefing.en,
+        pt: override ? `${briefing.pt}\nJustificação da excepção: ${overrideReason}` : briefing.pt,
+      },
+    }, attentionKey, evaluation.action === "block");
+  }
+
+  async function complianceStatus() {
+    const [receipts, findings] = await Promise.all([store.getDispatchReceipts(), store.getComplianceFindings()]);
+    return { receipts, findings, summary: summarizeCompliance(receipts, findings) };
+  }
+
+  async function saveReceipt(receipt: DispatchReceipt) {
+    const validated = DispatchReceiptSchema.parse(receipt);
+    if (Buffer.byteLength(JSON.stringify([validated])) > KV_VALUE_LIMIT) {
+      throw new Error("Dispatch receipt exceeds the storage limit.");
+    }
+    const receipts = (await store.getDispatchReceipts()).filter(({ id }) => id !== receipt.id);
+    await store.setDispatchReceipts([...receipts, validated]);
+  }
+
+  async function prepare(input: RpcInput<"dispatch_prepare">) {
+    const { manifest, pluginDir: skillsDir, ...metrics } = dispatchInput.parse(input);
+    const [{ catalog, capacity }, team] = await Promise.all([runtime(), store.getTeam()]);
+    return mutate(async () => {
+      const [config, snapshot] = await Promise.all([store.getWatchdogConfig(), contextSnapshot(metrics)]);
+      const evaluation = snapshot && evaluateContextBudget(snapshot, config, {
+        operationKind: manifest.operationKind, overrideReason: manifest.overrideContextLimit,
+      });
+      const prepared = prepareDispatch(manifest, {
+        pluginDir: skillsDir ?? pluginDir, models: catalog, poolUsage: capacity.usageMap,
+        roleOverrides: availableOverrides(team, catalog),
+        contextCheck: evaluation
+          ? () => ({ action: evaluation.action, level: evaluation.level, reason: evaluation.reason })
+          : undefined,
+        parentThreadId: metrics.threadId ?? null,
+      });
+      const timestamp = new Date().toISOString();
+      const receiptId = prepared.ready ? prepared.receiptId : null;
+      const taskKey = manifest.taskKey || null;
+      // Audit an override even if a subsequent dispatch gate rejects the manifest.
+      if (snapshot && evaluation && (evaluation.action === "overridden" || prepared.blockedBy === "context-budget")) {
+        await recordContextFinding(evaluation, buildHandoverBriefing(snapshot, { taskKey: taskKey ?? undefined }), {
+          timestamp, taskKey, receiptId,
+        });
+      }
+      if (!prepared.ready) {
+        if (prepared.blockedBy === "triage-approval") {
+          const scope = createHash("sha256").update(JSON.stringify([metrics.threadId, taskKey, manifest.request])).digest("hex");
+          const dedupeKey = `compliance:triage-approval:${scope}`;
+          await recordFinding({
+            kind: "triage-approval", timestamp, severity: "high", dedupeKey,
+            threadId: metrics.threadId ?? null, taskKey, receiptId: null,
+            title: { en: "Owner approval required for dispatch", pt: "O despacho exige aprovação do responsável" },
+            detail: {
+              en: "Shadow triage suspended this request. Obtain owner approval before dispatch.",
+              pt: "A triagem suspendeu este pedido. Obtenha aprovação do responsável antes do despacho.",
+            },
+          }, dedupeKey, true);
+        }
+        return { prepared, receipt: null };
+      }
+
+      const previous = (await store.getDispatchReceipts()).find(({ id }) => id === receiptId);
+      const receipt: DispatchReceipt = {
+        id: prepared.receiptId, receiptHash: prepared.receiptHash, createdAt: previous?.createdAt ?? timestamp,
+        mode: prepared.mode, operationKind: prepared.operationKind, taskKey, profile: prepared.profile,
+        excludedProviders: prepared.excludedProviders, executed: previous?.executed ?? false,
+        overrideContextReason: evaluation?.overrideReason ?? previous?.overrideContextReason ?? null,
+        units: previous?.units ?? prepared.units.map((unit) => ({
+          id: unit.id, kind: unit.kind, title: unit.title, tier: unit.tier, domain: unit.domain,
+          authorModelId: unit.author.modelId, authorLab: unit.author.lab,
+          reviewerModelIds: unit.reviewers.map(({ modelId }) => modelId),
+          workspaceMode: unit.workspace.mode, workspaceTarget: unit.workspace.target,
+          injectedSkills: unit.skills.skillNames, requiresBlindReview: unit.requiresBlindReview,
+          spawnedThreadId: null, reviewCompleted: false, reviewVerdict: null, reviewerLab: null,
+        })),
+      };
+      // A unit can gain an ASCII thread ID and a JSON-escaped reviewer lab.
+      const progressBytes = receipt.units.length * (120 + 6 * 120);
+      if (Buffer.byteLength(JSON.stringify([receipt])) + progressBytes > KV_VALUE_LIMIT) {
+        throw new Error("Dispatch receipt exceeds the storage limit.");
+      }
+      await saveReceipt(receipt);
+      return { prepared, receipt };
+    });
+  }
+
+  async function spawnPrepared(prepared: PrepareDispatchReady, initialReceipt: DispatchReceipt) {
+    const spawned: z.infer<typeof spawnedUnitSchema>[] = [];
+    const failures: z.infer<typeof spawnFailureSchema>[] = [];
+    let receipt = initialReceipt;
+    let promptDir: string | undefined;
+    try {
+      for (const [index, unit] of prepared.units.entries()) {
+        let threadId = receipt.units[index].spawnedThreadId;
+        if (threadId === null) {
+          try {
+            promptDir ??= await mkdtemp(join(tmpdir(), "harness-dispatch-"));
+            const file = join(promptDir, `${index}.md`);
+            await writeFile(file, unit.promptText, { encoding: "utf8", flag: "wx", mode: 0o600 });
+            const response = await spawnThread([...unit.spawnArgs.slice(0, -1), file]);
+            threadId = spawnResultSchema.parse(JSON.parse(typeof response === "string" ? response : response.stdout)).id;
+          } catch {
+            failures.push({ unitId: unit.id, error: "BB did not confirm a spawned thread ID." });
+            continue;
+          }
+          const confirmedId = threadId;
+          receipt = await mutate(async () => {
+            const latest = (await store.getDispatchReceipts()).find(({ id }) => id === receipt.id) ?? receipt;
+            const updated = {
+              ...latest, executed: true,
+              units: latest.units.map((entry) => entry.id === unit.id ? { ...entry, spawnedThreadId: confirmedId } : entry),
+            };
+            await saveReceipt(updated);
+            return updated;
+          });
+        }
+        spawned.push({ unitId: unit.id, threadId });
+      }
+    } finally {
+      if (promptDir !== undefined) await rm(promptDir, { recursive: true, force: true });
+    }
+    return { prepared, executed: receipt.executed, spawned, ...(failures.length ? { failures } : {}) };
+  }
+
   const handlers = {
     async get_overview(_input: null) {
-      const [{ mode, integrations: runtimeIntegrations, capacity, catalog, crewAttention }, locale, team, config, events, records, attentionItems] =
+      const [{ mode, integrations: runtimeIntegrations, capacity, catalog, crewAttention }, locale, team, config, events, records, attentionItems, watchdog, receipts, findings] =
         await Promise.all([runtime(), store.getLocale(defaultLocale), store.getTeam(), store.getGuardConfig(),
-          store.getGuardAudit(), store.getTriageRecords(), store.getAttentionItems()]);
+          store.getGuardAudit(), store.getTriageRecords(), store.getAttentionItems(), watchdogStateForStore(),
+          store.getDispatchReceipts(), store.getComplianceFindings()]);
       const { alertTitles, vetoReasons: vetoLabels } = getMessages(locale).overview;
       const integrations = runtimeIntegrations.map((integration) => ({
         ...integration, detail: localizeIntegrationDetail(integration.detail, locale),
@@ -512,6 +875,10 @@ export function createHarnessService({
       const triageTelemetry = summarizeTriageTelemetry(records);
       const now = new Date().toISOString();
       const alerts: z.infer<typeof alertSchema>[] = [
+        ...findings.map(({ id, severity, kind, title, detail, timestamp }) => ({
+          id, severity, source: kind.startsWith("context-") ? "watchdog" as const : "compliance" as const,
+          title: title[locale], detail: detail[locale], timestamp,
+        })),
         ...events.map((event) => ({
           id: event.id, severity: event.highestSeverity, source: "guard" as const,
           title: alertTitles[event.action],
@@ -531,6 +898,7 @@ export function createHarnessService({
       return {
         locale, mode, integrations, poolCapacity: capacity, modelsCount: catalog.length,
         activeTemplateId: team.activeTemplateId, guardMode: config.mode, guardSummary: summarizeGuardEvents(events),
+        watchdogSummary: watchdog.summary, complianceSummary: summarizeCompliance(receipts, findings),
         triageTelemetry, attentionSummary: summarizeAttention(attentionItems, crewAttention),
         alerts: alerts.reverse().sort((a, b) => Date.parse(b.timestamp) - Date.parse(a.timestamp)).slice(0, 20),
       };
@@ -596,16 +964,111 @@ export function createHarnessService({
     },
     async plan_assign(input: RpcInput<"plan_assign">) {
       try {
-        const { content, wave, profile } = rpcContract.plan_assign.input.parse(input);
+        const { content, wave, profile, excludeProviders } = rpcContract.plan_assign.input.parse(input);
         const plan = parsePlanInput(content);
         const [{ catalog, capacity }, team] = await Promise.all([runtime(), store.getTeam()]);
         const result = assignWave(plan, {
-          wave, profile, models: catalog, poolUsage: capacity.usageMap, roleOverrides: availableOverrides(team, catalog),
+          wave, profile, excludeProviders, models: catalog, poolUsage: capacity.usageMap, roleOverrides: availableOverrides(team, catalog),
         });
         return { ok: true as const, result };
       } catch (error) {
         return { ok: false as const, error: errorMessage(error) };
       }
+    },
+    watchdog_get: (_input: null) => watchdogStateForStore(),
+    async watchdog_update_config(input: RpcInput<"watchdog_update_config">) {
+      const patch = rpcContract.watchdog_update_config.input.parse(input);
+      return mutate(async () => {
+        const current = await store.getWatchdogConfig();
+        const next = WatchdogConfigSchema.parse({
+          ...current, ...Object.fromEntries(Object.entries(patch).filter(([, value]) => value !== undefined)),
+        });
+        const config = await store.setWatchdogConfig(next);
+        const snapshots = await store.getWatchdogSnapshots();
+        if (next.maxTrackedThreads < current.maxTrackedThreads) await store.setWatchdogSnapshots(snapshots);
+        return { config, summary: summarizeWatchdog(snapshots, config) };
+      });
+    },
+    async watchdog_report_context(input: RpcInput<"watchdog_report_context">) {
+      const report = rpcContract.watchdog_report_context.input.parse(input);
+      return mutate(async () => {
+        const { config, snapshots } = await watchdogStateForStore();
+        const previous = snapshots.find(({ threadId }) => threadId === report.threadId);
+        const title = report.title === undefined ? previous?.title : sanitizeAttentionText(report.title, 160);
+        const observed = ThreadContextSnapshotSchema.parse({
+          threadId: report.threadId, usedTokens: report.usedTokens, modelContextWindow: report.modelContextWindow,
+          ...(title === undefined ? {} : { title }),
+          activeChildren: report.activeChildren ?? previous?.activeChildren,
+          updatedAt: report.updatedAt ?? new Date().toISOString(),
+        });
+        const stale = previous !== undefined && Date.parse(previous.updatedAt) > Date.parse(observed.updatedAt);
+        const snapshot = stale ? previous : observed;
+        const updated = stale ? snapshots
+          : await store.setWatchdogSnapshots(upsertContextSnapshot(snapshots, snapshot, config.maxTrackedThreads));
+        const evaluation = evaluateContextBudget(snapshot, config, report);
+        const briefing = buildHandoverBriefing(snapshot, report);
+        if (!stale) await recordContextFinding(evaluation, briefing, { timestamp: snapshot.updatedAt, taskKey: report.taskKey });
+        return { snapshot, evaluation, briefing, summary: summarizeWatchdog(updated, config) };
+      });
+    },
+    async watchdog_check(input: RpcInput<"watchdog_check">) {
+      const request = rpcContract.watchdog_check.input.parse(input);
+      const [config, snapshot] = await Promise.all([store.getWatchdogConfig(), contextSnapshot(request)]);
+      return evaluateContextBudget(snapshot ?? {
+        threadId: request.threadId ?? "current-context", usedTokens: 0, modelContextWindow: 1,
+        activeChildren: request.activeChildren, updatedAt: new Date().toISOString(),
+      }, config, request);
+    },
+    async dispatch_prepare(input: RpcInput<"dispatch_prepare">) {
+      return (await prepare(input)).prepared;
+    },
+    async dispatch_execute(input: RpcInput<"dispatch_execute">): Promise<z.output<typeof rpcContract.dispatch_execute.output>> {
+      const { dryRun, ...request } = rpcContract.dispatch_execute.input.parse(input);
+      return executeDispatch(async () => {
+        const { prepared, receipt } = await prepare(request);
+        if (!prepared.ready || !receipt || dryRun === true) return { prepared, executed: false, spawned: [] };
+        return spawnPrepared(prepared, receipt);
+      });
+    },
+    async dispatch_list(_input: null) {
+      const { receipts, summary } = await complianceStatus();
+      return { receipts, summary };
+    },
+    async dispatch_mark_reviewed(input: RpcInput<"dispatch_mark_reviewed">) {
+      const review = ReceiptUnitReviewSchema.parse(input);
+      return mutate(async () => {
+        const { receipts, findings } = await complianceStatus();
+        const unit = receipts.find(({ id }) => id === review.receiptId)?.units.find(({ id }) => id === review.unitId);
+        if (unit && (!unit.spawnedThreadId || !unit.requiresBlindReview)) {
+          throw new Error("Blind reviews require a spawned code unit.");
+        }
+        const updated = markReceiptUnitReviewed(receipts, review);
+        const receipt = updated.find(({ id }) => id === review.receiptId)!;
+        await saveReceipt(receipt);
+        const stored = await store.getDispatchReceipts();
+        return { receipt, summary: summarizeCompliance(stored, findings) };
+      });
+    },
+    async compliance_status(_input: null) {
+      const status = await complianceStatus();
+      return { ...status, pendingReviews: auditPendingReviews(status.receipts) };
+    },
+    async compliance_audit_child(input: RpcInput<"compliance_audit_child">) {
+      const child = rpcContract.compliance_audit_child.input.parse(input);
+      return mutate(async () => {
+        const receipts = await store.getDispatchReceipts();
+        const finding = auditUntrackedChild({
+          ...child, title: child.title && sanitizeAttentionText(child.title, 160),
+        }, receipts, child.timestamp ?? new Date().toISOString());
+        if (finding) await recordFinding(finding, `compliance:${finding.dedupeKey}`);
+        return { finding, summary: summarizeCompliance(receipts, await store.getComplianceFindings()) };
+      });
+    },
+    async compliance_clear(_input: null) {
+      return mutate(async () => {
+        await store.setComplianceFindings([]);
+        return { cleared: true as const };
+      });
     },
     async guard_get(_input: null) {
       const [config, events, { capacity }] = await Promise.all([store.getGuardConfig(), store.getGuardAudit(), runtime()]);
@@ -698,19 +1161,72 @@ export default async function plugin(bb: BbPluginApi) {
   const store = createHarnessStore(bb.storage.kv, (topic) => {
     if (active) bb.realtime.publish(HARNESS_CHANGED_CHANNEL, { topic });
   });
+  const pluginDir = resolvePluginDir();
   const { checkGuard, diagnostics, ...handlers } = createHarnessService({
-    store, probe: createBbRuntimeProbe(bb), defaultLocale: localeSchema.safeParse(defaultLocale).data,
+    store, pluginDir, probe: createBbRuntimeProbe(bb), defaultLocale: localeSchema.safeParse(defaultLocale).data,
   });
   bb.rpc.register(rpcContract, handlers);
   const service = { ...handlers, checkGuard, diagnostics };
-  const entryDir = new URL(".", import.meta.url);
-  const pluginDir = fileURLToPath(entryDir.pathname.endsWith("/dist/") ? new URL("..", entryDir) : entryDir);
+  const eventShape = z.object({
+    threadId: snapshotFields.threadId,
+    title: snapshotFields.title,
+    activeChildren: contextMetrics.shape.activeChildren,
+    updatedAt: snapshotFields.updatedAt.optional(),
+    usedTokens: snapshotFields.usedTokens.nullish(),
+    modelContextWindow: snapshotFields.modelContextWindow.nullish(),
+    contextWindowUsage: z.object({
+      usedTokens: snapshotFields.usedTokens.nullish(),
+      modelContextWindow: snapshotFields.modelContextWindow.nullish(),
+      snapshot: z.object({
+        usedTokens: snapshotFields.usedTokens,
+        contextWindowTokens: snapshotFields.modelContextWindow,
+        capturedAt: snapshotFields.updatedAt.optional(),
+      }).optional(),
+    }).optional(),
+  });
+  type ContextSubscriber = {
+    subscribe(event: string, callback: (payload: unknown) => Promise<void>): unknown;
+  };
+  const watchEvent = async (payload: unknown) => {
+    try {
+      if (!active) return;
+      const envelope = z.object({ payload: z.unknown(), params: z.unknown() }).safeParse(payload).data;
+      const event = eventShape.safeParse(envelope?.payload ?? envelope?.params ?? payload).data;
+      if (!event) return;
+      const usage = event.contextWindowUsage;
+      const usedTokens = usage?.usedTokens ?? usage?.snapshot?.usedTokens ?? event.usedTokens;
+      const modelContextWindow = usage?.modelContextWindow ?? usage?.snapshot?.contextWindowTokens ?? event.modelContextWindow;
+      if (usedTokens == null || modelContextWindow == null) return;
+      await service.watchdog_report_context({
+        threadId: event.threadId, title: event.title, activeChildren: event.activeChildren,
+        usedTokens, modelContextWindow, updatedAt: event.updatedAt ?? usage?.snapshot?.capturedAt,
+      });
+    } catch {
+      // Provider telemetry is best effort, including storage and malformed payloads.
+    }
+  };
+  let unsubscribe: (() => unknown) | undefined;
+  try {
+    const events = (bb.sdk as { events?: ContextSubscriber }).events;
+    if (typeof events?.subscribe === "function") {
+      void Promise.resolve(events.subscribe("thread/contextWindowUsage/updated", watchEvent)).then((stop) => {
+        if (typeof stop !== "function") return;
+        if (!active) return stop();
+        unsubscribe = () => stop();
+      }).catch(() => undefined);
+    }
+  } catch {
+    // Hosts can omit event subscriptions or the SDK can still be binding.
+  }
   bb.cli.register({
     name: "harness",
-    summary: "Inspect workflow health, manage attention, triage requests, plan waves, list teams and skills, and evaluate guard rules",
+    summary: "Plan and dispatch waves, track context and compliance, and manage workflow attention and guard rules",
     commands: harnessCliCommands,
     rendersHelp: true,
-    run: (argv, { cwd }) => runHarnessCli(argv, { service, cwd, pluginDir }),
+    run: (argv, context) => runHarnessCli(argv, { service, ...context, pluginDir }),
   });
-  bb.onDispose(() => { active = false; });
+  bb.onDispose(async () => {
+    active = false;
+    try { await unsubscribe?.(); } catch { /* Optional host subscription. */ }
+  });
 }

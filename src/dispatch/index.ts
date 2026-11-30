@@ -1,0 +1,456 @@
+import { createHash } from "node:crypto";
+import { join } from "node:path";
+import {
+  assignWave,
+  normalizeExcludedProviders,
+  triageRequest,
+  validatePlanContract,
+  type PlanContract,
+  type ValidationResult,
+} from "../engine/index";
+import {
+  DispatchManifestSchema,
+  type DispatchManifestInput,
+  type DispatchReceiptPayload,
+  type DispatchReceiptUnitPayload,
+  type DispatchUnit,
+  type PrepareDispatchDeps,
+  type PrepareDispatchResult,
+  type PreparedDispatchUnit,
+  type ResolvedUnitSkills,
+  type ResolvedUnitWorkspace,
+  type SpawnArgvSpec,
+} from "./types";
+
+export * from "./types";
+
+const safeSkillSlug = /^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$/;
+const uiCodeDomain = /ui|frontend|design|layout/i;
+const uiArtifactDomain = /ui|frontend|design|mockup|layout/i;
+const debugDomain = /bug|debug|fix/i;
+
+export function resolveUnitWorkspace(
+  unit: Pick<DispatchUnit, "kind"> & Partial<Pick<DispatchUnit, "workspacePath" | "baseBranch">>,
+  defaultBaseBranch = "origin/main",
+): ResolvedUnitWorkspace {
+  const existing = unit.workspacePath?.trim();
+  if (existing) {
+    return {
+      mode: "existing-workspace",
+      target: existing,
+      spawnArgs: ["--environment", existing],
+    };
+  }
+  if (unit.kind === "code") {
+    const baseBranch = unit.baseBranch?.trim() || defaultBaseBranch;
+    return {
+      mode: "new-worktree",
+      target: baseBranch,
+      spawnArgs: ["--new-environment", "worktree", "--base-branch", baseBranch],
+    };
+  }
+  return {
+    mode: "personal-workspace",
+    target: null,
+    spawnArgs: ["--new-environment", "personal"],
+  };
+}
+
+export function resolveUnitSkills(
+  unit: Pick<DispatchUnit, "kind" | "tier" | "domain"> & { extraSkills?: readonly string[] },
+  pluginDir: string,
+): ResolvedUnitSkills {
+  const names: string[] = [];
+  const add = (name: string) => {
+    const trimmed = name.trim();
+    if (!trimmed || !safeSkillSlug.test(trimmed)) {
+      throw new Error(`Invalid skill name: ${JSON.stringify(name)}`);
+    }
+    if (!names.includes(trimmed)) names.push(trimmed);
+  };
+
+  add("side-findings");
+  if (unit.kind === "code") {
+    add("tdd");
+    add("global-agent-guardrails");
+    if (unit.tier === "T3") add("risky-changes");
+    if (uiCodeDomain.test(unit.domain)) add("designs");
+    if (debugDomain.test(unit.domain)) add("systematic-debugging");
+  } else if (unit.kind === "readonly") {
+    add("occams-razor");
+  } else if (unit.kind === "artifact") {
+    if (uiArtifactDomain.test(unit.domain)) add("designs");
+  }
+
+  for (const extra of unit.extraSkills ?? []) {
+    add(extra);
+  }
+
+  const skillPaths = names.map((name) => join(pluginDir, "skills", name, "SKILL.md"));
+  const lines = [
+    "## Mandatory Skills (auto-injected)",
+    "Read and follow each skill before starting work:",
+    ...names.map((name, index) => `- \`${name}\`: ${skillPaths[index]}`),
+  ];
+
+  return {
+    skillNames: names,
+    skillPaths,
+    promptAppendix: lines.join("\n"),
+  };
+}
+
+export function buildSpawnArgv(spec: SpawnArgvSpec): string[] {
+  const argv: string[] = [
+    "thread",
+    "spawn",
+    "--title",
+    spec.title,
+    "--provider",
+    spec.provider,
+    "--model",
+    spec.model,
+    "--reasoning-level",
+    spec.reasoningLevel,
+  ];
+  if (spec.parentThreadId === undefined) argv.push("--parent-self");
+  else if (spec.parentThreadId !== null) argv.push("--parent-thread", spec.parentThreadId);
+  argv.push("--json", ...spec.workspace.spawnArgs);
+  if (spec.provider === "codex" && spec.kind === "code") {
+    argv.push("--permission-mode", "full");
+  }
+  const projectId = spec.projectId?.trim();
+  if (projectId) {
+    argv.push("--project", projectId);
+  }
+  argv.push("--prompt-file", spec.promptFilePath);
+  return argv;
+}
+
+function canonicalize(value: unknown): unknown {
+  if (Array.isArray(value)) return value.map(canonicalize);
+  if (value !== null && typeof value === "object") {
+    const record = value as Record<string, unknown>;
+    const sorted: Record<string, unknown> = {};
+    for (const key of Object.keys(record).sort()) {
+      sorted[key] = canonicalize(record[key]);
+    }
+    return sorted;
+  }
+  return value;
+}
+
+export function computeDispatchReceiptHash(payload: DispatchReceiptPayload): string {
+  const normalized: DispatchReceiptPayload = {
+    mode: payload.mode,
+    operationKind: payload.operationKind,
+    taskKey: payload.taskKey,
+    profile: payload.profile,
+    excludedProviders: normalizeExcludedProviders(payload.excludedProviders),
+    executionScope: payload.executionScope,
+    units: payload.units.map((unit) => ({
+      id: unit.id,
+      title: unit.title,
+      kind: unit.kind,
+      tier: unit.tier,
+      domain: unit.domain,
+      ownedPaths: [...unit.ownedPaths],
+      verifyCmd: unit.verifyCmd,
+      workspaceMode: unit.workspaceMode,
+      workspaceTarget: unit.workspaceTarget,
+      provider: unit.provider,
+      model: unit.model,
+      lab: unit.lab,
+      reasoningLevel: unit.reasoningLevel,
+      requiresBlindReview: unit.requiresBlindReview,
+      skillNames: [...unit.skillNames],
+    })),
+  };
+  return createHash("sha256").update(JSON.stringify(canonicalize(normalized))).digest("hex");
+}
+
+function buildUnitPromptText(
+  unit: DispatchUnit,
+  skills: ResolvedUnitSkills,
+  meta: {
+    receiptId: string;
+    receiptHash: string;
+    mode: string;
+    operationKind: string;
+    taskKey: string | null;
+    workspace: ResolvedUnitWorkspace;
+    requiresBlindReview: boolean;
+  },
+): string {
+  const basePrompt = unit.prompt?.trim()
+    || `Follow the instructions in prompt file: ${unit.promptFile?.trim() ?? ""}`;
+  const footer = [
+    "## Dispatch Receipt",
+    `- Receipt ID: ${meta.receiptId}`,
+    `- Receipt Hash: ${meta.receiptHash}`,
+    `- Mode: ${meta.mode}`,
+    `- Operation: ${meta.operationKind}`,
+    `- Task Key: ${meta.taskKey ?? "none"}`,
+    `- Unit: ${unit.id} (${unit.kind}, ${unit.tier}, ${unit.domain})`,
+    `- Workspace: ${meta.workspace.mode}${meta.workspace.target ? ` (${meta.workspace.target})` : ""}`,
+    `- Blind Review Required: ${meta.requiresBlindReview ? "yes" : "no"}`,
+  ].join("\n");
+
+  return [basePrompt, skills.promptAppendix, footer].join("\n\n");
+}
+
+export function prepareDispatch(
+  manifestInput: DispatchManifestInput | unknown,
+  deps: PrepareDispatchDeps,
+): PrepareDispatchResult {
+  const manifest = DispatchManifestSchema.parse(manifestInput);
+  const excludedProviders = normalizeExcludedProviders(manifest.excludeProviders);
+  const warnings: string[] = [];
+
+  const contextDecision = deps.contextCheck
+    ? deps.contextCheck({
+        operationKind: manifest.operationKind,
+        overrideReason: manifest.overrideContextLimit?.trim() || null,
+      })
+    : null;
+  if (contextDecision?.action === "block") {
+    return {
+      ready: false,
+      blockedBy: "context-budget",
+      reason: contextDecision.reason.en,
+      contextDecision,
+      triage: null,
+      validation: null,
+      excludedProviders,
+      warnings: [contextDecision.reason.en],
+    };
+  }
+  if (contextDecision && (contextDecision.action === "warn" || contextDecision.action === "overridden")) {
+    warnings.push(contextDecision.reason.en);
+  }
+
+  const triage = triageRequest(manifest.request, {
+    now: deps.now,
+    customVetoKeywords: deps.customVetoKeywords,
+  });
+  if (triage.variant === "suspended" && !manifest.approvedByOwner) {
+    return {
+      ready: false,
+      blockedBy: "triage-approval",
+      reason: `Shadow triage suspended request (${triage.vetoReasons.join(", ")}); owner approval is required before dispatch`,
+      contextDecision,
+      triage,
+      validation: null,
+      excludedProviders,
+      warnings: [...warnings, `Triage veto: ${triage.vetoReasons.join(", ")}`],
+    };
+  }
+
+  const taskKey = manifest.taskKey?.trim() || null;
+  const hasCodeUnit = manifest.units.some((unit) => unit.kind === "code");
+  const requiresTaskKey = hasCodeUnit || manifest.mode !== "readonly-artifact";
+  if (requiresTaskKey && !taskKey) {
+    return {
+      ready: false,
+      blockedBy: "missing-task-key",
+      reason: "taskKey is required for code units and non-readonly-artifact dispatch modes",
+      contextDecision,
+      triage,
+      validation: null,
+      excludedProviders,
+      warnings,
+    };
+  }
+
+  const codeUnits = manifest.units.filter((unit) => unit.kind === "code");
+  let validation: ValidationResult | null = null;
+  if (codeUnits.length > 0) {
+    const codePlan: PlanContract = {
+      version: 1,
+      taskKey: taskKey ?? "UNTRACKED",
+      ...(manifest.projectId ? { projectId: manifest.projectId } : {}),
+      profile: manifest.profile,
+      maxParallelSlots: Math.max(1, codeUnits.length),
+      waves: [
+        {
+          number: 1,
+          tasks: codeUnits.map((unit) => ({
+            id: unit.id,
+            title: unit.title,
+            tier: unit.tier,
+            domain: unit.domain,
+            dependsOn: [],
+            ownedPaths: unit.ownedPaths,
+            verifyCmd: unit.verifyCmd,
+          })),
+        },
+      ],
+    };
+    validation = validatePlanContract(codePlan, { strictOwnedPaths: true });
+    if (!validation.valid) {
+      return {
+        ready: false,
+        blockedBy: "invalid-owned-paths",
+        reason: `Code unit validation failed: ${validation.errors.join("; ")}`,
+        contextDecision,
+        triage,
+        validation,
+        excludedProviders,
+        warnings: [...warnings, ...validation.warnings],
+      };
+    }
+    warnings.push(...validation.warnings);
+  }
+
+  const assignmentPlan: PlanContract = {
+    version: 1,
+    taskKey: taskKey ?? "READONLY-ARTIFACT",
+    ...(manifest.projectId ? { projectId: manifest.projectId } : {}),
+    profile: manifest.profile,
+    maxParallelSlots: Math.max(1, manifest.units.length),
+    waves: [
+      {
+        number: 1,
+        tasks: manifest.units.map((unit, index) => ({
+          id: unit.id,
+          title: unit.title,
+          tier: unit.tier,
+          domain: unit.domain,
+          dependsOn: [],
+          ownedPaths:
+            unit.kind === "code"
+              ? unit.ownedPaths
+              : [`__virtual/${index}-${unit.id}.md`],
+          verifyCmd: unit.kind === "code" ? unit.verifyCmd : "readonly",
+        })),
+      },
+    ],
+  };
+
+  const waveAssignment = assignWave(assignmentPlan, {
+    wave: 1,
+    profile: manifest.profile,
+    models: deps.models,
+    poolUsage: deps.poolUsage,
+    roleOverrides: deps.roleOverrides,
+    excludeProviders: manifest.excludeProviders,
+  });
+
+  const assignmentById = new Map(waveAssignment.assignments.map((entry) => [entry.taskId, entry]));
+  const staged = manifest.units.map((unit) => {
+    const assignment = assignmentById.get(unit.id);
+    if (!assignment) {
+      throw new Error(`Missing model assignment for unit ${unit.id}`);
+    }
+    const workspace = resolveUnitWorkspace(unit, manifest.baseBranch);
+    const skills = resolveUnitSkills(unit, deps.pluginDir);
+    const requiresBlindReview = unit.kind === "code";
+    const receiptUnit: DispatchReceiptUnitPayload = {
+      id: unit.id,
+      title: unit.title,
+      kind: unit.kind,
+      tier: unit.tier,
+      domain: unit.domain,
+      ownedPaths: [...unit.ownedPaths],
+      verifyCmd: unit.verifyCmd,
+      workspaceMode: workspace.mode,
+      workspaceTarget: workspace.target,
+      provider: assignment.author.provider,
+      model: assignment.author.model,
+      lab: assignment.author.lab,
+      reasoningLevel: assignment.author.reasoning,
+      requiresBlindReview,
+      skillNames: skills.skillNames,
+    };
+    return { unit, assignment, workspace, skills, requiresBlindReview, receiptUnit };
+  });
+
+  const receiptHash = computeDispatchReceiptHash({
+    mode: manifest.mode,
+    operationKind: manifest.operationKind,
+    taskKey,
+    profile: manifest.profile,
+    excludedProviders,
+    units: staged.map((entry) => entry.receiptUnit),
+    executionScope: {
+      parentThreadId: deps.parentThreadId ?? null,
+      projectId: manifest.projectId ?? null,
+      promptHashes: staged.map(({ unit }) => createHash("sha256")
+        .update(JSON.stringify([unit.prompt?.trim() ?? "", unit.promptFile?.trim() ?? ""])).digest("hex")),
+    },
+  });
+  const receiptId = `dsp-${receiptHash.slice(0, 12)}`;
+
+  const units: PreparedDispatchUnit[] = staged.map(({
+    unit, assignment, workspace, skills, requiresBlindReview,
+  }) => {
+    const promptFilePath = unit.promptFile?.trim()
+      || (deps.promptDir ? join(deps.promptDir, `${receiptId}-${unit.id}.md`) : `${receiptId}-${unit.id}.md`);
+    const promptText = buildUnitPromptText(unit, skills, {
+      receiptId,
+      receiptHash,
+      mode: manifest.mode,
+      operationKind: manifest.operationKind,
+      taskKey,
+      workspace,
+      requiresBlindReview,
+    });
+    const spawnTitle = taskKey ? `[${taskKey}] ${unit.id}: ${unit.title}` : `${unit.id}: ${unit.title}`;
+    const spawnArgs = buildSpawnArgv({
+      title: spawnTitle,
+      provider: assignment.author.provider,
+      model: assignment.author.model,
+      reasoningLevel: assignment.author.reasoning,
+      workspace,
+      kind: unit.kind,
+      projectId: manifest.projectId ?? null,
+      promptFilePath,
+      parentThreadId: deps.parentThreadId,
+    });
+    return {
+      id: unit.id,
+      title: unit.title,
+      kind: unit.kind,
+      tier: unit.tier,
+      domain: unit.domain,
+      ownedPaths: [...unit.ownedPaths],
+      verifyCmd: unit.verifyCmd,
+      workspace,
+      skills,
+      author: assignment.author,
+      reviewers: assignment.reviewers,
+      requiresBlindReview,
+      promptFilePath,
+      promptText,
+      spawnArgs,
+      warnings: [...assignment.warnings],
+    };
+  });
+
+  for (const unit of units) {
+    for (const warning of unit.warnings) {
+      if (!warnings.includes(warning)) warnings.push(warning);
+    }
+  }
+  for (const warning of waveAssignment.lotReview.warnings) {
+    if (!warnings.includes(warning)) warnings.push(warning);
+  }
+
+  return {
+    ready: true,
+    blockedBy: null,
+    receiptId,
+    receiptHash,
+    mode: manifest.mode,
+    operationKind: manifest.operationKind,
+    taskKey,
+    profile: manifest.profile,
+    triage,
+    contextDecision,
+    validation,
+    excludedProviders,
+    lotReview: waveAssignment.lotReview,
+    units,
+    warnings,
+  };
+}

@@ -98,8 +98,10 @@ describe("portable distribution", () => {
       category: "tasks-and-workflows",
       secondaryCategories: ["agents-and-providers", "code-and-reviews", "security"],
     });
-    expect(pkg.version).toBe("0.2.0");
+    expect(pkg.version).toBe("0.3.0");
     expect(pkg.description).toContain("15 curated MIT skills");
+    expect(pkg.description).toContain("Context Watchdog, Unified Dispatch (bb harness dispatch), Compliance Auditor, 6 Guard Rule Packs");
+    expect(Date.parse(manifest.plugins[0].updatedAt)).toBeGreaterThan(Date.parse(manifest.plugins[0].publishedAt));
     expect(pkg.bb.description).toContain("Attention & Decisions inbox");
     expect(manifest.schemaVersion).toBe(2);
     expect(manifest.name).toMatch(/^[a-z0-9-]+$/);
@@ -111,11 +113,11 @@ describe("portable distribution", () => {
       id: "harness-workflow", displayName: pkg.bb.name, description: pkg.bb.description,
       icon: { url: "./assets/icon.svg" }, tags: ["workflow", "multi-agent", "guardrails", "tdd", "cross-review"],
       author: { name: "BB Harness Workflow Contributors" },
-      source: { git: { url: pkg.repository.url, range: "^0.2.0" } },
+      source: { git: { url: pkg.repository.url, range: "^0.3.0" } },
       category: "tasks-and-workflows",
       secondaryCategories: ["agents-and-providers", "code-and-reviews", "security"],
       screenshots: [],
-      publishedAt: "2026-11-30T00:00:00Z", updatedAt: "2026-11-30T15:30:00Z",
+      publishedAt: "2026-11-30T00:00:00Z", updatedAt: expect.stringMatching(/^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}Z$/),
     }]);
 
     // Official bb-community PLUGIN_OVERVIEW.md rules: <= 4000 chars, no tables, no raw HTML, only https:// links.
@@ -128,9 +130,9 @@ describe("portable distribution", () => {
     }
   });
 
-  it("documents the Attention inbox, 18 RPC methods and 15 skills in the crawler overview", async () => {
+  it("documents the Attention inbox, 29 RPC methods and 15 skills in the crawler overview", async () => {
     const overview = await read("PLUGIN_OVERVIEW.md");
-    expect(overview).toContain("18 typed RPC methods");
+    expect(overview).toContain("29 typed RPC methods");
     expect(overview).toContain("Attention & Decisions inbox");
     expect(overview).toContain("15 curated MIT skills");
     expect(overview).toContain("side-findings");

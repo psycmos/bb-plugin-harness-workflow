@@ -17,6 +17,8 @@ description: Run the nine-phase Elefante–Peixe engineering workflow in BB.
 
 The Elefante coordinates, reviews or integrates. The Peixe implements one bounded change. Use `bb harness status` and `bb harness doctor` to inspect the installation, `bb harness triage` for a recommendation, `bb harness plan validate` and `bb harness plan assign` for waves, `bb harness templates` to inspect teams, and `bb harness guard check` for a command dry run.
 
+Before launching a wave, check context with `bb harness watchdog check` and inspect the policy with `bb harness watchdog status`. Use `bb harness dispatch dispatch.json` for a safe preview, then `--execute` from the parent thread. Both dispatch and plan assignment accept repeated `--exclude-provider a,b` flags. Use `bb harness compliance status` to inspect tracked dispatches and pending blind reviews, and `bb harness compliance review` to record verdicts. The `dispatch-wave` skill describes the dispatch and handover steps.
+
 ## Side findings and the Attention inbox
 
 Anything you notice outside the current focus follows the `side-findings` skill: fix in-scope blockers now, note cosmetic issues, record real out-of-scope bugs as durable BB Tasks, and escalate structural or product decisions without stopping independent work. Applying it never changes a wave's `ownedPaths`.

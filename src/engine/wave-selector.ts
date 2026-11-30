@@ -193,13 +193,62 @@ const EXHAUSTED = 95;
 
 type RankedModel = { model: CatalogModel; score: number; usage: number };
 
-type AssignmentOptions = {
+const providerAliasGroups: readonly (readonly string[])[] = [
+  ["claude", "claude-code", "anthropic"],
+  ["codex", "openai"],
+  ["gemini", "google"],
+];
+
+const providerAliasMap = new Map<string, readonly string[]>();
+for (const group of providerAliasGroups) {
+  for (const token of group) {
+    providerAliasMap.set(token, group);
+  }
+}
+
+export function normalizeExcludedProviders(excludeProviders?: readonly string[]): string[] {
+  if (!excludeProviders?.length) return [];
+  return [...new Set(
+    excludeProviders
+      .map((token) => token.trim().toLowerCase())
+      .filter(Boolean),
+  )].sort();
+}
+
+export function matchesExcludedProvider(
+  model: Pick<CatalogModel, "id" | "provider" | "lab">,
+  excludeProviders?: readonly string[],
+): boolean {
+  const normalized = normalizeExcludedProviders(excludeProviders);
+  if (!normalized.length) return false;
+
+  const modelId = model.id.trim().toLowerCase();
+  const provider = model.provider.trim().toLowerCase();
+  const lab = model.lab.trim().toLowerCase();
+
+  for (const token of normalized) {
+    if (modelId === token || provider === token || lab === token) return true;
+    const aliases = providerAliasMap.get(token);
+    if (!aliases) continue;
+    if (aliases.includes(provider) || aliases.includes(lab)) return true;
+    if (aliases.includes("gemini") && (provider.includes("gemini") || provider.includes("antigravity"))) {
+      return true;
+    }
+    if (aliases.includes("claude") && (provider.includes("claude") || provider.includes("anthropic"))) {
+      return true;
+    }
+  }
+  return false;
+}
+
+export type AssignmentOptions = {
   wave?: number;
   profile?: ProfileId;
   models?: readonly CatalogModel[];
   /** Percent used, keyed by model ID, provider or lab. The highest matching value applies. */
   poolUsage?: Record<string, number>;
   roleOverrides?: Partial<Record<RoleId, string>>;
+  excludeProviders?: readonly string[];
 };
 
 function isQuotaEligible(usage: number, tier: Tier): boolean {
@@ -283,7 +332,7 @@ function assignmentIdentity(model: CatalogModel, reasoning: ReasoningLevel) {
 export function assignWave(
   plan: PlanContract,
   {
-    wave = 1, profile = plan.profile, models = DEFAULT_MODELS, poolUsage = {}, roleOverrides = {},
+    wave = 1, profile = plan.profile, models = DEFAULT_MODELS, poolUsage = {}, roleOverrides = {}, excludeProviders,
   }: AssignmentOptions = {},
 ): WaveAssignmentResult {
   const validation = validatePlanContract(plan, { strictOwnedPaths: true });
@@ -298,26 +347,60 @@ export function assignWave(
     if (!models.some(({ id }) => id === modelId)) throw new Error(`Model unavailable for ${role}: ${modelId}`);
   }
 
-  const ranked = scoreModels(models, profile, poolUsage);
-  const authors = preferredFirst(ranked, roleOverrides.worker);
-  const reviewers = preferredFirst(ranked, roleOverrides.reviewer);
+  const excludedProviders = normalizeExcludedProviders(excludeProviders);
+  const eligibleModels = excludedProviders.length
+    ? models.filter((model) => !matchesExcludedProvider(model, excludedProviders))
+    : models;
+
+  const workerOverrideModel = roleOverrides.worker
+    ? models.find(({ id }) => id === roleOverrides.worker)
+    : undefined;
+  const reviewerOverrideModel = roleOverrides.reviewer
+    ? models.find(({ id }) => id === roleOverrides.reviewer)
+    : undefined;
+  const workerOverrideExcluded = Boolean(
+    workerOverrideModel && matchesExcludedProvider(workerOverrideModel, excludedProviders),
+  );
+  const reviewerOverrideExcluded = Boolean(
+    reviewerOverrideModel && matchesExcludedProvider(reviewerOverrideModel, excludedProviders),
+  );
+
+  const ranked = scoreModels(eligibleModels, profile, poolUsage);
+  const effectiveWorkerOverride = workerOverrideExcluded ? undefined : roleOverrides.worker;
+  const effectiveReviewerOverride = reviewerOverrideExcluded ? undefined : roleOverrides.reviewer;
+  const authors = preferredFirst(ranked, effectiveWorkerOverride);
+  const reviewers = preferredFirst(ranked, effectiveReviewerOverride);
   const assignments = selected.tasks.map((task): TaskAssignment => {
     const { id: taskId, title, tier, domain, ownedPaths, verifyCmd } = task;
     const candidates = authors.filter(({ model, usage }) => model.tiers.includes(tier) && isQuotaEligible(usage, tier));
-    if (!candidates.length) throw new Error(`No eligible author for task ${taskId} (${tier})`);
+    if (!candidates.length) {
+      throw new Error(
+        excludedProviders.length
+          ? `No eligible author for task ${taskId} (${tier}) after excluding providers: ${excludedProviders.join(", ")}`
+          : `No eligible author for task ${taskId} (${tier})`,
+      );
+    }
 
     const eligible = candidates.map((author) => ({
       author, review: reviewerModels(reviewers, tier, [author.model.lab]),
     }));
     // Prefer coverage before score, while retaining an eligible explicit worker choice.
-    const { author, review } = eligible.find(({ author }) => author.model.id === roleOverrides.worker)
+    const { author, review } = eligible.find(({ author }) => author.model.id === effectiveWorkerOverride)
       ?? eligible.reduce((best, entry) => entry.review.length > best.review.length ? entry : best);
     const warnings = reviewWarnings(tier, review.length);
     if (roleOverrides.worker && author.model.id !== roleOverrides.worker) {
-      warnings.push(`Worker override ${roleOverrides.worker} is ineligible at ${tier}; selected ${author.model.id}`);
+      warnings.push(
+        workerOverrideExcluded
+          ? `Worker override ${roleOverrides.worker} was excluded by excludeProviders; selected ${author.model.id}`
+          : `Worker override ${roleOverrides.worker} is ineligible at ${tier}; selected ${author.model.id}`,
+      );
     }
     if (roleOverrides.reviewer && !review.some(({ id }) => id === roleOverrides.reviewer)) {
-      warnings.push(`Reviewer override ${roleOverrides.reviewer} is ineligible for independent ${tier} review`);
+      warnings.push(
+        reviewerOverrideExcluded
+          ? `Reviewer override ${roleOverrides.reviewer} was excluded by excludeProviders; fell back to eligible reviewers`
+          : `Reviewer override ${roleOverrides.reviewer} is ineligible for independent ${tier} review`,
+      );
     }
     const reasoning = reasoningFor(tier, profile);
     return {
@@ -333,12 +416,20 @@ export function assignWave(
   );
   const authorLabs = [...new Set(assignments.map(({ author }) => author.lab))].sort();
   const lotReviewers = reviewerModels(reviewers, maxTier, authorLabs);
+  const lotReviewWarnings = reviewWarnings(maxTier, lotReviewers.length);
+  if (reviewerOverrideExcluded && roleOverrides.reviewer) {
+    lotReviewWarnings.push(
+      `Reviewer override ${roleOverrides.reviewer} was excluded by excludeProviders; fell back to eligible lot reviewers`,
+    );
+  }
   return {
-    taskKey: plan.taskKey, wave, profile, assignments,
+    taskKey: plan.taskKey, wave, profile,
+    ...(excludeProviders !== undefined ? { excludedProviders } : {}),
+    assignments,
     lotReview: {
       maxTier, neededReviewers: reviewerCount(maxTier), authorLabs,
       reviewers: lotReviewers.map((model) => reviewerIdentity(model, reasoningFor(maxTier, profile))),
-      warnings: reviewWarnings(maxTier, lotReviewers.length),
+      warnings: lotReviewWarnings,
     },
   };
 }

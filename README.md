@@ -22,7 +22,10 @@ BB's plugin APIs provide the optional integration points. The engine, rules and 
 - Sidebar with four tabs — Overview (with the Attention & Decisions inbox), Team & Templates, Shadow Decider, and Capacity & Guard.
 - `bb harness` CLI for planning, triage, templates, guard checks and diagnostics.
 - Portable engine for validating wave contracts and assigning authors and independent reviewers.
-- Command guard with advisory defaults and explicit opt-in to enforce mode.
+- Six command guard rule packs with advisory defaults and explicit opt-in to enforce mode.
+- **Context Watchdog** with configurable token and percentage thresholds, handover briefings and a live view in Capacity & Guard.
+- **Unified Dispatch** previews worker assignments and creates visible BB threads with `--execute`.
+- **Compliance Auditor** records dispatches and exceptions and tracks pending independent reviews.
 - **Attention & Decisions inbox** (`bb harness attention`) for findings and decisions that need a person, with a read-only mirror of `crew` items that need you.
 - [15 curated MIT skills](skills/) covering the engineering workflow from intake to retro, including `side-findings`.
 
@@ -43,7 +46,37 @@ bb harness attention add --kind decision --severity high --task <KEY> --title "<
 bb harness attention resolve <id> --option a
 ```
 
-Items that need you in an installed `crew` (`needsYou`) appear in the same inbox through a read-only mirror. For fully visible delegation, enable `Disable provider subagents` on the Claude Code and Codex providers and start background work with `bb thread spawn --parent-self`. Every task then appears as a child thread in the BB sidebar.
+Items that need you in an installed `crew` (`needsYou`) appear in the same inbox through a read-only mirror. For visible delegation, enable `Disable provider subagents` on the Claude Code and Codex providers and run Unified Dispatch from a parent BB thread.
+
+## Dispatch and review
+
+Save a manifest as `dispatch.json`. Code units need exclusive `ownedPaths` and a verification command.
+
+```json
+{
+  "taskKey": "EX-42",
+  "request": "Implement report formatting",
+  "units": [
+    {
+      "id": "format",
+      "title": "Format the report",
+      "ownedPaths": ["src/format.ts"],
+      "verifyCmd": "npm test -- tests/format.test.ts",
+      "prompt": "Implement report formatting and run the focused tests."
+    }
+  ]
+}
+```
+
+```sh
+bb harness dispatch dispatch.json --json
+bb harness dispatch dispatch.json --execute
+bb harness watchdog status
+bb harness compliance status
+bb harness compliance review "$receipt_id" --unit format --verdict PASS --lab "$reviewer_lab"
+```
+
+The first command prepares and stores a receipt. Review its assignments, prompts and warnings before executing. Add `--exclude-provider a,b` to dispatch or plan assignment to omit a comma-separated list of providers. The flag can be repeated. A suspended dispatch requires `--approved-by-owner` after owner approval. A justified `--override-context-limit` is recorded in the audit when it overrides a context block.
 
 ## Installation
 
@@ -70,7 +103,10 @@ bb plugin config harness-workflow
 | `bb harness status` | Runtime and integration status |
 | `bb harness triage` | Shadow routing recommendation and vetoes |
 | `bb harness plan validate` | Plan contract errors and warnings |
-| `bb harness plan assign` | Authors and reviewers for a wave |
+| `bb harness plan assign` | Authors and reviewers for a wave with optional `--exclude-provider` |
+| `bb harness watchdog status\|config\|check` | Context usage, thresholds and operation checks |
+| `bb harness dispatch` | Prepare a manifest or spawn its units with `--execute` |
+| `bb harness compliance status\|review` | Findings, receipts and blind review verdicts |
 | `bb harness templates` | Team templates and role recommendations |
 | `bb harness attention list\|add\|resolve\|clear` | Findings and decisions inbox |
 | `bb harness guard check` | Command dry run and matched rules |
@@ -98,5 +134,5 @@ The zero-leak check exits with status 1 on any match or scan failure. Resolve al
 Before tagging a release or submitting to `bb-community`, run `bb plugin build .` followed by `node scripts/check-zero-leaks.mjs --include-dist` to scan both source and packaged build output.
 
 ```sh
-bb plugin install git:https://github.com/psycmos/bb-plugin-harness-workflow.git@semver:^0.2.0
+bb plugin install git:https://github.com/psycmos/bb-plugin-harness-workflow.git@semver:^0.3.0
 ```

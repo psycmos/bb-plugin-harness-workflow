@@ -1,7 +1,7 @@
 {
   "name": "bb-plugin-harness-workflow",
-  "version": "0.2.0",
-  "description": "Standalone bilingual (EN/PT) Harness Workflow plugin for BB: wave planning, shadow triage, Attention & Decisions inbox, portable command guard, CLI, and 15 curated MIT skills.",
+  "version": "0.3.0",
+  "description": "Bilingual BB workflow with Context Watchdog, Unified Dispatch (bb harness dispatch), Compliance Auditor, 6 Guard Rule Packs, wave planning, an Attention & Decisions inbox and 15 curated MIT skills.",
   "license": "MIT",
   "type": "module",
   "keywords": [
@@ -31,7 +31,7 @@
   },
   "bb": {
     "name": "Harness Workflow",
-    "description": "Portable multi-agent harness workflow for BB: wave selector, shadow decider, Attention & Decisions inbox with a read-only crew mirror, advisory/enforce command guard, CLI, and 15 curated MIT skills.",
+    "description": "Bilingual BB workflow with Context Watchdog, Unified Dispatch (bb harness dispatch), Compliance Auditor, 6 Guard Rule Packs, wave planning, an Attention & Decisions inbox and 15 curated MIT skills.",
     "branding": {
       "icon": "./assets/icon.svg"
     },

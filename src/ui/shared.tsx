@@ -31,6 +31,8 @@ import type {
   AttentionSummary,
   CrewAttentionItem,
 } from "../attention/types";
+import type { ComplianceSummary } from "../auditor/types";
+import type { summarizeWatchdog, ThreadContextSnapshot, WatchdogConfig } from "../watchdog";
 import { getMessages, type Locale, type Messages } from "../i18n/index";
 export type { Locale, Messages } from "../i18n/index";
 export type { RoleGuideEntry, TriageRecord } from "../engine/index";
@@ -66,7 +68,11 @@ export interface CatalogModelLike {
 }
 export type Localized = { en: string; pt: string };
 export type Severity = "critical" | "high" | "medium" | "info";
-export type AlertSource = "guard" | "decisor" | "integration";
+export type AlertSource = "guard" | "decisor" | "integration" | "watchdog" | "compliance";
+
+type WatchdogSummary = ReturnType<typeof summarizeWatchdog>;
+type WatchdogSettings = { config: WatchdogConfig; summary: WatchdogSummary };
+export type WatchdogResult = WatchdogSettings & { snapshots: ThreadContextSnapshot[] };
 
 export interface TriageTelemetrySummary {
   total: number;
@@ -95,6 +101,8 @@ export interface OverviewResult {
   triageTelemetry: TriageTelemetrySummary;
   alerts: HarnessAlert[];
   attentionSummary?: AttentionSummary;
+  watchdogSummary: WatchdogSummary;
+  complianceSummary: ComplianceSummary;
 }
 export interface AttentionListResult {
   items: AttentionItem[];
@@ -178,6 +186,8 @@ export type HarnessRpcContract = {
   readonly decisor_triage: Method<{ request: string }, TriageResult>;
   readonly decisor_list: Method<null, DecisorListResult>;
   readonly decisor_clear: Method<null, { cleared: boolean }>;
+  readonly watchdog_get: Method<null, WatchdogResult>;
+  readonly watchdog_update_config: Method<Partial<WatchdogConfig>, WatchdogSettings>;
   readonly guard_get: Method<null, GuardResult>;
   readonly guard_update_config: Method<GuardUpdateInput, { config: GuardConfig }>;
   readonly guard_dry_run: Method<{ command: string; recordAudit?: boolean }, DryRunResult>;
@@ -198,7 +208,7 @@ export const ROLES: readonly RoleId[] = [
   "firstMate", "coordinator", "integrator", "reviewer", "worker", "triager", "arbiter",
 ];
 export const PACK_IDS: readonly GuardRulePackId[] = [
-  "destructive-fs", "git-safety", "secrets-exfiltration", "database-irreversible", "plugin-runtime-safety",
+  "destructive-fs", "git-safety", "secrets-exfiltration", "database-irreversible", "plugin-runtime-safety", "harness-discipline",
 ];
 export const VARIANTS: readonly TriageVariant[] = ["direct", "short_sequence", "wave_lot", "read_only", "suspended"];
 export const FLAG_LABELS: Record<keyof TriageRecord["flags"], Localized> = {
@@ -227,6 +237,8 @@ export interface HarnessContextValue {
   team: TeamResult | null;
   decisor: DecisorListResult | null;
   guard: GuardResult | null;
+  watchdog: WatchdogResult | null;
+  watchdogLoadError: boolean;
   guardStatus: "loading" | "ready" | "error";
   attention: AttentionListResult | null;
   attentionError: string | null;
@@ -237,6 +249,7 @@ export interface HarnessContextValue {
   setTeam: (value: TeamResult) => void;
   setDecisor: (value: DecisorListResult) => void;
   setGuard: Dispatch<SetStateAction<GuardResult | null>>;
+  setWatchdog: Dispatch<SetStateAction<WatchdogResult | null>>;
   setAttention: Dispatch<SetStateAction<AttentionListResult | null>>;
   report: (cause: unknown) => void;
 }
@@ -250,11 +263,37 @@ export function HarnessProvider({ children }: { children: ReactNode }) {
   const [team, setTeam] = useState<TeamResult | null>(null);
   const [decisor, setDecisor] = useState<DecisorListResult | null>(null);
   const [guard, setGuard] = useState<GuardResult | null>(null);
+  const [watchdog, setWatchdog] = useState<WatchdogResult | null>(null);
+  const [watchdogLoadError, setWatchdogLoadError] = useState(false);
   const [guardStatus, setGuardStatus] = useState<HarnessContextValue["guardStatus"]>("loading");
   const [attention, setAttention] = useState<AttentionListResult | null>(null);
   const [attentionError, setAttentionError] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [tick, setTick] = useState(0);
+  const [watchdogTick, setWatchdogTick] = useState(0);
+  const [overviewTick, setOverviewTick] = useState(0);
+
+  useEffect(() => {
+    let active = true;
+    rpc.call("get_overview").then(
+      (value) => { if (active) { setOverview(value); setLocaleState(value.locale); } },
+      (cause) => { if (active) setError(errorMessage(cause)); },
+    );
+    return () => { active = false; };
+  }, [rpc, tick, overviewTick]);
+
+  useEffect(() => {
+    let active = true;
+    rpc.call("watchdog_get").then(
+      (value) => {
+        if (!active) return;
+        setWatchdog(value);
+        setWatchdogLoadError(false);
+      },
+      () => { if (active) setWatchdogLoadError(true); },
+    );
+    return () => { active = false; };
+  }, [rpc, tick, watchdogTick]);
 
   useEffect(() => {
     let active = true;
@@ -264,7 +303,6 @@ export function HarnessProvider({ children }: { children: ReactNode }) {
         (cause) => { if (active) setError(errorMessage(cause)); },
       );
     };
-    load(rpc.call("get_overview"), (value) => { setOverview(value); setLocaleState(value.locale); });
     load(rpc.call("team_get"), setTeam);
     load(rpc.call("decisor_list"), setDecisor);
     setGuardStatus("loading");
@@ -289,7 +327,14 @@ export function HarnessProvider({ children }: { children: ReactNode }) {
   }, [rpc, tick]);
 
   const refresh = useCallback(() => setTick((value) => value + 1), []);
-  useRealtime("harness-changed", refresh);
+  const onChanged = useCallback((payload: unknown) => {
+    const topic = payload && typeof payload === "object" && "topic" in payload ? payload.topic : null;
+    if (topic === "watchdog") setWatchdogTick((value) => value + 1);
+    if (topic === "watchdog" || topic === "dispatch" || topic === "compliance") {
+      setOverviewTick((value) => value + 1);
+    } else refresh();
+  }, [refresh]);
+  useRealtime("harness-changed", onChanged);
 
   const setLocale = useCallback(async (next: Locale) => {
     setLocaleState(next);
@@ -304,9 +349,9 @@ export function HarnessProvider({ children }: { children: ReactNode }) {
   const report = useCallback((cause: unknown) => setError(errorMessage(cause)), []);
 
   const value = useMemo<HarnessContextValue>(() => ({
-    rpc, locale, m: getMessages(locale), overview, team, decisor, guard, guardStatus, attention, attentionError, error,
-    refresh, setLocale, setOverview, setTeam, setDecisor, setGuard, setAttention, report,
-  }), [rpc, locale, overview, team, decisor, guard, guardStatus, attention, attentionError, error, refresh, setLocale, report]);
+    rpc, locale, m: getMessages(locale), overview, team, decisor, guard, guardStatus, watchdog, watchdogLoadError, attention, attentionError, error,
+    refresh, setLocale, setOverview, setTeam, setDecisor, setGuard, setWatchdog, setAttention, report,
+  }), [rpc, locale, overview, team, decisor, guard, guardStatus, watchdog, watchdogLoadError, attention, attentionError, error, refresh, setLocale, report]);
 
   return <HarnessContext.Provider value={value}>{children}</HarnessContext.Provider>;
 }

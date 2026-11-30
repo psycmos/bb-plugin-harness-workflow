@@ -110,6 +110,7 @@ export const waveAssignmentResultSchema = z.strictObject({
   taskKey: nonBlank,
   wave: positiveInteger,
   profile: profileIdSchema,
+  excludedProviders: z.array(nonBlank).optional(),
   assignments: z.array(taskAssignmentSchema),
   lotReview: z.strictObject({
     maxTier: tierSchema,

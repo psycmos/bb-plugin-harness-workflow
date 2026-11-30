@@ -29,6 +29,8 @@ import {
   evaluateCommand,
   summarizeGuardEvents,
 } from "../src/guard/index";
+import { summarizeCompliance } from "../src/auditor";
+import { DEFAULT_WATCHDOG_CONFIG, summarizeWatchdog, type ThreadContextSnapshot, type WatchdogConfig } from "../src/watchdog";
 import { summarizeAttention } from "../src/attention/index";
 import type { AttentionItem, CrewAttentionItem } from "../src/attention/types";
 import type {
@@ -143,11 +145,12 @@ function attentionFixture(): AttentionItem[] {
   ];
 }
 const crewFixture = (): CrewAttentionItem[] => [
-  { id: "crew-1", crew: "store", member: "reviewer", projectId: "p1", kind: "question", title: "Which branch to review?", detail: "Waiting on the owner.", threadId: "thr_abc" },
+  { id: "crew-1", crew: "store", member: "reviewer", projectId: "p1", kind: "question", title: "Which branch to review?", detail: "Waiting on the owner.", threadId: "thread-reviewer" },
   { id: "crew-2", crew: "store", member: "worker", projectId: "p1", kind: "escalated", title: "Escalated: missing credentials", detail: "", threadId: null },
 ];
 
 function createBackend(options: {
+  watchdogSnapshots?: ThreadContextSnapshot[];
   attentionItems?: AttentionItem[];
   crewItems?: CrewAttentionItem[];
   integrated?: boolean;
@@ -155,6 +158,9 @@ function createBackend(options: {
   poolSource?: Exclude<OverviewResult["poolCapacity"]["source"], "standalone">;
 } = {}) {
   let locale: "en" | "pt" = options.locale ?? "en";
+  let watchdogConfig = { ...DEFAULT_WATCHDOG_CONFIG };
+  const watchdogSnapshots = options.watchdogSnapshots ?? [];
+  const watchdogSummary = () => summarizeWatchdog(watchdogSnapshots, watchdogConfig);
   let guardConfig = { ...DEFAULT_GUARD_CONFIG, enabledPacks: { ...DEFAULT_GUARD_CONFIG.enabledPacks } };
   let events: GuardResult["events"] = [
     {
@@ -213,6 +219,8 @@ function createBackend(options: {
     activeTemplateId,
     guardMode: guardConfig.mode,
     guardSummary: summarizeGuardEvents(events),
+    watchdogSummary: watchdogSummary(),
+    complianceSummary: summarizeCompliance([], []),
     triageTelemetry: summarizeTriageTelemetry(records),
     alerts: locale === "pt"
       ? alertsFixture().map((alert) => ({ ...alert, title: `${alert.title} (PT)` }))
@@ -266,6 +274,11 @@ function createBackend(options: {
     decisor_clear: vi.fn(() => {
       records = [];
       return { cleared: true };
+    }),
+    watchdog_get: vi.fn(() => ({ config: watchdogConfig, snapshots: watchdogSnapshots, summary: watchdogSummary() })),
+    watchdog_update_config: vi.fn((patch: Partial<WatchdogConfig>) => {
+      watchdogConfig = { ...watchdogConfig, ...patch };
+      return { config: watchdogConfig, summary: watchdogSummary() };
     }),
     guard_get: vi.fn(() => guardView()),
     guard_update_config: vi.fn((input: { mode?: "advisory" | "enforce"; enabledPacks?: Record<string, boolean>; confirmEnforce?: boolean }) => {
@@ -662,7 +675,7 @@ describe("Shadow Decider", () => {
 });
 
 describe("Capacity & Guard", () => {
-  it("uses a full-height layout and lists the five rule packs", async () => {
+  it("uses a full-height layout and lists the six rule packs", async () => {
     const view = await mount(createBackend());
     openTab(view, "guard");
     const root = view.getByTestId("tab-guard");
@@ -672,7 +685,7 @@ describe("Capacity & Guard", () => {
     expect(grid).not.toHaveClass("content-start");
     const panel = view.getByRole("tabpanel");
     const checkboxes = await within(panel).findAllByRole("checkbox");
-    expect(checkboxes).toHaveLength(5);
+    expect(checkboxes).toHaveLength(6);
     for (const pack of GUARD_RULE_PACKS) expect(within(panel).getByRole("checkbox", { name: pack.title.en })).toBeInTheDocument();
     expect(within(panel).getByText(/Audit log|Diário de auditoria/)).toBeInTheDocument();
   });
@@ -704,7 +717,7 @@ describe("Capacity & Guard", () => {
       { method: "guard_update_config", input: { mode: "enforce", confirmEnforce: true } },
     ]);
     await waitFor(() => expect(within(panel).getByRole("radio", { name: "Enforce" })).toHaveAttribute("aria-checked", "true"));
-    fireEvent.click(within(panel).getByRole("radio", { name: "Advisory" }));
+    fireEvent.click(within(within(panel).getByRole("radiogroup", { name: "Guard mode" })).getByRole("radio", { name: "Advisory" }));
     await waitFor(() => expect(backend.state().guardConfig.mode).toBe("advisory"));
     expect(backend.calls.filter((call) => call.method === "guard_update_config").at(-1)).toEqual({
       method: "guard_update_config",
@@ -741,7 +754,7 @@ describe("Capacity & Guard", () => {
     const view = await mount(backend);
     openTab(view, "guard");
     const panel = view.getByRole("tabpanel");
-    const advisory = within(panel).getByRole("radio", { name: "Advisory" });
+    const advisory = within(within(panel).getByRole("radiogroup", { name: "Guard mode" })).getByRole("radio", { name: "Advisory" });
     const input = within(panel).getByTestId("dry-run-input") as HTMLInputElement;
     const submit = within(panel).getByTestId("dry-run-submit") as HTMLButtonElement;
     fireEvent.change(input, { target: { value: "git push --force" } });
@@ -763,7 +776,7 @@ describe("Capacity & Guard", () => {
     await waitFor(() => expect(enforce).toHaveAttribute("aria-checked", "true"));
     await act(async () => finishDryRun(result));
     expect(enforce).toHaveAttribute("aria-checked", "true");
-    expect(within(panel).getAllByRole("checkbox")).toHaveLength(5);
+    expect(within(panel).getAllByRole("checkbox")).toHaveLength(6);
     expect(within(panel).getByTestId("dry-run-result")).toBeInTheDocument();
   });
 
@@ -994,4 +1007,29 @@ describe("Attention & Decisions inbox", () => {
     expect(await view.findByTestId("attention-item-att-1")).toBeInTheDocument();
     expect(view.queryByTestId("attention-error")).toBeNull();
   });
+});
+
+it.each([
+  ["en", "Context Watchdog", "Context policy", "Progressive (Recommended)", "Strict", "Soft tokens", "Save", "Hard limit"],
+  ["pt", "Monitor de contexto", "Política de contexto", "Progressiva (Recomendada)", "Estrita", "Tokens de aviso", "Guardar", "Limite crítico"],
+] as const)("edits Watchdog settings and shows live usage in %s", async (locale, title, policy, progressive, strict, soft, save, hard) => {
+  const backend = createBackend({ locale, watchdogSnapshots: [
+    { threadId: "thread-orchestrator", title: "Release coordination", usedTokens: 310_000,
+      modelContextWindow: 400_000, percent: 77.5, activeChildren: 0, updatedAt: "2026-11-30T12:00:00Z" },
+  ] });
+  const view = await mount(backend);
+  expect(within(view.getByTestId("tab-overview")).getByText(locale === "pt" ? "Revisões cegas pendentes 0" : "Pending blind reviews 0"))
+    .toBeInTheDocument();
+  openTab(view, "guard");
+  const panel = within(await view.findByRole("region", { name: title }));
+  const select = within(panel.getByRole("radiogroup", { name: policy }));
+  expect((select.getByRole("radio", { name: progressive }) as HTMLInputElement).checked).toBe(true);
+  fireEvent.click(select.getByRole("radio", { name: strict }));
+  fireEvent.change(panel.getByRole("spinbutton", { name: soft }), { target: { value: "140000" } });
+  fireEvent.click(panel.getByRole("button", { name: save }));
+  await waitFor(() => expect(backend.rpc.watchdog_update_config).toHaveBeenCalledWith({ policy: "strict", softTokens: 140_000 }));
+  await waitFor(() => expect((panel.getByRole("button", { name: save }) as HTMLButtonElement).disabled).toBe(true));
+  expect(panel.getByText("thread-orchestrator")).toBeInTheDocument();
+  expect(panel.getByText("Release coordination")).toBeInTheDocument();
+  expect(panel.getByText(new RegExp(hard))).toHaveTextContent(locale === "en" ? "77.5%" : "77,5%");
 });
