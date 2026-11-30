@@ -14,10 +14,9 @@ import {
   type Severity,
 } from "./shared";
 
-const INTEGRATION_LABEL: Record<IntegrationHealth["id"], { en: string; pt: string }> = {
-  crew: { en: "Crew", pt: "Crew" },
-  "firstmate-crew": { en: "FirstMate Crew", pt: "FirstMate Crew" },
-  "account-pool-balanced": { en: "Account Pool Balanced", pt: "Account Pool Balanced" },
+const INTEGRATION_LABEL = {
+  crew: "Crew",
+  "firstmate-crew": "FirstMate Crew",
 };
 const SEVERITY_ORDER: Record<Severity, number> = { critical: 0, high: 1, medium: 2, info: 3 };
 const SOURCE_LABEL: Record<HarnessAlert["source"], { en: string; pt: string }> = {
@@ -108,17 +107,19 @@ export function OverviewTab() {
         >
           <ul className="space-y-3">
             {overview?.integrations.map((item) => {
-              const label = INTEGRATION_LABEL[item.id] ?? { en: item.id, pt: item.id };
+              const { id } = item;
+              const isPool = id === "account-pool-balanced";
+              const label = isPool ? m.overview.poolIntegrationTitle : INTEGRATION_LABEL[id] ?? id;
               return (
-                <li key={item.id} className="rounded-md border border-border p-3">
+                <li key={id} className="rounded-md border border-border p-3">
                   <div className="flex flex-wrap items-center justify-between gap-2">
-                    <span className="min-w-0 break-words [overflow-wrap:anywhere] text-sm font-medium">{locale === "pt" ? label.pt : label.en}</span>
+                    <span className="min-w-0 break-words [overflow-wrap:anywhere] text-sm font-medium">{label}</span>
                     <span className={cn("rounded-md px-2 py-0.5 text-xs font-medium", statusTone(item.status))}>
                       {statusLabel[item.status]}
                     </span>
                   </div>
                   <div className="mt-1 flex flex-wrap items-center gap-x-3 gap-y-1 text-xs text-muted-foreground">
-                    <span className="min-w-0 break-words [overflow-wrap:anywhere] font-mono">{item.id}</span>
+                    <span className="min-w-0 break-words [overflow-wrap:anywhere] font-mono">{item.detectedPluginId ?? id}</span>
                     {item.version === null ? (
                       <span>{t("Version unknown", "Versão desconhecida")}</span>
                     ) : (
@@ -126,6 +127,9 @@ export function OverviewTab() {
                     )}
                   </div>
                   {item.detail === "" ? null : <div className="mt-1 min-w-0 break-words [overflow-wrap:anywhere] text-xs text-muted-foreground">{localizeIntegrationDetail(item.detail, locale)}</div>}
+                  {isPool && (
+                    <p className="mt-1 text-xs text-muted-foreground">{m.overview.poolIntegrationSupport}</p>
+                  )}
                 </li>
               );
             })}

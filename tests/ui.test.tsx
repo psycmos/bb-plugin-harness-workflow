@@ -89,7 +89,11 @@ function alertsFixture(): HarnessAlert[] {
   ];
 }
 
-function createBackend(options: { integrated?: boolean; locale?: "en" | "pt" } = {}) {
+function createBackend(options: {
+  integrated?: boolean;
+  locale?: "en" | "pt";
+  poolSource?: Exclude<OverviewResult["poolCapacity"]["source"], "standalone">;
+} = {}) {
   let locale: "en" | "pt" = options.locale ?? "en";
   let guardConfig = { ...DEFAULT_GUARD_CONFIG, enabledPacks: { ...DEFAULT_GUARD_CONFIG.enabledPacks } };
   let events: GuardResult["events"] = [
@@ -108,6 +112,7 @@ function createBackend(options: { integrated?: boolean; locale?: "en" | "pt" } =
   let activeTemplateId = templates[0].id;
   let records = [triageRequest("Read the README and summarize it")];
   const integrated = options.integrated === true;
+  const poolSource = options.poolSource ?? (integrated ? "account-pool-balanced" : "standalone");
   const calls: Array<{ method: string; input: unknown }> = [];
   const teamView = (): Pick<TeamResult, "activeTemplateId" | "roleOverrides" | "effectivePolicy"> => {
     const roleOverrides = { ...overrides };
@@ -119,18 +124,20 @@ function createBackend(options: { integrated?: boolean; locale?: "en" | "pt" } =
   };
   const overview = (): OverviewResult => ({
     locale,
-    mode: integrated ? "enhanced" : "standalone",
+    mode: integrated || options.poolSource ? "enhanced" : "standalone",
     integrations: [
       integrated
         ? { id: "crew", installed: true, running: true, status: "connected", version: "1.2.0", detail: "Crew is running" }
         : { id: "crew", installed: false, running: false, status: "not_installed", version: null, detail: "Plugin is not installed." },
       { id: "firstmate-crew", installed: integrated, running: false, status: "disabled", version: integrated ? "0.9.1" : null, detail: "Plugin is disabled." },
-      { id: "account-pool-balanced", installed: false, running: false, status: "unavailable", version: null, detail: "Plugin could not be reached." },
+      options.poolSource
+        ? { id: "account-pool-balanced", detectedPluginId: options.poolSource, installed: true, running: true, status: "connected", version: null, detail: "Plugin is running." }
+        : { id: "account-pool-balanced", installed: false, running: false, status: "unavailable", version: null, detail: "Plugin could not be reached." },
     ],
     poolCapacity: {
-      source: integrated ? "account-pool-balanced" : "standalone",
-      available: integrated,
-      pools: integrated
+      source: poolSource,
+      available: poolSource !== "standalone",
+      pools: poolSource !== "standalone"
         ? [
             { poolKey: "primary", state: "green", usedPercent: 30, readyAccounts: 2 },
             { poolKey: "reserve", state: "yellow", usedPercent: 70, readyAccounts: 1 },
@@ -343,6 +350,21 @@ describe("Harness Workflow navPanel", () => {
     expect(view.getByText("Not installed")).toBeInTheDocument();
     expect(view.getByText("Unavailable")).toBeInTheDocument();
     expect(view.getByText(/Zero forks are needed/)).toBeInTheDocument();
+  });
+
+  it.each([
+    ["en", "account-pool", "Account Pool (OXI Balanced / BB Built-in)"],
+    ["pt", "account-pool-balanced", "Account Pool (OXI Balanced / BB Nativo)"],
+  ] as const)("shows both supported pools and the active source in %s", async (locale, poolSource, title) => {
+    const view = await mount(createBackend({ locale, poolSource }));
+    const card = view.getByText(title).closest("li");
+    if (!card) throw new Error("Pool integration card missing");
+    expect(within(card).getByText(poolSource)).toBeInTheDocument();
+    expect(within(card).getByText(/account-pool-balanced .*account-pool /)).toBeInTheDocument();
+
+    openTab(view, "guard");
+    const panel = view.getByRole("tabpanel");
+    expect(await within(panel).findByText(poolSource)).toBeInTheDocument();
   });
 
   it("shows integrated health cards in enhanced mode and a clean empty alerts state", async () => {

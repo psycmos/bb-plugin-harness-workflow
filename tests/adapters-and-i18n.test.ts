@@ -23,6 +23,50 @@ describe("optional integrations", () => {
 });
 
 describe("enhanced mode", () => {
+  it.each([
+    ["account-pool", "running", [{ id: "account-pool", status: "running" }]],
+    ["account-pool", "running", [
+      { id: "account-pool-balanced", status: "disabled" },
+      { id: "account-pool", status: "running" },
+    ]],
+    ["account-pool-balanced", "running", [
+      { id: "account-pool", status: "disabled" },
+      { id: "account-pool-balanced", status: "running" },
+    ]],
+    ["account-pool-balanced", "running", [
+      { id: "account-pool", status: "running" },
+      { id: "account-pool-balanced", status: "running" },
+    ]],
+    ["account-pool-balanced", "disabled", [
+      { id: "account-pool", status: "stopped" },
+      { id: "account-pool-balanced", status: "disabled" },
+    ]],
+    ["account-pool", "disabled", [{ id: "account-pool", status: "disabled" }]],
+  ] as const)("detects %s (%s) from the installed pools", async (pluginId, status, plugins) => {
+    const rpc = vi.fn(async (id: string, _method: string) => {
+      if (id !== pluginId) throw new Error("Unknown endpoint");
+      return { pools: [], usageMap: {} };
+    });
+    const running = status === "running";
+    const result = await probeOptionalIntegrations({
+      listPlugins: async () => [...plugins],
+      callPluginRpc: async <T>(id: string, method: string) => await rpc(id, method) as T,
+    });
+
+    expect(result.integrations[2]).toMatchObject({
+      id: "account-pool-balanced",
+      detectedPluginId: pluginId,
+      installed: true,
+      running,
+      status: running ? "connected" : "disabled",
+    });
+    expect(result.capacity).toMatchObject({
+      source: running ? pluginId : "standalone",
+      available: running,
+    });
+    expect(rpc.mock.calls).toEqual(running ? [[pluginId, "status"]] : []);
+  });
+
   it("discovers active plugins and normalizes pool capacity and dynamic models", async () => {
     const pool = { poolKey: "primary", state: "green", usedPercent: 30, readyAccounts: 2 };
     const model = { id: "acp/local-agent", provider: "acp", model: "local-agent", label: "Local agent" };
@@ -59,6 +103,65 @@ describe("enhanced mode", () => {
 });
 
 describe("probe failures", () => {
+  it("reads the public CLI summary when pool management RPCs are locked", async () => {
+    const pluginId = "account-pool-balanced";
+    const rpc = vi.fn(async () => {
+      throw new Error("Pool management is locked. An operator-issued access grant is required.");
+    });
+    const readPoolSummaryCli = vi.fn(async () => ({
+      generatedAt: "2026-11-30T10:00:00Z",
+      providers: {
+        claude: { readyCount: 2, totalEnabled: 3, minUsedPercent: null, exhausted: false },
+        codex: { readyCount: 2, totalEnabled: 2, minUsedPercent: 0, exhausted: false },
+        kimi: { readyCount: 0, totalEnabled: 0, minUsedPercent: null, exhausted: false },
+        approachingLimit: { readyCount: 1, minUsedPercent: 60 },
+        atLimit: { readyCount: 1, minUsedPercent: 95 },
+        exhausted: { readyCount: 1, minUsedPercent: 30, exhausted: true },
+        noReadyAccounts: { readyCount: 0, totalEnabled: 1, minUsedPercent: 40 },
+      },
+    }));
+
+    const result = await probeOptionalIntegrations({
+      listPlugins: async () => [{ id: pluginId, status: "running" }],
+      callPluginRpc: rpc,
+      readPoolSummaryCli,
+    });
+
+    expect(rpc.mock.calls).toEqual([[pluginId, "status", null], [pluginId, "poolSummary", null]]);
+    expect(readPoolSummaryCli).toHaveBeenCalledExactlyOnceWith(pluginId);
+    expect(result.mode).toBe("enhanced");
+    expect(result.errors).toEqual([]);
+    expect(result.capacity).toEqual({
+      source: pluginId,
+      available: true,
+      pools: [
+        { poolKey: "claude", state: "yellow", usedPercent: null, readyAccounts: 2 },
+        { poolKey: "codex", state: "green", usedPercent: 0, readyAccounts: 2 },
+        { poolKey: "approachingLimit", state: "yellow", usedPercent: 60, readyAccounts: 1 },
+        { poolKey: "atLimit", state: "red", usedPercent: 95, readyAccounts: 1 },
+        { poolKey: "exhausted", state: "red", usedPercent: 30, readyAccounts: 1 },
+        { poolKey: "noReadyAccounts", state: "red", usedPercent: 40, readyAccounts: 0 },
+      ],
+      usageMap: { codex: 0, approachingLimit: 60, atLimit: 95, exhausted: 30, noReadyAccounts: 40 },
+    });
+  });
+
+  it("uses the CLI when the RPC lists providers without capacity data", async () => {
+    const pluginId = "account-pool";
+    const result = await probeOptionalIntegrations({
+      listPlugins: async () => [{ id: pluginId, status: "running" }],
+      callPluginRpc: async <T>() => ({ providers: { codex: { id: "codex" } } }) as T,
+      readPoolSummaryCli: async () => ({ providers: { codex: { readyCount: 1, minUsedPercent: 20 } } }),
+    });
+
+    expect(result.capacity).toEqual({
+      source: pluginId,
+      available: true,
+      pools: [{ poolKey: "codex", state: "green", usedPercent: 20, readyAccounts: 1 }],
+      usageMap: { codex: 20 },
+    });
+  });
+
   it.each(["rejected", "unexpected", "missing"] as const)(
     "keeps other integrations operational when the pool RPC is %s",
     async (failure) => {

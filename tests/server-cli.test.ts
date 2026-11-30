@@ -1,3 +1,4 @@
+import { execFile } from "node:child_process";
 import { createFakePluginHost } from "@get-bb/plugin-sdk/testing";
 import { expect, it, vi } from "vitest";
 import plugin, { createBbRuntimeProbe, createHarnessService, rpcContract } from "../server";
@@ -5,6 +6,11 @@ import { runHarnessCli } from "../src/cli";
 import { DEFAULT_GUARD_CONFIG } from "../src/guard";
 import { DEFAULT_MODELS } from "../src/engine";
 import { createHarnessStore, HARNESS_CHANGED_CHANNEL, type KvLike } from "../src/server/storage";
+
+vi.mock("node:child_process", async (importOriginal) => {
+  const original = await importOriginal<typeof import("node:child_process")>();
+  return { ...original, execFile: vi.fn(original.execFile) };
+});
 
 function memoryKv(): KvLike {
   const values = new Map<string, unknown>();
@@ -310,7 +316,7 @@ it("caps concurrent guard audit writes at 200 and clears with a signal", async (
   expect(notify).toHaveBeenCalledTimes(204);
 });
 
-it.each(["account-pool-balanced", "example/account-pool-balanced"])("falls back to status.get for %s and reads provider models from the SDK", async (pluginId) => {
+it.each(["account-pool-balanced", "example/account-pool-balanced", "account-pool"])("falls back to status.get for %s and reads provider models from the SDK", async (pluginId) => {
   const { bb, harness } = createFakePluginHost();
   const call = vi.fn((args: { pluginId: string; method: string }) => {
     if (args.pluginId !== pluginId || args.method !== "status.get") throw new Error("Unknown RPC");
@@ -330,6 +336,47 @@ it.each(["account-pool-balanced", "example/account-pool-balanced"])("falls back 
     expect(call.mock.calls.filter(([arg]) => arg.pluginId === pluginId).map(([arg]) => arg.method)).toEqual(["status", "status.get"]);
     expect((await service.team_get(null)).models.at(-1)).toMatchObject({ id: mockModel.id, label: "New model" });
   } finally {
+    await harness.lifecycle.dispose();
+  }
+});
+
+it("uses the public BB command after a locked status.get and caches its result across refreshes", async () => {
+  const { bb, harness } = createFakePluginHost();
+  const command = "bb-test";
+  const exec = vi.mocked(execFile);
+  const pluginId = "account-pool";
+  harness.sdk.stub("plugins.list", () => [{ id: pluginId, status: "running" }]);
+  harness.sdk.stub("plugins.callRpc", ({ method }: { method: string }) => {
+    if (method === "status.get") throw new Error("Pool management is locked.");
+    throw new Error("Unknown RPC");
+  });
+  vi.stubEnv("BB_CLI", command);
+  exec.mockClear();
+  exec.mockImplementationOnce((_file, _args, _options, callback) => {
+    queueMicrotask(() => callback?.(null, '{"providers":{"codex":{"readyCount":2,"minUsedPercent":0}}}', ""));
+    return {} as ReturnType<typeof execFile>;
+  });
+  exec.mockImplementationOnce((_file, _args, _options, callback) => {
+    queueMicrotask(() => callback?.(null, "invalid JSON", ""));
+    return {} as ReturnType<typeof execFile>;
+  });
+  const now = vi.spyOn(Date, "now").mockReturnValue(0);
+  try {
+    const { service } = setup(createBbRuntimeProbe(bb));
+    const [overview, guard] = await Promise.all([service.get_overview(null), service.guard_get(null)]);
+    expect(rpcContract.get_overview.output.parse(overview)).toMatchObject({
+      integrations: expect.arrayContaining([expect.objectContaining({ detectedPluginId: pluginId })]),
+      poolCapacity: { source: pluginId, available: true, usageMap: { codex: 0 } },
+    });
+    expect(rpcContract.guard_get.output.parse(guard).poolCapacity).toEqual(overview.poolCapacity);
+    expect(exec).toHaveBeenCalledExactlyOnceWith(command, ["pool", "status", "--summary"], { timeout: 5000 }, expect.any(Function));
+
+    now.mockReturnValue(30_000);
+    expect((await service.get_overview(null)).poolCapacity.available).toBe(false);
+    expect(exec).toHaveBeenCalledTimes(2);
+  } finally {
+    now.mockRestore();
+    vi.unstubAllEnvs();
     await harness.lifecycle.dispose();
   }
 });
