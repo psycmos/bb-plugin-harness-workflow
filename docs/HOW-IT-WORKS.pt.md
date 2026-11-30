@@ -82,3 +82,30 @@ O registo de avisos e bloqueios conserva uma pré-visualização limitada. A san
 ## Detecção de integrações opcionais
 
 O adaptador lista os plugins BB instalados e mostra o estado de `crew`, `firstmate-crew` e `account-pool-balanced`. Um plugin de pool em execução pode fornecer um resumo de capacidade em leitura. Se a consulta falhar, aplica-se a capacidade autónoma. A descoberta de modelos é independente e usa o runtime quando disponível. O motor incorporado fornece planos, guarda e skills sem exigir forks.
+
+## Caixa de Atenção & Decisões
+
+`bb harness attention list|add|resolve` mantém achados e decisões visíveis em **Harness Workflow → Overview**. Um *achado* regista um erro, risco ou dívida com gravidade, evidência (`file:line`) e impacto. Uma *decisão* regista uma pergunta com duas ou três opções, a recomendada em primeiro lugar, e a unidade que espera por ela. A chave `--dedupe` evita duplicados. Os itens que precisam de ti numa `crew` instalada (`needsYou`) aparecem através de um espelho só de leitura. O Harness Workflow nunca escreve na `crew`.
+
+```sh
+bb harness attention add --kind finding --severity high --task <KEY> --title "<problema>" --scope "<área>" --evidence "<file:line>" --detail "<impacto e correcção mínima>" --dedupe "<chave-estável>"
+bb harness attention add --kind decision --severity high --task <KEY> --title "<pergunta>" --scope "<área>" --blocks "Só <unidade> espera; o trabalho independente continua" --option "a:Recomendada" --option "b:Alternativa" --detail "<prós e contras>" --dedupe "<chave-estável>"
+bb harness attention resolve <id> --option a
+```
+
+## A skill `side-findings`
+
+A 15.ª skill aplica uma matriz de quatro níveis, a partir da distância, necessidade, foco e risco.
+
+| Nível | Situação | Acção |
+| --- | --- | --- |
+| 1 | Dentro de `ownedPaths` ou bloqueio directo | Corrigir já, com teste mínimo, e reportar |
+| 2 | Fora do âmbito, `sev 1–3` | Só nota: uma linha, sem editar |
+| 3 | Fora do âmbito, erro real, segurança ou dívida, `sev 4–10` | Verificar duplicados, criar BB Task com evidência, levantar atenção se `sev 7+`, voltar à tarefa |
+| 4 | Decisão estrutural ou de produto para o dono | Registar opções numa BB Task, levantar uma decisão, reter só a unidade dependente |
+
+Uma decisão nunca pára unidades ou ondas independentes. Só espera o ramo que depende dela.
+
+## Delegação sempre visível
+
+Inicia o trabalho paralelo ou em segundo plano com `bb thread spawn --parent-self` (ou `bb crew`). Cada tarefa passa a ser uma thread filha visível, acompanhável e auditável na barra lateral do BB. Activa `Disable provider subagents` nos providers Claude Code e Codex para que toda a delegação passe por threads BB visíveis.

@@ -19,11 +19,31 @@ BB's plugin APIs provide the optional integration points. The engine, rules and 
 
 ## Features
 
-- Sidebar with four tabs — Overview, Team & Templates, Shadow Decider, and Capacity & Guard.
+- Sidebar with four tabs — Overview (with the Attention & Decisions inbox), Team & Templates, Shadow Decider, and Capacity & Guard.
 - `bb harness` CLI for planning, triage, templates, guard checks and diagnostics.
 - Portable engine for validating wave contracts and assigning authors and independent reviewers.
 - Command guard with advisory defaults and explicit opt-in to enforce mode.
-- [14 curated MIT skills](skills/) covering the engineering workflow from intake to retro.
+- **Attention & Decisions inbox** (`bb harness attention`) for findings and decisions that need a person, with a read-only mirror of `crew` items that need you.
+- [15 curated MIT skills](skills/) covering the engineering workflow from intake to retro, including `side-findings`.
+
+## Attention & Decisions inbox and `side-findings`
+
+The 15th skill, `side-findings`, decides in seconds what to do with anything noticed outside the current focus. Four levels apply:
+
+| Level | Situation | Action |
+| --- | --- | --- |
+| 1 | In `ownedPaths` or a direct blocker | Fix now with a minimal test |
+| 2 | Out-of-scope, `sev 1–3` | One note line, no edit |
+| 3 | Out-of-scope real bug or debt, `sev 4–10` | Record a BB Task with evidence, raise attention if `sev 7+`, stay focused |
+| 4 | Structural or product decision | Record options, raise a decision item, hold only the dependent unit |
+
+```sh
+bb harness attention list
+bb harness attention add --kind decision --severity high --task <KEY> --title "<question>" --scope "<area>" --blocks "Only <unit> waits; independent work continues" --option "a:Recommended" --option "b:Alternative" --dedupe "<stable-key>"
+bb harness attention resolve <id> --option a
+```
+
+Items that need you in an installed `crew` (`needsYou`) appear in the same inbox through a read-only mirror. For fully visible delegation, enable `Disable provider subagents` on the Claude Code and Codex providers and start background work with `bb thread spawn --parent-self`. Every task then appears as a child thread in the BB sidebar.
 
 ## Installation
 
@@ -52,6 +72,7 @@ bb plugin config harness-workflow
 | `bb harness plan validate` | Plan contract errors and warnings |
 | `bb harness plan assign` | Authors and reviewers for a wave |
 | `bb harness templates` | Team templates and role recommendations |
+| `bb harness attention list\|add\|resolve` | Findings and decisions inbox |
 | `bb harness guard check` | Command dry run and matched rules |
 | `bb harness doctor` | Installation diagnostics and integration health |
 
@@ -77,5 +98,5 @@ The zero-leak check exits with status 1 on any match or scan failure. Resolve al
 Before tagging a release or submitting to `bb-community`, run `bb plugin build .` followed by `node scripts/check-zero-leaks.mjs --include-dist` to scan both source and packaged build output.
 
 ```sh
-bb plugin install git:https://github.com/psycmos/bb-plugin-harness-workflow.git@semver:^0.1.0
+bb plugin install git:https://github.com/psycmos/bb-plugin-harness-workflow.git@semver:^0.2.0
 ```

@@ -82,3 +82,30 @@ Warn and block events keep a bounded preview. The sanitizer masks recognized cre
 ## Optional integration detection
 
 The adapter lists installed BB plugins and reports `crew`, `firstmate-crew` and `account-pool-balanced` as connected, disabled, unavailable or absent. It reads capacity from a running pool plugin and falls back to standalone capacity when the read fails. Provider model discovery runs independently when the runtime supports it. Plans, guard checks and skills use the bundled engine and require no forks.
+
+## Attention & Decisions inbox
+
+`bb harness attention list|add|resolve` keeps findings and decisions visible in **Harness Workflow → Overview**. A *finding* records a bug, risk or debt with severity, evidence (`file:line`) and impact. A *decision* records a question with two or three options, the recommended one first, and the unit that waits for it. A `--dedupe` key prevents duplicates. Items that need you in an installed `crew` (`needsYou`) appear through a read-only mirror. Harness Workflow never writes to `crew`.
+
+```sh
+bb harness attention add --kind finding --severity high --task <KEY> --title "<issue>" --scope "<area>" --evidence "<file:line>" --detail "<impact and minimal fix>" --dedupe "<stable-key>"
+bb harness attention add --kind decision --severity high --task <KEY> --title "<question>" --scope "<area>" --blocks "Only <unit> waits; independent work continues" --option "a:Recommended" --option "b:Alternative" --detail "<trade-offs>" --dedupe "<stable-key>"
+bb harness attention resolve <id> --option a
+```
+
+## The `side-findings` skill
+
+The 15th skill applies a four-level matrix from distance, need, focus and risk.
+
+| Level | Situation | Action |
+| --- | --- | --- |
+| 1 | In `ownedPaths` or a direct blocker | Fix now with a minimal test and report it |
+| 2 | Out-of-scope, `sev 1–3` | Note only: one line, no edit |
+| 3 | Out-of-scope real bug, security or debt, `sev 4–10` | Check duplicates, create a BB Task with evidence, raise attention if `sev 7+`, return to the task |
+| 4 | Structural or product decision for the owner | Record options in a BB Task, raise a decision item, hold only the dependent unit |
+
+A decision never stops independent units or waves. Only the branch that depends on it waits.
+
+## Visible delegation
+
+Start parallel or background work with `bb thread spawn --parent-self` (or `bb crew`). Each task becomes a child thread that is visible, trackable and auditable in the BB sidebar. Enable `Disable provider subagents` on the Claude Code and Codex providers so that all delegation goes through visible BB threads.
