@@ -55,6 +55,116 @@ function setup(probe?: Parameters<typeof createHarnessService>[0]["probe"]) {
   return { kv, notify, service };
 }
 
+it.each([["decision", "high"], ["blocker", "high"], ["finding", "medium"]] as const)(
+  "adds a %s with default severity %s and publishes the attention topic", async (kind, severity) => {
+    const { service, notify } = setup();
+    const result = await service.attention_add({ kind, title: "  Review the integration  " });
+    expect(result).toMatchObject({
+      item: { kind, severity, title: "Review the integration", status: "open", source: "ui", occurrences: 1 },
+      deduplicated: false,
+      summary: { total: 1, open: 1, crewPending: 0 },
+    });
+    expect(await service.attention_list(null)).toEqual({ items: [result.item], crewItems: [], summary: result.summary });
+    expect((await service.get_overview(null)).attentionSummary).toEqual(result.summary);
+    expect(notify).toHaveBeenCalledExactlyOnceWith("attention");
+  },
+);
+
+it("serializes concurrent attention adds and deduplicates open items", async () => {
+  const { service, notify } = setup();
+  const [original, duplicate, independent] = await Promise.all([
+    service.attention_add({ kind: "finding", title: "Original", dedupeKey: "shared" }),
+    service.attention_add({ kind: "finding", title: "Duplicate", dedupeKey: " shared ", severity: "critical", detail: "New detail" }),
+    service.attention_add({ kind: "blocker", title: "Independent" }),
+  ]);
+  expect(duplicate).toMatchObject({
+    item: { id: original.item.id, title: "Original", severity: "critical", detail: "New detail", occurrences: 2 },
+    deduplicated: true, summary: { total: 1 },
+  });
+  expect(independent.item.id).not.toBe(original.item.id);
+  expect((await service.attention_list(null)).items).toEqual([duplicate.item, independent.item]);
+  expect(notify.mock.calls).toEqual([["attention"], ["attention"], ["attention"]]);
+  await service.attention_resolve({ id: original.item.id, status: "resolved" });
+  expect(await service.attention_add({ kind: "finding", title: "Recurring", dedupeKey: "shared" })).toMatchObject({
+    item: { occurrences: 1 }, deduplicated: false, summary: { total: 3, open: 2 },
+  });
+});
+
+it("filters local attention items without changing the full summary and sorts by status, severity and update time", async () => {
+  const { service } = setup();
+  vi.useFakeTimers();
+  try {
+    vi.setSystemTime(new Date("2026-01-01T00:00:00Z"));
+    await service.attention_add({ kind: "finding", title: "Old high", severity: "high" });
+    const resolved = await service.attention_add({ kind: "decision", title: "Closed critical", severity: "critical" });
+    await service.attention_resolve({ id: resolved.item.id, status: "resolved" });
+    vi.setSystemTime(new Date("2026-01-02T00:00:00Z"));
+    await service.attention_add({ kind: "blocker", title: "New high" });
+    await service.attention_add({ kind: "decision", title: "Open critical", severity: "critical" });
+    const dismissed = await service.attention_add({ kind: "finding", title: "Closed medium" });
+    await service.attention_resolve({ id: dismissed.item.id, status: "dismissed" });
+    await service.attention_add({ kind: "finding", title: "Open medium" });
+    await service.attention_add({ kind: "finding", title: "Open info", severity: "info" });
+
+    const open = ["Open critical", "New high", "Old high", "Open medium", "Open info"];
+    const all = [...open, "Closed critical", "Closed medium"];
+    const results = [
+      [null, all], [{}, all], [{ status: "all" }, all], [{ status: "open" }, open],
+      [{ status: "resolved" }, ["Closed critical"]], [{ status: "dismissed" }, ["Closed medium"]],
+    ] as const;
+    for (const [input, titles] of results) {
+      const { items, summary } = await service.attention_list(input);
+      expect(items.map(({ title }) => title)).toEqual(titles);
+      expect(summary).toEqual({
+        total: 7, open: 5, resolved: 1, dismissed: 1, openDecisions: 1, openFindings: 3, openBlockers: 1, crewPending: 0,
+      });
+    }
+  } finally {
+    vi.useRealTimers();
+  }
+});
+
+it("records an attention decision, dismisses it and clears resolution fields on reopening", async () => {
+  const { service } = setup();
+  const { item: { id } } = await service.attention_add({
+    kind: "decision", title: "Choose", options: [{ key: "a", label: "First" }],
+  });
+  expect(await service.attention_resolve({ id, status: "resolved", selectedOption: " a ", resolutionNote: "Agreed" }))
+    .toMatchObject({ item: { status: "resolved", selectedOption: "a", resolutionNote: "Agreed", resolvedAt: expect.any(String) }, summary: { resolved: 1 } });
+  expect(await service.attention_resolve({ id, status: "dismissed", resolutionNote: "Obsolete" }))
+    .toMatchObject({ item: { status: "dismissed", selectedOption: null, resolutionNote: "Obsolete" }, summary: { dismissed: 1 } });
+  expect(await service.attention_resolve({ id, status: "open" }))
+    .toMatchObject({ item: { status: "open", selectedOption: null, resolutionNote: null, resolvedAt: null }, summary: { open: 1, dismissed: 0 } });
+});
+
+it("rejects an unknown option without writing or publishing", async () => {
+  const { service, notify } = setup();
+  const { item } = await service.attention_add({ kind: "decision", title: "Choose", options: [{ key: "a", label: "First" }] });
+  await expect(service.attention_resolve({ id: item.id, status: "resolved", selectedOption: "b" })).rejects.toThrow("selectedOption");
+  expect((await service.attention_list(null)).items).toEqual([item]);
+  expect(notify).toHaveBeenCalledTimes(1);
+});
+
+it("reports the missing attention ID and keeps the queue usable", async () => {
+  const { service, notify } = setup();
+  await expect(service.attention_resolve({ id: "missing", status: "resolved" })).rejects.toThrow("No attention item with id missing");
+  expect(notify).not.toHaveBeenCalled();
+  expect(await service.attention_add({ kind: "finding", title: "Next" })).toMatchObject({ summary: { open: 1 } });
+});
+
+it("clears resolved and dismissed attention while preserving open items", async () => {
+  const { service, notify } = setup();
+  const { item: open } = await service.attention_add({ kind: "finding", title: "Keep" });
+  const { item: resolved } = await service.attention_add({ kind: "finding", title: "Resolved" });
+  const { item: dismissed } = await service.attention_add({ kind: "finding", title: "Dismissed" });
+  await service.attention_resolve({ id: resolved.id, status: "resolved", selectedOption: "free-form" });
+  await service.attention_resolve({ id: dismissed.id, status: "dismissed" });
+  expect(await service.attention_clear_resolved(null)).toMatchObject({ removed: 2, summary: { total: 1, open: 1 } });
+  expect((await service.attention_list(null)).items).toEqual([open]);
+  expect(await service.attention_clear_resolved(null)).toMatchObject({ removed: 0 });
+  expect(notify).toHaveBeenCalledTimes(7);
+});
+
 it("stores locale and publishes the locale topic", async () => {
   const { kv, notify, service } = setup();
   expect(await service.set_locale({ locale: "pt" })).toEqual({ locale: "pt" });
@@ -394,15 +504,100 @@ it("tolerates a bind-gated SDK and accepts direct plugin lists", async () => {
   await harness.lifecycle.dispose();
 });
 
-it("registers 14 RPCs and one CLI with the SDK, honors defaults and broadcasts mutations", async () => {
+it.each([false, true])("mirrors Crew escalations and questions when projects.list is wrapped: %s", async (wrapped) => {
+  const { bb, harness } = createFakePluginHost();
+  const projects = [{ id: "unavailable" }, { id: "project-1" }];
+  harness.sdk.stub("projects.list", () => wrapped ? { projects } : projects);
+  harness.sdk.stub("plugins.list", () => [{ id: "crew", status: "running" }]);
+  const call = vi.fn(({ input }: { input: { projectId: string } }) => {
+    if (input.projectId === "unavailable") throw new Error("Crew unavailable in this project");
+    return { crews: [null, {
+      name: "alpha", summary: "", escalated: [
+        { id: "e1", owner: "lead", title: "Approve migration" },
+        { id: "e1", owner: "other", title: "Duplicate escalation" },
+        { id: "e2", owner: null, title: "Review run" },
+        { id: 42, title: "Malformed" },
+      ], members: [
+        { key: "idle", needsYou: [] }, { key: "worker", activity: "needs-you", needsYou: ["approval", "review"] },
+      ],
+    }, { name: "beta", summary: "Release approval", members: [{ key: "lead", activity: "idle", needsYou: ["approval"] }] },
+    { name: "gamma", members: [{ key: "worker", needsYou: ["approval"] }] }] };
+  });
+  harness.sdk.stub("plugins.callRpc", call);
+  try {
+    const probe = createBbRuntimeProbe(bb);
+    const crewItems = await probe.readCrewAttention?.();
+    expect(crewItems).toEqual([
+      { id: "crew-esc-project-1-e1", crew: "alpha", member: "lead", projectId: "project-1", kind: "escalated", title: "Approve migration", detail: "Escalated item in crew alpha", threadId: null },
+      { id: "crew-esc-project-1-e2", crew: "alpha", member: "alpha", projectId: "project-1", kind: "escalated", title: "Review run", detail: "Escalated item in crew alpha", threadId: null },
+      { id: "crew-q-project-1-alpha-worker", crew: "alpha", member: "worker", projectId: "project-1", kind: "question", title: "worker@alpha: approval, review", detail: "needs-you", threadId: null },
+      { id: "crew-q-project-1-beta-lead", crew: "beta", member: "lead", projectId: "project-1", kind: "question", title: "lead@beta: approval", detail: "Release approval", threadId: null },
+      { id: "crew-q-project-1-gamma-worker", crew: "gamma", member: "worker", projectId: "project-1", kind: "question", title: "worker@gamma: approval", detail: "Waiting for human input", threadId: null },
+    ]);
+    expect(call.mock.calls.map(([args]) => args)).toEqual(projects.map(({ id }) => expect.objectContaining({
+      pluginId: "crew", method: "projectOverview", input: { projectId: id },
+    })));
+    const { service, kv } = setup(probe);
+    const { item, summary } = await service.attention_add({ kind: "blocker", title: "Local item" });
+    expect(summary).toMatchObject({ openBlockers: 1, crewPending: 5 });
+    expect(await service.attention_list({ status: "resolved" })).toEqual({ items: [], crewItems, summary });
+    expect(await service.get_overview(null)).toMatchObject({ attentionSummary: summary, alerts: [] });
+    expect(await service.attention_resolve({ id: item.id, status: "resolved" })).toMatchObject({ summary: { resolved: 1, crewPending: 5 } });
+    expect(await service.attention_clear_resolved(null)).toMatchObject({ removed: 1, summary: { total: 0, crewPending: 5 } });
+    expect(await kv.get("harness:attention")).toEqual([]);
+  } finally {
+    await harness.lifecycle.dispose();
+  }
+});
+
+it("limits Crew calls to the first 20 projects and caps the mirror at 50 unique items", async () => {
+  const { bb, harness } = createFakePluginHost();
+  const projects = Array.from({ length: 22 }, (_, i) => ({ id: `p${i}` }));
+  harness.sdk.stub("projects.list", () => ({ projects }));
+  const call = vi.fn(() => ({ crews: [{
+    name: "crew", escalated: [0, 0, 1, 2].map((i) => ({ id: `e${i}`, title: `Item ${i}` })),
+  }] }));
+  harness.sdk.stub("plugins.callRpc", call);
+  try {
+    const items = await createBbRuntimeProbe(bb).readCrewAttention?.();
+    expect(call).toHaveBeenCalledTimes(20);
+    expect(call).toHaveBeenLastCalledWith(expect.objectContaining({ input: { projectId: "p19" } }));
+    expect(new Set(items?.map(({ id }) => id)).size).toBe(50);
+    expect(items).toHaveLength(50);
+    expect(items?.at(-1)?.id).toBe("crew-esc-p16-e1");
+  } finally {
+    await harness.lifecycle.dispose();
+  }
+});
+
+it("returns an empty Crew mirror when the SDK is unbound, listing fails or Crew is unavailable", async () => {
+  const gated = { get sdk() { throw new Error("SDK not bound"); } } as unknown as Parameters<typeof plugin>[0];
+  await expect(createBbRuntimeProbe(gated).readCrewAttention?.()).resolves.toEqual([]);
+  const { bb, harness } = createFakePluginHost();
+  harness.sdk.stub("projects.list", () => { throw new Error("Cannot list projects"); });
+  try {
+    const probe = createBbRuntimeProbe(bb);
+    await expect(probe.readCrewAttention?.()).resolves.toEqual([]);
+    harness.sdk.stub("projects.list", () => [{ id: "p1" }]);
+    harness.sdk.stub("plugins.callRpc", () => { throw new Error("Crew unavailable"); });
+    await expect(probe.readCrewAttention?.()).resolves.toEqual([]);
+  } finally {
+    await harness.lifecycle.dispose();
+  }
+});
+
+it("registers 18 RPCs and one CLI with the SDK, honors defaults and broadcasts mutations", async () => {
   const { bb, harness } = createFakePluginHost({ settings: { defaultLocale: "pt", defaultGuardMode: "enforce" } });
   const registerCli = vi.spyOn(bb.cli, "register");
   const onDispose = vi.spyOn(bb, "onDispose");
   await plugin(bb);
   try {
-    expect(registerCli).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({ name: "harness" }));
+    expect(registerCli).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({
+      name: "harness",
+      commands: expect.arrayContaining([expect.objectContaining({ name: "attention", usage: expect.stringContaining("bb harness attention clear") })]),
+    }));
     expect(harness.registrations.rpcMethods).toEqual(Object.keys(rpcContract));
-    expect(harness.registrations.rpcMethods).toHaveLength(14);
+    expect(harness.registrations.rpcMethods).toHaveLength(18);
     expect(harness.registrations.settingsDescriptors).toEqual({
       defaultLocale: { type: "string", label: "Default language (en or pt)", default: "en" },
     });
@@ -443,6 +638,113 @@ function cliFixture() {
     runHarnessCli([...args, ...(json ? ["--json"] : [])], { service, fs: io, cwd: "/workspace", pluginDir: "/bundled" });
   return { run, service };
 }
+
+it("lists Attention CLI operations in help", async () => {
+  const { run } = cliFixture();
+  const result = await run(["help"]);
+  expect(result.exitCode).toBe(0);
+  for (const verb of ["list", "add", "resolve", "clear"]) {
+    expect(result.stdout).toContain(`bb harness attention ${verb}`);
+  }
+});
+
+it("lists open attention in text and applies explicit status filters in JSON", async () => {
+  const { run, service } = cliFixture();
+  const { item: open } = await service.attention_add({ kind: "finding", title: "Open finding", detail: "Inspect this" });
+  const { item: closed } = await service.attention_add({ kind: "decision", title: "Closed decision" });
+  const { item: resolved } = await service.attention_resolve({ id: closed.id, status: "resolved" });
+  const text = await run(["attention", "list"]);
+  expect(text).toMatchObject({ exitCode: 0, stdout: expect.stringContaining("Open finding") });
+  expect(text.stdout).toContain(open.id);
+  expect(text.stdout).toContain("Inspect this");
+  expect(text.stdout).not.toContain("Closed decision");
+  for (const [status, items] of [["resolved", [resolved]], ["all", [open, resolved]]] as const) {
+    const result = await run(["attention", "list", "--status", status], true);
+    expect(result.exitCode).toBe(0);
+    expect(JSON.parse(result.stdout!)).toMatchObject({ items, crewItems: [], summary: { total: 2, open: 1, resolved: 1 } });
+  }
+});
+
+it("adds attention in text and maps all flags and repeated decision options in JSON", async () => {
+  const { run, service } = cliFixture();
+  const text = await run(["attention", "add", "--kind", "finding", "--title", "Text finding"]);
+  expect(text).toMatchObject({ exitCode: 0, stdout: expect.stringContaining("Text finding") });
+  expect((await service.attention_list(null)).items).toMatchObject([{ title: "Text finding", source: "cli", severity: "medium" }]);
+  const args = [
+    "attention", "add", "--kind", "decision", "--title", "Choose rollout", "--severity", "critical",
+    "--detail", "Release context", "--task", "EX-1", "--scope", "checkout", "--evidence", "docs/plan.md:2",
+    "--blocks", "Release", "--option", "blue*:Blue", "--option", "green:Green (Recommended)",
+    "--option", "Amarelo (Recomendada)", "--option", "red:Recommended: Red", "--option", "Wait",
+    "--option", "grey:Grey: manual", "--dedupe", "rollout", "--source", "agent",
+  ];
+  const json = await run(args, true);
+  expect(json.exitCode).toBe(0);
+  expect(JSON.parse(json.stdout!)).toMatchObject({
+    item: {
+      kind: "decision", title: "Choose rollout", severity: "critical", detail: "Release context", taskKey: "EX-1",
+      scope: "checkout", evidence: "docs/plan.md:2", blocksScope: "Release", dedupeKey: "rollout", source: "agent",
+      options: [
+        { key: "blue", label: "Blue", recommended: true }, { key: "green", label: "Green (Recommended)", recommended: true },
+        { key: "c", label: "Amarelo (Recomendada)", recommended: true }, { key: "red", label: "Recommended: Red", recommended: true },
+        { key: "e", label: "Wait" }, { key: "grey", label: "Grey: manual" },
+      ],
+    },
+    deduplicated: false, summary: { total: 2 },
+  });
+  expect(JSON.parse((await run(args, true)).stdout!)).toMatchObject({ deduplicated: true, summary: { total: 2 } });
+});
+
+it.each([
+  [["--title", "No kind"], "--kind"],
+  [["--kind", "finding"], "--title"],
+] as const)("requires both kind and title when adding attention (%s)", async (flags, expected) => {
+  const { run, service } = cliFixture();
+  const result = await run(["attention", "add", ...flags], true);
+  expect(result.exitCode).toBe(1);
+  expect(JSON.parse(result.stderr!)).toMatchObject({ error: expect.stringContaining(expected) });
+  expect((await service.attention_list(null)).items).toEqual([]);
+});
+
+it("resolves attention in text and supports dismissal and reopening in JSON", async () => {
+  const { run, service } = cliFixture();
+  const { item } = await service.attention_add({
+    kind: "decision", title: "Choose", options: [{ key: "a", label: "First" }],
+  });
+  const resolved = await run(["attention", "resolve", item.id, "--option", "a", "--note", "Approved"]);
+  expect(resolved).toMatchObject({ exitCode: 0, stdout: expect.stringContaining("resolved") });
+  expect((await service.attention_list(null)).items[0]).toMatchObject({ status: "resolved", selectedOption: "a", resolutionNote: "Approved" });
+  const dismissed = await run(["attention", "resolve", item.id, "--dismiss"], true);
+  expect(dismissed.exitCode).toBe(0);
+  expect(JSON.parse(dismissed.stdout!)).toMatchObject({ item: { status: "dismissed" }, summary: { dismissed: 1 } });
+  const reopened = await run(["attention", "resolve", item.id, "--reopen"], true);
+  expect(reopened.exitCode).toBe(0);
+  expect(JSON.parse(reopened.stdout!)).toMatchObject({ item: { status: "open", resolvedAt: null }, summary: { open: 1 } });
+});
+
+it("rejects conflicting resolve flags and repeated single-choice options", async () => {
+  const { run, service } = cliFixture();
+  const { item } = await service.attention_add({ kind: "decision", title: "Choose" });
+  const args = ["attention", "resolve", item.id];
+  const conflict = await run([...args, "--dismiss", "--reopen"], true);
+  expect(conflict.exitCode).toBe(1);
+  expect(JSON.parse(conflict.stderr!).error).toMatch(/--dismiss.*--reopen/);
+  expect(await run([...args, "--option", "a", "--option", "b"])).toMatchObject({
+    exitCode: 1, stderr: expect.stringContaining("--option"),
+  });
+  expect((await service.attention_list(null)).items).toEqual([item]);
+});
+
+it("clears closed attention in text and JSON", async () => {
+  const { run, service } = cliFixture();
+  const { item } = await service.attention_add({ kind: "blocker", title: "Keep" });
+  const { item: closed } = await service.attention_add({ kind: "finding", title: "Close" });
+  await service.attention_resolve({ id: closed.id, status: "dismissed" });
+  expect(await run(["attention", "clear"])).toMatchObject({ exitCode: 0, stdout: expect.stringContaining("1") });
+  const result = await run(["attention", "clear"], true);
+  expect(result.exitCode).toBe(0);
+  expect(JSON.parse(result.stdout!)).toMatchObject({ removed: 0, summary: { total: 1, open: 1 } });
+  expect((await service.attention_list(null)).items).toEqual([item]);
+});
 
 it.each([
   { args: [], text: "Usage:", fields: { help: expect.stringContaining("bb harness doctor") } },
@@ -555,10 +857,13 @@ it("recovers the write queue after a failed KV mutation", async () => {
   expect(notify).toHaveBeenCalledExactlyOnceWith("locale");
 });
 
-it("round-trips all 14 RPC outputs through the SDK's validation and JSON boundary", async () => {
+it("round-trips all 18 RPC outputs through the SDK's validation and JSON boundary", async () => {
   const { bb, harness } = createFakePluginHost();
   await plugin(bb);
   try {
+    const { item } = rpcContract.attention_add.output.parse(await harness.callRpc("attention_add", {
+      kind: "decision", title: "Round-trip attention", options: [{ key: "a", label: "Proceed" }],
+    }));
     const calls = [
       ["get_overview", null],
       ["set_locale", { locale: "pt" }],
@@ -574,12 +879,21 @@ it("round-trips all 14 RPC outputs through the SDK's validation and JSON boundar
       ["guard_update_config", { mode: "enforce", confirmEnforce: true }],
       ["guard_dry_run", { command: warningCommand }],
       ["guard_clear_audit", null],
+      ["attention_list", { status: "open" }],
+      ["attention_resolve", { id: item.id, status: "resolved", selectedOption: "a" }],
+      ["attention_clear_resolved", null],
     ] as const;
-    expect([...harness.registrations.rpcMethods].sort()).toEqual(calls.map(([name]) => name).sort());
+    expect([...harness.registrations.rpcMethods].sort()).toEqual([...calls.map(([name]) => name), "attention_add"].sort());
     for (const [method, args] of calls) {
       const result = await harness.callRpc(method, args);
       expect(rpcContract[method].output.safeParse(result).success, method).toBe(true);
+      if (method === "attention_list") expect(result).toMatchObject({ items: [item], summary: { open: 1 } });
+      if (method === "attention_resolve") expect(result).toMatchObject({ item: { status: "resolved", selectedOption: "a" } });
+      if (method === "attention_clear_resolved") expect(result).toMatchObject({ removed: 1, summary: { total: 0 } });
     }
+    expect(harness.realtimeSignals.filter(({ payload }) =>
+      typeof payload === "object" && payload !== null && "topic" in payload && payload.topic === "attention"))
+      .toEqual(Array.from({ length: 3 }, () => ({ channel: HARNESS_CHANGED_CHANNEL, payload: { topic: "attention" } })));
     expect(await harness.runCli(["skills", "list", "--json"])).toMatchObject({
       exitCode: 0, stdout: expect.stringContaining('"skills"'),
     });
