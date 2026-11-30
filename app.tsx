@@ -4,7 +4,7 @@ import type { Locale } from "./src/i18n/index";
 import { Button } from "./components/ui/button";
 import { Icon } from "./components/ui/icon";
 import { cn } from "./lib/utils";
-import { ErrorLine, HarnessProvider, useHarness } from "./src/ui/shared";
+import { ErrorLine, HarnessProvider, pendingAttentionCount, useAttentionSummary, useHarness } from "./src/ui/shared";
 import { OverviewTab } from "./src/ui/OverviewTab";
 import { TeamTemplatesTab } from "./src/ui/TeamTemplatesTab";
 import { ShadowDeciderTab } from "./src/ui/ShadowDeciderTab";
@@ -14,8 +14,9 @@ type TabId = "overview" | "team" | "decider" | "guard";
 
 function Header({ tab, onTab }: { tab: TabId; onTab: (tab: TabId) => void }) {
   const { locale, m, overview, refresh, setLocale, error } = useHarness();
+  const pendingCount = pendingAttentionCount(useAttentionSummary());
   const tabs: Array<{ id: TabId; label: string }> = [
-    { id: "overview", label: m.tabs.overview },
+    { id: "overview", label: pendingCount > 0 ? `${m.tabs.overview} (${pendingCount})` : m.tabs.overview },
     { id: "team", label: m.tabs.teamAndTemplates },
     { id: "decider", label: m.tabs.shadowDecider },
     { id: "guard", label: m.tabs.capacityAndGuard },
@@ -40,6 +41,17 @@ function Header({ tab, onTab }: { tab: TabId; onTab: (tab: TabId) => void }) {
           <p className="break-words text-xs text-muted-foreground">{m.plugin.tagline}</p>
         </div>
         <div className="flex flex-wrap items-center gap-2">
+          {pendingCount > 0 ? (
+            <button
+              type="button"
+              onClick={() => onTab("overview")}
+              className="inline-flex items-center gap-1 rounded-md bg-primary/15 px-2 py-0.5 text-xs font-medium text-primary transition-colors hover:bg-primary/25"
+              data-testid="attention-badge"
+            >
+              <Icon name="Bell" className="size-3" />
+              {locale === "pt" ? `${pendingCount} pendentes` : `${pendingCount} pending`}
+            </button>
+          ) : null}
           <span className="rounded-md bg-muted px-2 py-0.5 text-xs font-medium text-muted-foreground" data-testid="mode-badge">
             {overview?.mode === "enhanced" ? m.overview.enhanced : m.overview.standalone}
           </span>

@@ -29,7 +29,11 @@ import {
   evaluateCommand,
   summarizeGuardEvents,
 } from "../src/guard/index";
+import { summarizeAttention } from "../src/attention/index";
+import type { AttentionItem, CrewAttentionItem } from "../src/attention/types";
 import type {
+  AttentionAddInput,
+  AttentionResolveInput,
   DecisorListResult,
   GuardResult,
   HarnessAlert,
@@ -89,7 +93,63 @@ function alertsFixture(): HarnessAlert[] {
   ];
 }
 
+function attentionFixture(): AttentionItem[] {
+  return [
+    {
+      id: "att-1",
+      kind: "decision",
+      severity: "high",
+      status: "open",
+      title: "Pick the cache strategy",
+      detail: "Two viable approaches.\nSecond line.",
+      taskKey: "ECO-1262",
+      scope: "catalog",
+      evidence: "docs/defesas/cache.md#L12",
+      blocksScope: "checkout cache rollout",
+      options: [
+        { key: "a", label: "Edge cache with short TTL", recommended: true },
+        { key: "b", label: "No cache until measured" },
+      ],
+      dedupeKey: null,
+      source: "agent",
+      occurrences: 2,
+      createdAt: "2026-11-30T08:00:00.000Z",
+      updatedAt: "2026-11-30T08:30:00.000Z",
+      resolvedAt: null,
+      selectedOption: null,
+      resolutionNote: null,
+    },
+    {
+      id: "att-2",
+      kind: "finding",
+      severity: "info",
+      status: "open",
+      title: "Flaky test in billing suite",
+      detail: "",
+      taskKey: null,
+      scope: null,
+      evidence: null,
+      blocksScope: null,
+      options: [],
+      dedupeKey: null,
+      source: "cli",
+      occurrences: 1,
+      createdAt: "2026-11-30T08:10:00.000Z",
+      updatedAt: "2026-11-30T08:10:00.000Z",
+      resolvedAt: null,
+      selectedOption: null,
+      resolutionNote: null,
+    },
+  ];
+}
+const crewFixture = (): CrewAttentionItem[] => [
+  { id: "crew-1", crew: "store", member: "reviewer", projectId: "p1", kind: "question", title: "Which branch to review?", detail: "Waiting on the owner.", threadId: "thr_abc" },
+  { id: "crew-2", crew: "store", member: "worker", projectId: "p1", kind: "escalated", title: "Escalated: missing credentials", detail: "", threadId: null },
+];
+
 function createBackend(options: {
+  attentionItems?: AttentionItem[];
+  crewItems?: CrewAttentionItem[];
   integrated?: boolean;
   locale?: "en" | "pt";
   poolSource?: Exclude<OverviewResult["poolCapacity"]["source"], "standalone">;
@@ -109,6 +169,9 @@ function createBackend(options: {
     },
   ];
   let overrides: Record<string, string> = {};
+  let attentionItems = options.attentionItems ?? attentionFixture();
+  const crewItems = options.crewItems ?? [];
+  const attentionSummary = () => summarizeAttention(attentionItems, crewItems);
   let activeTemplateId = templates[0].id;
   let records = [triageRequest("Read the README and summarize it")];
   const integrated = options.integrated === true;
@@ -154,6 +217,7 @@ function createBackend(options: {
     alerts: locale === "pt"
       ? alertsFixture().map((alert) => ({ ...alert, title: `${alert.title} (PT)` }))
       : alertsFixture(),
+    attentionSummary: attentionSummary(),
   });
   const guardView = (): GuardResult => ({
     config: guardConfig,
@@ -222,6 +286,52 @@ function createBackend(options: {
       events = [];
       return { cleared: true };
     }),
+    attention_list: vi.fn(() => ({ items: attentionItems, crewItems, summary: attentionSummary() })),
+    attention_add: vi.fn((input: AttentionAddInput) => {
+      const now = "2026-11-30T11:00:00.000Z";
+      const item: AttentionItem = {
+        id: `att-${attentionItems.length + 1}`,
+        kind: input.kind,
+        severity: input.severity ?? "medium",
+        status: "open",
+        title: input.title,
+        detail: input.detail ?? "",
+        taskKey: input.taskKey ?? null,
+        scope: input.scope ?? null,
+        evidence: input.evidence ?? null,
+        blocksScope: input.blocksScope ?? null,
+        options: input.options ?? [],
+        dedupeKey: input.dedupeKey ?? null,
+        source: input.source ?? "ui",
+        occurrences: 1,
+        createdAt: now,
+        updatedAt: now,
+        resolvedAt: null,
+        selectedOption: null,
+        resolutionNote: null,
+      };
+      attentionItems = [item, ...attentionItems];
+      return { item, deduplicated: false, summary: attentionSummary() };
+    }),
+    attention_resolve: vi.fn((input: AttentionResolveInput) => {
+      const current = attentionItems.find((entry) => entry.id === input.id);
+      if (current === undefined) throw new Error("attention item not found");
+      const reopening = input.status === "open";
+      const item: AttentionItem = {
+        ...current,
+        status: input.status,
+        selectedOption: reopening ? null : input.selectedOption ?? null,
+        resolutionNote: reopening ? null : input.resolutionNote ?? null,
+        resolvedAt: reopening ? null : "2026-11-30T12:00:00.000Z",
+      };
+      attentionItems = attentionItems.map((entry) => (entry.id === item.id ? item : entry));
+      return { item, summary: attentionSummary() };
+    }),
+    attention_clear_resolved: vi.fn(() => {
+      const removed = attentionItems.filter((entry) => entry.status !== "open").length;
+      attentionItems = attentionItems.filter((entry) => entry.status === "open");
+      return { removed, summary: attentionSummary() };
+    }),
   } as Record<string, ReturnType<typeof vi.fn> & ((input: never) => unknown)>;
   const track = Object.fromEntries(
     Object.entries(rpc).map(([method, handler]) => [
@@ -233,7 +343,7 @@ function createBackend(options: {
       }),
     ]),
   );
-  return { rpc, tracked: track, calls, state: () => ({ locale, guardConfig, events, overrides, activeTemplateId, records }) };
+  return { rpc, tracked: track, calls, state: () => ({ locale, guardConfig, events, overrides, activeTemplateId, records, attentionItems }) };
 }
 
 type Backend = ReturnType<typeof createBackend>;
@@ -730,5 +840,158 @@ describe("Capacity & Guard", () => {
     const card = within(panel).getByTestId("pool-standalone");
     expect(within(card).getByText("Standalone")).toBeInTheDocument();
     expect(within(card).getByText(/works without account-pool-balanced/)).toBeInTheDocument();
+  });
+});
+
+describe("Attention & Decisions inbox", () => {
+  it("shows the header badge, the KPI and the open decision with scope, task, evidence and options", async () => {
+    const view = await mount(createBackend());
+    expect(view.getByTestId("attention-badge")).toHaveTextContent("2 pending");
+    expect(view.getByRole("tab", { selected: true })).toHaveTextContent("Overview (2)");
+    const kpi = view.getByText("Pending attention").parentElement as HTMLElement;
+    expect(kpi).toHaveTextContent("1 decision · 1 finding");
+    const decision = await view.findByTestId("attention-item-att-1");
+    expect(decision).toHaveTextContent("Pick the cache strategy");
+    expect(decision).toHaveTextContent("ECO-1262");
+    expect(decision).toHaveTextContent("catalog");
+    expect(decision).toHaveTextContent("×2");
+    expect(decision).toHaveTextContent("docs/defesas/cache.md#L12");
+    expect(within(decision).getByTestId("attention-blocks-scope")).toHaveTextContent("checkout cache rollout");
+    expect(within(decision).getByText("Recommended")).toBeInTheDocument();
+    expect(within(decision).getByTestId("attention-option-att-1-a")).toHaveAttribute("aria-pressed", "true");
+    expect(within(decision).getByTestId("attention-option-att-1-b")).toHaveAttribute("aria-pressed", "false");
+    expect(view.getByTestId("attention-parallel-note")).toHaveTextContent("Parallel work continues");
+    expect(view.queryByTestId("attention-crew")).toBeNull();
+  });
+
+  it("hides the badge and shows the clean state when nothing is pending", async () => {
+    const view = await mount(createBackend({ attentionItems: [] }));
+    expect(view.queryByTestId("attention-badge")).toBeNull();
+    expect(view.getByRole("tab", { selected: true }).textContent).toBe("Overview");
+    expect(await view.findByText("No open items needing your attention.")).toBeInTheDocument();
+    expect(view.getByText("All clear")).toBeInTheDocument();
+    expect(view.queryByTestId("attention-parallel-note")).toBeNull();
+  });
+
+  it("resolves with the selected option and note, then updates the counters", async () => {
+    const backend = createBackend();
+    const view = await mount(backend);
+    const decision = await view.findByTestId("attention-item-att-1");
+    fireEvent.click(within(decision).getByTestId("attention-option-att-1-b"));
+    expect(within(decision).getByTestId("attention-option-att-1-b")).toHaveAttribute("aria-pressed", "true");
+    fireEvent.change(within(decision).getByLabelText(/Resolution note/), { target: { value: "Measure first" } });
+    fireEvent.click(within(decision).getByRole("button", { name: /^Resolve/ }));
+    await waitFor(() => expect(view.getByTestId("attention-badge")).toHaveTextContent("1 pending"));
+    expect(backend.calls.filter((call) => call.method === "attention_resolve")).toEqual([
+      { method: "attention_resolve", input: { id: "att-1", status: "resolved", selectedOption: "b", resolutionNote: "Measure first" } },
+    ]);
+    expect(view.queryByTestId("attention-item-att-1")).toBeNull();
+    fireEvent.click(view.getByTestId("attention-filter-resolved"));
+    const closed = view.getByTestId("attention-item-att-1");
+    expect(closed).toHaveTextContent("Selected option");
+    expect(closed).toHaveTextContent("(b) No cache until measured");
+    expect(closed).toHaveTextContent("Measure first");
+  });
+
+  it("preselects the recommended option when the user does not click another", async () => {
+    const backend = createBackend();
+    const view = await mount(backend);
+    const decision = await view.findByTestId("attention-item-att-1");
+    fireEvent.click(within(decision).getByRole("button", { name: /^Resolve/ }));
+    await waitFor(() => expect(backend.calls.some((call) => call.method === "attention_resolve")).toBe(true));
+    expect(backend.calls.find((call) => call.method === "attention_resolve")?.input).toEqual({ id: "att-1", status: "resolved", selectedOption: "a" });
+  });
+
+  it("dismisses, reopens and clears resolved items", async () => {
+    const backend = createBackend();
+    const view = await mount(backend);
+    const finding = await view.findByTestId("attention-item-att-2");
+    expect(view.getByRole("button", { name: "Clear resolved" })).toHaveAttribute("disabled");
+    fireEvent.click(within(finding).getByRole("button", { name: /^Dismiss/ }));
+    await waitFor(() => expect(view.queryByTestId("attention-item-att-2")).toBeNull());
+    expect(backend.calls.find((call) => call.method === "attention_resolve")?.input).toEqual({ id: "att-2", status: "dismissed" });
+    fireEvent.click(view.getByTestId("attention-filter-dismissed"));
+    fireEvent.click(within(view.getByTestId("attention-item-att-2")).getByRole("button", { name: /^Reopen/ }));
+    await waitFor(() => expect(view.queryByTestId("attention-item-att-2")).toBeNull());
+    expect(backend.calls.filter((call) => call.method === "attention_resolve")[1]?.input).toEqual({ id: "att-2", status: "open" });
+    fireEvent.click(view.getByTestId("attention-filter-open"));
+    fireEvent.click(within(await view.findByTestId("attention-item-att-2")).getByRole("button", { name: /^Dismiss/ }));
+    await waitFor(() => expect(view.queryByTestId("attention-item-att-2")).toBeNull());
+    const clear = view.getByRole("button", { name: "Clear resolved" });
+    expect(clear).not.toHaveAttribute("disabled");
+    fireEvent.click(clear);
+    await waitFor(() => expect(backend.calls.some((call) => call.method === "attention_clear_resolved")).toBe(true));
+    await waitFor(() => expect(backend.state().attentionItems.map((item) => item.id)).toEqual(["att-1"]));
+    await waitFor(() => expect(view.getByRole("button", { name: "Clear resolved" })).toHaveAttribute("disabled"));
+  });
+
+  it("adds an item through the native dialog with parsed options", async () => {
+    const backend = createBackend({ attentionItems: [] });
+    const view = await mount(backend);
+    fireEvent.click(view.getByRole("button", { name: "Add item" }));
+    const dialog = await view.findByRole("dialog");
+    expect(dialog.tagName).toBe("DIALOG");
+    fireEvent.change(within(dialog).getByLabelText("Title"), { target: { value: "Choose the queue" } });
+    fireEvent.change(within(dialog).getByLabelText("Task"), { target: { value: "ECO-9" } });
+    fireEvent.change(within(dialog).getByLabelText("Waiting scope"), { target: { value: "queue migration" } });
+    fireEvent.change(within(dialog).getByLabelText("Options"), { target: { value: "a*:First\nb:Second" } });
+    fireEvent.click(within(dialog).getByRole("button", { name: "Save" }));
+    await waitFor(() => expect(backend.calls.some((call) => call.method === "attention_add")).toBe(true));
+    expect(backend.calls.find((call) => call.method === "attention_add")?.input).toEqual({
+      kind: "decision",
+      severity: "medium",
+      title: "Choose the queue",
+      source: "ui",
+      taskKey: "ECO-9",
+      blocksScope: "queue migration",
+      options: [{ key: "a", label: "First", recommended: true }, { key: "b", label: "Second" }],
+    });
+    expect(await view.findByText("Choose the queue")).toBeInTheDocument();
+    await waitFor(() => expect(view.queryByRole("dialog")).toBeNull());
+  });
+
+  it("renders the read-only crew mirror without mutation buttons", async () => {
+    const view = await mount(createBackend({ attentionItems: [], crewItems: crewFixture() }));
+    const section = await view.findByTestId("attention-crew");
+    expect(section).toHaveTextContent("Crew mirrored (read-only)");
+    expect(section).toHaveTextContent("Crew question");
+    expect(section).toHaveTextContent("Crew escalated");
+    expect(section).toHaveTextContent("reviewer@store");
+    expect(section).toHaveTextContent("Which branch to review?");
+    expect(within(section).queryAllByRole("button")).toHaveLength(0);
+    expect(view.getByTestId("attention-badge")).toHaveTextContent("2 pending");
+  });
+
+  it("is fully translated in Portuguese", async () => {
+    const view = await mount(createBackend({ locale: "pt", crewItems: crewFixture() }));
+    expect(view.getByTestId("attention-badge")).toHaveTextContent("4 pendentes");
+    expect(view.getByRole("tab", { selected: true })).toHaveTextContent("Resumo (4)");
+    const decision = await view.findByTestId("attention-item-att-1");
+    expect(decision).toHaveTextContent("Decisão");
+    expect(decision).toHaveTextContent("Recomendada");
+    expect(decision).toHaveTextContent("Em espera");
+    expect(within(decision).getByRole("button", { name: /^Resolver/ })).toBeInTheDocument();
+    expect(within(decision).getByRole("button", { name: /^Dispensar/ })).toBeInTheDocument();
+    expect(view.getByText("Atenção pendente")).toBeInTheDocument();
+    expect(view.getByTestId("attention-parallel-note")).toHaveTextContent("continuam a trabalhar");
+    expect(view.getByTestId("attention-crew")).toHaveTextContent("só de leitura");
+    expect(view.getByRole("button", { name: "Limpar resolvidos" })).toBeInTheDocument();
+    expect(view.getByRole("button", { name: "Novo registo" })).toBeInTheDocument();
+    for (const english of ["Recommended", "Resolve", "Dismiss", "Waiting scope", "Pending attention", "Clear resolved", "Add item"]) {
+      expect(view.queryByText(english)).toBeNull();
+    }
+  });
+
+  it("shows a localized error with Retry when attention_list fails and keeps other tabs working", async () => {
+    const backend = createBackend();
+    backend.rpc.attention_list.mockRejectedValueOnce(new Error("Attention RPC failed"));
+    const view = await mount(backend);
+    const error = await view.findByTestId("attention-error");
+    expect(error).toHaveTextContent("Could not load attention items.");
+    expect(error).toHaveTextContent("Attention RPC failed");
+    expect(view.getByText("Blocked destructive command")).toBeInTheDocument();
+    fireEvent.click(within(error).getByRole("button", { name: "Retry" }));
+    expect(await view.findByTestId("attention-item-att-1")).toBeInTheDocument();
+    expect(view.queryByTestId("attention-error")).toBeNull();
   });
 });
