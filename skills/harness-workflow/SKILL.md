@@ -16,3 +16,15 @@ description: Run the nine-phase Elefante–Peixe engineering workflow in BB.
 9. Retro. Pick one measurable workflow improvement.
 
 The Elefante coordinates, reviews or integrates. The Peixe implements one bounded change. Use `bb harness status` and `bb harness doctor` to inspect the installation, `bb harness triage` for a recommendation, `bb harness plan validate` and `bb harness plan assign` for waves, `bb harness templates` to inspect teams, and `bb harness guard check` for a command dry run.
+
+## Side findings and the Attention inbox
+
+Anything you notice outside the current focus follows the `side-findings` skill: fix in-scope blockers now, note cosmetic issues, record real out-of-scope bugs as durable BB Tasks, and escalate structural or product decisions without stopping independent work. Applying it never changes a wave's `ownedPaths`.
+
+| Command | Result |
+| --- | --- |
+| `bb harness attention list` | Open findings and decisions, including the read-only `crew` `needsYou` mirror |
+| `bb harness attention add` | Raise a finding or a decision with severity, evidence, options and a `--dedupe` key |
+| `bb harness attention resolve <id> --option a` | Answer a decision or close a finding |
+
+Delegation is always visible. Start background or parallel work with `bb thread spawn --parent-self` (or `bb crew`) so each task is a child thread in the BB sidebar. Never hide it in provider subagents, and enable `Disable provider subagents` on the Claude Code and Codex providers.

@@ -13,6 +13,7 @@ const skillNames = [
   "harness-workflow", "firstmate-intake", "before-building", "plan-wave",
   "dispatch-wave", "tdd", "cross-review", "risky-changes", "goal-loop",
   "designs", "global-agent-guardrails", "retro", "systematic-debugging", "occams-razor",
+  "side-findings",
 ];
 
 describe("zero-leak gate", () => {
@@ -97,6 +98,9 @@ describe("portable distribution", () => {
       category: "tasks-and-workflows",
       secondaryCategories: ["agents-and-providers", "code-and-reviews", "security"],
     });
+    expect(pkg.version).toBe("0.2.0");
+    expect(pkg.description).toContain("15 curated MIT skills");
+    expect(pkg.bb.description).toContain("Attention & Decisions inbox");
     expect(manifest.schemaVersion).toBe(2);
     expect(manifest.name).toMatch(/^[a-z0-9-]+$/);
     expect(manifest.displayName.trim()).not.toBe("");
@@ -107,11 +111,11 @@ describe("portable distribution", () => {
       id: "harness-workflow", displayName: pkg.bb.name, description: pkg.bb.description,
       icon: { url: "./assets/icon.svg" }, tags: ["workflow", "multi-agent", "guardrails", "tdd", "cross-review"],
       author: { name: "BB Harness Workflow Contributors" },
-      source: { git: { url: pkg.repository.url, range: "^0.1.0" } },
+      source: { git: { url: pkg.repository.url, range: "^0.2.0" } },
       category: "tasks-and-workflows",
       secondaryCategories: ["agents-and-providers", "code-and-reviews", "security"],
       screenshots: [],
-      publishedAt: "2026-11-30T00:00:00Z", updatedAt: "2026-11-30T14:00:00Z",
+      publishedAt: "2026-11-30T00:00:00Z", updatedAt: "2026-11-30T15:30:00Z",
     }]);
 
     // Official bb-community PLUGIN_OVERVIEW.md rules: <= 4000 chars, no tables, no raw HTML, only https:// links.
@@ -121,6 +125,25 @@ describe("portable distribution", () => {
     expect(overview).not.toMatch(/<[a-z][^>]*>/i);
     for (const match of overview.matchAll(/\[[^\]]+\]\(([^)]+)\)/g)) {
       expect(match[1]).toMatch(/^https:\/\//);
+    }
+  });
+
+  it("documents the Attention inbox, 18 RPC methods and 15 skills in the crawler overview", async () => {
+    const overview = await read("PLUGIN_OVERVIEW.md");
+    expect(overview).toContain("18 typed RPC methods");
+    expect(overview).toContain("Attention & Decisions inbox");
+    expect(overview).toContain("15 curated MIT skills");
+    expect(overview).toContain("side-findings");
+  });
+
+  it("makes side-findings actionable with the attention inbox and visible delegation", async () => {
+    const skill = await read("skills/side-findings/SKILL.md");
+    expect(skill).toContain("bb harness attention");
+    expect(skill).toContain("bb thread spawn --parent-self");
+    expect(skill).toContain("Disable provider subagents");
+    expect(skill).toContain("--dedupe");
+    for (const other of ["harness-workflow", "dispatch-wave", "cross-review"]) {
+      expect(await read(`skills/${other}/SKILL.md`)).toContain("side-findings");
     }
   });
 

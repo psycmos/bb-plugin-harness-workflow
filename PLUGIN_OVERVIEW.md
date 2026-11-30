@@ -4,12 +4,19 @@ Harness Workflow is a standalone, zero-fork, bilingual (**EN + PT**) multi-agent
 
 ## Release surfaces
 
-- **1 sidebar panel (`navPanel`):** Overview, Team & Templates (with bilingual role guide modals), Shadow Decider, and full-height Capacity & Guard.
-- **14 typed RPC methods:** Zod-validated access to status, locale, team templates, wave planning, shadow triage, and guard rules.
-- **1 CLI command (`bb harness`):** `status`, `triage`, `plan validate`, `plan assign`, `templates`, `guard status|mode|check`, `skills list`, and `doctor`.
+- **1 sidebar panel (`navPanel`):** Overview (with the Attention & Decisions inbox), Team & Templates (with bilingual role guide modals), Shadow Decider, and full-height Capacity & Guard.
+- **18 typed RPC methods:** Zod-validated access to status, locale, team templates, wave planning, shadow triage, guard rules, and the attention inbox.
+- **1 CLI command (`bb harness`):** `status`, `triage`, `plan validate`, `plan assign`, `templates`, `guard status|mode|check`, `attention list|add|resolve`, `skills list`, and `doctor`.
 - **1 declarative setting:** default interface language (`defaultLocale`, `en` or `pt`).
 - **1 realtime channel:** `harness-changed` for live view refreshes across open panels.
-- **14 curated MIT skills:** portable workflow guidance from intake and wave planning to TDD, cross-lab review, guardrails, and retrospective.
+- **15 curated MIT skills:** portable workflow guidance from intake and wave planning to TDD, cross-lab review, guardrails, retrospective, and `side-findings`.
+
+## Attention & Decisions inbox
+
+- Findings and decisions that appear outside the current task are raised as visible items with severity, evidence, options and a dedupe key, instead of dying in a chat paragraph.
+- A decision holds only the unit that depends on it. Independent work keeps running, and the owner answers with one click or `bb harness attention resolve`.
+- Items waiting on you in an installed `crew` appear in the same inbox through a read-only mirror. Harness Workflow never changes crew state.
+- The `side-findings` skill recommends `bb thread spawn --parent-self` for delegation, so every background task is a visible child thread. Enable `Disable provider subagents` on the Claude Code and Codex providers.
 
 ## Security and data
 
