@@ -94,11 +94,14 @@ describe("portable distribution", () => {
   it("includes the requested version 2 marketplace listing and bbMarketplace metadata", async () => {
     const manifest = await readJson("marketplace.json");
     const pkg = await readJson("package.json");
+    const lock = await readJson("package-lock.json");
     expect(pkg.bbMarketplace).toStrictEqual({
       category: "tasks-and-workflows",
       secondaryCategories: ["agents-and-providers", "code-and-reviews", "security"],
     });
-    expect(pkg.version).toBe("0.3.1");
+    expect(pkg.version).toBe("0.3.2");
+    expect(lock.version).toBe(pkg.version);
+    expect(lock.packages[""].version).toBe(pkg.version);
     expect(pkg.description).toContain("15 curated MIT skills");
     expect(pkg.description).toContain("Context Watchdog, Unified Dispatch (bb harness dispatch), Compliance Auditor, 6 Guard Rule Packs");
     expect(Date.parse(manifest.plugins[0].updatedAt)).toBeGreaterThan(Date.parse(manifest.plugins[0].publishedAt));
@@ -113,7 +116,7 @@ describe("portable distribution", () => {
       id: "harness-workflow", displayName: pkg.bb.name, description: pkg.bb.description,
       icon: { url: "./assets/icon.svg" }, tags: ["workflow", "multi-agent", "guardrails", "tdd", "cross-review"],
       author: { name: "BB Harness Workflow Contributors" },
-      source: { git: { url: pkg.repository.url, range: "^0.3.1" } },
+      source: { git: { url: pkg.repository.url, range: "^0.3.2" } },
       category: "tasks-and-workflows",
       secondaryCategories: ["agents-and-providers", "code-and-reviews", "security"],
       screenshots: [],

@@ -3,6 +3,7 @@ import { join } from "node:path";
 import {
   assignWave,
   normalizeExcludedProviders,
+  tierSchema,
   triageRequest,
   validatePlanContract,
   type PlanContract,
@@ -13,6 +14,7 @@ import {
   type DispatchManifestInput,
   type DispatchReceiptPayload,
   type DispatchReceiptUnitPayload,
+  type DispatchTriageRecord,
   type DispatchUnit,
   type PrepareDispatchDeps,
   type PrepareDispatchResult,
@@ -158,6 +160,7 @@ export function computeDispatchReceiptHash(payload: DispatchReceiptPayload): str
       verifyCmd: unit.verifyCmd,
       workspaceMode: unit.workspaceMode,
       workspaceTarget: unit.workspaceTarget,
+      projectId: unit.projectId,
       provider: unit.provider,
       model: unit.model,
       lab: unit.lab,
@@ -229,10 +232,26 @@ export function prepareDispatch(
     warnings.push(contextDecision.reason.en);
   }
 
-  const triage = triageRequest(manifest.request, {
+  const codeUnits = manifest.units.filter((unit) => unit.kind === "code");
+  const hasCodeUnit = codeUnits.length > 0;
+  let triage: DispatchTriageRecord = triageRequest(manifest.request, {
     now: deps.now,
     customVetoKeywords: deps.customVetoKeywords,
   });
+  if (hasCodeUnit && (triage.variant === "read_only" || triage.flags.readOnly)) {
+    const tiers = tierSchema.options;
+    const maxCodeTier = tiers.reduce((highest, tier) =>
+      codeUnits.some((unit) => unit.tier === tier) ? tier : highest,
+    );
+    triage = {
+      ...triage,
+      flags: { ...triage.flags, readOnly: false },
+      tier: tiers.indexOf(triage.tier) > tiers.indexOf(maxCodeTier) ? triage.tier : maxCodeTier,
+      variant: triage.variant === "read_only"
+        ? (codeUnits.length === 1 && maxCodeTier === "T1" ? "fast_path" : "wave")
+        : triage.variant,
+    };
+  }
   if (triage.variant === "suspended" && !manifest.approvedByOwner) {
     return {
       ready: false,
@@ -247,7 +266,6 @@ export function prepareDispatch(
   }
 
   const taskKey = manifest.taskKey?.trim() || null;
-  const hasCodeUnit = manifest.units.some((unit) => unit.kind === "code");
   const requiresTaskKey = hasCodeUnit || manifest.mode !== "readonly-artifact";
   if (requiresTaskKey && !taskKey) {
     return {
@@ -262,9 +280,8 @@ export function prepareDispatch(
     };
   }
 
-  const codeUnits = manifest.units.filter((unit) => unit.kind === "code");
   let validation: ValidationResult | null = null;
-  if (codeUnits.length > 0) {
+  if (hasCodeUnit) {
     const codePlan: PlanContract = {
       version: 1,
       taskKey: taskKey ?? "UNTRACKED",
@@ -343,6 +360,8 @@ export function prepareDispatch(
       throw new Error(`Missing model assignment for unit ${unit.id}`);
     }
     const workspace = resolveUnitWorkspace(unit, manifest.baseBranch);
+    const defaultProjectId = workspace.mode === "personal-workspace" ? undefined : manifest.projectId;
+    const projectId = unit.projectId ?? defaultProjectId;
     const skills = resolveUnitSkills(unit, deps.pluginDir);
     const requiresBlindReview = unit.kind === "code";
     const receiptUnit: DispatchReceiptUnitPayload = {
@@ -355,6 +374,7 @@ export function prepareDispatch(
       verifyCmd: unit.verifyCmd,
       workspaceMode: workspace.mode,
       workspaceTarget: workspace.target,
+      ...(projectId !== defaultProjectId ? { projectId } : {}),
       provider: assignment.author.provider,
       model: assignment.author.model,
       lab: assignment.author.lab,
@@ -362,7 +382,7 @@ export function prepareDispatch(
       requiresBlindReview,
       skillNames: skills.skillNames,
     };
-    return { unit, assignment, workspace, skills, requiresBlindReview, receiptUnit };
+    return { unit, assignment, workspace, projectId, skills, requiresBlindReview, receiptUnit };
   });
 
   const receiptHash = computeDispatchReceiptHash({
@@ -382,7 +402,7 @@ export function prepareDispatch(
   const receiptId = `dsp-${receiptHash.slice(0, 12)}`;
 
   const units: PreparedDispatchUnit[] = staged.map(({
-    unit, assignment, workspace, skills, requiresBlindReview,
+    unit, assignment, workspace, projectId, skills, requiresBlindReview,
   }) => {
     const promptFilePath = unit.promptFile?.trim()
       || (deps.promptDir ? join(deps.promptDir, `${receiptId}-${unit.id}.md`) : `${receiptId}-${unit.id}.md`);
@@ -403,7 +423,7 @@ export function prepareDispatch(
       reasoningLevel: assignment.author.reasoning,
       workspace,
       kind: unit.kind,
-      projectId: manifest.projectId ?? null,
+      projectId,
       promptFilePath,
       parentThreadId: deps.parentThreadId,
     });

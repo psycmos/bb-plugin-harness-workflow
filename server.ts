@@ -11,7 +11,7 @@ import { YAMLParseError } from "yaml";
 import { harnessCliCommands, MAX_PLAN_SIZE, runHarnessCli } from "./src/cli";
 import { getMessages } from "./src/i18n";
 import { localizeIntegrationDetail } from "./src/i18n/pt";
-import { probeOptionalIntegrations, type BbRuntimeProbe } from "./src/adapters";
+import { probeOptionalIntegrations, type BbRuntimeProbe, type DiscoveredProviderModel } from "./src/adapters";
 import {
   AttentionItemSchema, AttentionKindSchema, AttentionOptionSchema, AttentionSeveritySchema,
   AttentionStatusSchema, AttentionSummarySchema, CrewAttentionItemSchema, resolveAttentionItem, summarizeAttention,
@@ -46,7 +46,7 @@ import {
 
 import {
   DispatchBlockedReasonSchema, DispatchManifestSchema, DispatchModeSchema, DispatchUnitKindSchema,
-  DispatchWorkspaceModeSchema, prepareDispatch, type PrepareDispatchReady,
+  DispatchTriageRecordSchema, DispatchWorkspaceModeSchema, prepareDispatch, type PrepareDispatchReady,
 } from "./src/dispatch";
 
 const integrationSchema = z.object({
@@ -163,7 +163,7 @@ const preparedDispatchSchema = z.discriminatedUnion("ready", [
     ready: z.literal(false),
     blockedBy: DispatchBlockedReasonSchema,
     reason: z.string(),
-    triage: triageRecordSchema.nullable(),
+    triage: DispatchTriageRecordSchema.nullable(),
   }),
   z.object({
     ...preparedFields,
@@ -175,7 +175,7 @@ const preparedDispatchSchema = z.discriminatedUnion("ready", [
     operationKind: ContextOperationKindSchema,
     taskKey: z.string().nullable(),
     profile: profileIdSchema,
-    triage: triageRecordSchema,
+    triage: DispatchTriageRecordSchema,
     lotReview: waveAssignmentResultSchema.shape.lotReview,
     units: z.array(z.object({
       id: z.string(), title: z.string(), kind: DispatchUnitKindSchema, tier: tierSchema,
@@ -590,7 +590,17 @@ export function createBbRuntimeProbe(bb: BbPluginApi): BbRuntimeProbe {
             }
           }),
         );
-        return [...models, ...byProvider.flat()];
+        const unique = new Map<string, DiscoveredProviderModel>();
+        for (const model of [...models, ...byProvider.flat()]) {
+          if (!unique.has(model.id)) unique.set(model.id, model);
+        }
+        return [...unique.values()].filter(({ provider, model }) => {
+          if (!provider.startsWith("acp-")) return true;
+          const [prefix, ...nestedModel] = model.split("/");
+          if (nestedModel.length < 2 || !provider.endsWith(`-${prefix}`)) return true;
+          // Keep the advertised route when discovery provides no shorter equivalent.
+          return !unique.has(`${provider}/${nestedModel.join("/")}`);
+        });
       } catch {
         return [];
       }

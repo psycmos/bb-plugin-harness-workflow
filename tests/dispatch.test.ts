@@ -66,6 +66,15 @@ describe("dispatch schemas", () => {
     });
     expect(dup.success).toBe(false);
   });
+
+  it("validates unit project IDs like manifest project IDs", () => {
+    const unit = { id: "audit", title: "Audit", prompt: "Check the docs" };
+    const parse = (projectId: string) => DispatchUnitInputSchema.safeParse({ ...unit, projectId });
+    expect(parse(" personal-demo ").data?.projectId).toBe("personal-demo");
+    for (const invalid of ["", "-option", "sample\nproject", "a".repeat(81)]) {
+      expect(parse(invalid).success).toBe(false);
+    }
+  });
 });
 
 describe("resolveUnitWorkspace", () => {
@@ -215,6 +224,52 @@ describe("computeDispatchReceiptHash", () => {
 
 describe("prepareDispatch", () => {
   const now = new Date("2026-06-01T12:00:00.000Z");
+
+  it("honors explicit project overrides for both worktrees and personal workspaces", () => {
+    const manifest = {
+      taskKey: "EX-51",
+      request: "Implement the parser and check the docs",
+      projectId: "git-demo",
+      units: [
+        { id: "parser", title: "Parser", ownedPaths: ["src/parser.ts"], prompt: "Build parser" },
+        { id: "audit", title: "Audit", kind: "readonly" as const, prompt: "Check the docs" },
+      ],
+    };
+    const deps = { pluginDir, models: DEFAULT_MODELS, now };
+    const defaultProjects = prepareDispatch(manifest, deps);
+    const overrides = prepareDispatch({
+      ...manifest,
+      units: [
+        { ...manifest.units[0], projectId: " other-git-demo " },
+        { ...manifest.units[1], projectId: " personal-demo " },
+      ],
+    }, deps);
+    expect(defaultProjects.ready).toBe(true);
+    expect(overrides.ready).toBe(true);
+    if (!defaultProjects.ready || !overrides.ready) return;
+    expect(overrides.units.map(({ spawnArgs }) => spawnArgs[spawnArgs.indexOf("--project") + 1]))
+      .toEqual(["other-git-demo", "personal-demo"]);
+    expect(overrides.receiptHash).not.toBe(defaultProjects.receiptHash);
+  });
+
+  it.each([
+    { codeTiers: ["T1"] as const, variant: "fast_path", tier: "T1" },
+    { codeTiers: ["T1", "T1"] as const, variant: "wave", tier: "T1" },
+    { codeTiers: ["T2"] as const, variant: "wave", tier: "T2" },
+    { codeTiers: ["T3", "T2"] as const, variant: "wave", tier: "T3" },
+  ])("triages a read-only audit with code units $codeTiers as $variant at $tier", ({ codeTiers, variant, tier }) => {
+    const result = prepareDispatch({
+      taskKey: "EX-52",
+      request: "Read-only audit of the docs alongside parser work",
+      units: [
+        ...codeTiers.map((tier, index) => ({
+          id: `parser-${index}`, title: "Parser", tier, ownedPaths: [`src/parser-${index}.ts`], prompt: "Build parser",
+        })),
+        { id: "audit", title: "Audit", kind: "readonly", tier: "T3", prompt: "Check the docs" },
+      ],
+    }, { pluginDir, models: DEFAULT_MODELS, now });
+    expect(result).toMatchObject({ ready: true, triage: { variant, tier, flags: { readOnly: false } } });
+  });
 
   it("blocks when contextCheck returns block and forwards operationKind and overrideReason", () => {
     const contextCheck = vi.fn(() => ({
@@ -415,12 +470,14 @@ describe("prepareDispatch", () => {
       expect(unit.reviewers.every((r) => r.lab !== "anthropic")).toBe(true);
       expect(unit.promptText).toContain(result.receiptId);
       expect(unit.promptText).toContain(result.receiptHash);
-      expect(unit.spawnArgs).toContain("--project");
-      expect(unit.spawnArgs).toContain("project-demo");
     }
     expect(result.lotReview.reviewers.every((r) => r.lab !== "anthropic")).toBe(true);
 
     const [uiUnit, bugUnit, auditUnit] = result.units;
+    for (const codeUnit of [uiUnit, bugUnit]) {
+      expect(codeUnit.spawnArgs).toContain("--project");
+      expect(codeUnit.spawnArgs[codeUnit.spawnArgs.indexOf("--project") + 1]).toBe("project-demo");
+    }
     expect(uiUnit.requiresBlindReview).toBe(true);
     expect(uiUnit.workspace.mode).toBe("new-worktree");
     expect(uiUnit.skills.skillNames).toEqual(["side-findings", "tdd", "global-agent-guardrails", "designs"]);
@@ -440,6 +497,7 @@ describe("prepareDispatch", () => {
     expect(auditUnit.workspace.mode).toBe("personal-workspace");
     expect(auditUnit.spawnArgs).toContain("--new-environment");
     expect(auditUnit.spawnArgs).toContain("personal");
+    expect(auditUnit.spawnArgs).not.toContain("--project");
     expect(auditUnit.spawnArgs).not.toContain("--permission-mode");
   });
 });
