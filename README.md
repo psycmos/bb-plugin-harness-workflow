@@ -42,9 +42,11 @@ The 15th skill, `side-findings`, decides in seconds what to do with anything not
 
 ```sh
 bb harness attention list
-bb harness attention add --kind decision --severity high --task <KEY> --title "<question>" --scope "<area>" --blocks "Only <unit> waits; independent work continues" --option "a*:Recommended" --option "b:Alternative" --dedupe "<stable-key>"
+bb harness attention add --kind decision --severity high --task <KEY> --title "<question>" --scope "<area>" --blocks "Only <unit> waits; independent work continues" --option "a*:Recommended" --option "b:Alternative" --dedupe "<stable-key>" --reply-self
 bb harness attention resolve <id> --option a
 ```
+
+Use `--reply-self` from the waiting BB thread, or set a destination with `--reply-thread thread-lead-01` or the inbox's **Reply thread ID** field. Resolving saves the answer and sends it to the designated thread. The inbox and CLI show the delivery result.
 
 Items that need you in an installed `crew` (`needsYou`) appear in the same inbox through a read-only mirror. For visible delegation, enable `Disable provider subagents` on the Claude Code and Codex providers and run Unified Dispatch from a parent BB thread.
 

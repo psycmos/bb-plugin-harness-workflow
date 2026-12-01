@@ -15,7 +15,8 @@ import { probeOptionalIntegrations, type BbRuntimeProbe, type DiscoveredProvider
 import {
   AttentionItemSchema, AttentionKindSchema, AttentionOptionSchema, AttentionSeveritySchema,
   AttentionStatusSchema, AttentionSummarySchema, CrewAttentionItemSchema, resolveAttentionItem, summarizeAttention,
-  sanitizeAttentionText, upsertAttentionItem, type AttentionItem, type CrewAttentionItem,
+  formatAttentionReplyMessage, ReplyThreadIdSchema, sanitizeAttentionReplyError, sanitizeAttentionText,
+  upsertAttentionItem, type AttentionItem, type CrewAttentionItem,
 } from "./src/attention";
 import {
   assignWave, catalogModelSchema, DEFAULT_MODELS, DEFAULT_ROLE_GUIDE, DEFAULT_TEAM_TEMPLATES,
@@ -368,6 +369,7 @@ export const rpcContract = defineRpcContract({
       blocksScope: z.string().trim().max(240).nullable().optional(),
       options: z.array(AttentionOptionSchema).max(6).optional(),
       dedupeKey: z.string().trim().max(120).nullable().optional(),
+      replyThreadId: ReplyThreadIdSchema.nullable().optional(),
       source: z.enum(["cli", "ui", "agent", "wave"]).optional(),
     }),
     output: z.object({ item: AttentionItemSchema, deduplicated: z.boolean(), summary: AttentionSummarySchema }),
@@ -622,14 +624,24 @@ function spawnBbThread(argv: string[]): Promise<string> {
   });
 }
 
+function tellBbThread(threadId: string, message: string): Promise<void> {
+  return new Promise((resolveDelivery, reject) => {
+    execFile(resolveBbCli(), ["thread", "tell", threadId, message], { timeout: 15_000 }, (error) => {
+      if (error) reject(new Error(error.killed ? "BB thread tell timed out." : "BB thread tell failed."));
+      else resolveDelivery();
+    });
+  });
+}
+
 export function createHarnessService({
   store, probe = { listPlugins: async () => [] }, defaultLocale = "en",
-  spawnThread = spawnBbThread, pluginDir = resolvePluginDir(),
+  spawnThread = spawnBbThread, tellThread = tellBbThread, pluginDir = resolvePluginDir(),
 }: {
   store: ReturnType<typeof createHarnessStore>;
   probe?: BbRuntimeProbe;
   defaultLocale?: z.infer<typeof localeSchema>;
   spawnThread?: (argv: string[]) => Promise<string | { stdout: string }>;
+  tellThread?: (threadId: string, message: string) => Promise<void>;
   pluginDir?: string;
 }) {
   // Queue read-modify-write operations shared by CLI and RPC. A failed write
@@ -1217,13 +1229,37 @@ export function createHarnessService({
       const resolution = rpcContract.attention_resolve.input.parse(input);
       const { id, selectedOption } = resolution;
       const { item, items } = await mutate(async () => {
-        const result = resolveAttentionItem(await store.getAttentionItems(), resolution);
-        if (!result.item) throw new Error(`No attention item with id ${id}`);
-        const { options } = result.item;
+        const existing = await store.getAttentionItems();
+        const result = resolveAttentionItem(existing, resolution);
+        const next = result.item;
+        if (!next) throw new Error(`No attention item with id ${id}`);
+        const { options, replyThreadId, status } = next;
         if (selectedOption != null && options.length && !options.some(({ key }) => key === selectedOption)) {
           throw new Error("Invalid selectedOption: choose one of the attention item's option keys.");
         }
-        return { item: result.item, items: await store.setAttentionItems(result.items) };
+        const shouldReply = status === "resolved"
+          || (status === "dismissed" && (next.selectedOption || next.resolutionNote?.trim()));
+        const previous = existing.find((item) => item.id === id);
+        if (replyThreadId && shouldReply && previous?.replyDeliveredAt
+          && previous.status === status && previous.selectedOption === next.selectedOption
+          && previous.resolutionNote === next.resolutionNote) {
+          return { item: previous, items: existing };
+        }
+
+        if (!replyThreadId || !shouldReply) {
+          return { item: next, items: await store.setAttentionItems(result.items) };
+        }
+
+        const saved = await store.setAttentionItems(result.items, id);
+        let item: AttentionItem;
+        try {
+          await tellThread(replyThreadId, formatAttentionReplyMessage(next));
+          item = { ...next, replyDeliveredAt: new Date().toISOString(), replyDeliveryError: null };
+        } catch (error) {
+          item = { ...next, replyDeliveryError: sanitizeAttentionReplyError(errorMessage(error)) };
+        }
+        const withDelivery = saved.map((entry) => entry.id === id ? item : entry);
+        return { item, items: await store.setAttentionItems(withDelivery, id) };
       });
       return { item, summary: summarizeAttention(items, await readCrewItems()) };
     },

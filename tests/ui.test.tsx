@@ -120,6 +120,9 @@ function attentionFixture(): AttentionItem[] {
       resolvedAt: null,
       selectedOption: null,
       resolutionNote: null,
+      replyThreadId: "thread-lead-01",
+      replyDeliveredAt: null,
+      replyDeliveryError: null,
     },
     {
       id: "att-2",
@@ -141,6 +144,9 @@ function attentionFixture(): AttentionItem[] {
       resolvedAt: null,
       selectedOption: null,
       resolutionNote: null,
+      replyThreadId: null,
+      replyDeliveredAt: null,
+      replyDeliveryError: null,
     },
   ];
 }
@@ -322,6 +328,9 @@ function createBackend(options: {
         resolvedAt: null,
         selectedOption: null,
         resolutionNote: null,
+        replyThreadId: input.replyThreadId ?? null,
+        replyDeliveredAt: null,
+        replyDeliveryError: null,
       };
       attentionItems = [item, ...attentionItems];
       return { item, deduplicated: false, summary: attentionSummary() };
@@ -336,6 +345,8 @@ function createBackend(options: {
         selectedOption: reopening ? null : input.selectedOption ?? null,
         resolutionNote: reopening ? null : input.resolutionNote ?? null,
         resolvedAt: reopening ? null : "2026-11-30T12:00:00.000Z",
+        replyDeliveredAt: input.status === "resolved" && current.replyThreadId ? "2026-11-30T12:00:00.000Z" : null,
+        replyDeliveryError: null,
       };
       attentionItems = attentionItems.map((entry) => (entry.id === item.id ? item : entry));
       return { item, summary: attentionSummary() };
@@ -890,6 +901,7 @@ describe("Attention & Decisions inbox", () => {
     const backend = createBackend();
     const view = await mount(backend);
     const decision = await view.findByTestId("attention-item-att-1");
+    expect(decision).toHaveTextContent("Replies to thread");
     fireEvent.click(within(decision).getByTestId("attention-option-att-1-b"));
     expect(within(decision).getByTestId("attention-option-att-1-b")).toHaveAttribute("aria-pressed", "true");
     fireEvent.change(within(decision).getByLabelText(/Resolution note/), { target: { value: "Measure first" } });
@@ -901,9 +913,24 @@ describe("Attention & Decisions inbox", () => {
     expect(view.queryByTestId("attention-item-att-1")).toBeNull();
     fireEvent.click(view.getByTestId("attention-filter-resolved"));
     const closed = view.getByTestId("attention-item-att-1");
+    expect(closed).toHaveTextContent("Reply sent");
     expect(closed).toHaveTextContent("Selected option");
     expect(closed).toHaveTextContent("(b) No cache until measured");
     expect(closed).toHaveTextContent("Measure first");
+  });
+
+  it.each([
+    ["en", "Reply failed", "all"], ["pt", "Falha ao enviar resposta", "all"],
+  ] as const)("shows a sanitized persisted delivery error in %s", async (locale, label, filter) => {
+    const [item] = attentionFixture();
+    const view = await mount(createBackend({ locale, attentionItems: [{
+      ...item, status: "resolved", replyDeliveryError: "Failed at /workspace/bin/bb TOKEN=sample-credential",
+    }] }));
+    fireEvent.click(view.getByTestId(`attention-filter-${filter}`));
+    const failed = await view.findByTestId("attention-item-att-1");
+    expect(failed).toHaveTextContent(label);
+    expect(failed).toHaveTextContent("Failed at [path] TOKEN=***");
+    expect(failed).not.toHaveTextContent(/sample-credential|workspace/);
   });
 
   it("preselects the recommended option when the user does not click another", async () => {
@@ -946,6 +973,7 @@ describe("Attention & Decisions inbox", () => {
     expect(dialog.tagName).toBe("DIALOG");
     fireEvent.change(within(dialog).getByLabelText("Title"), { target: { value: "Choose the queue" } });
     fireEvent.change(within(dialog).getByLabelText("Task"), { target: { value: "EX-9" } });
+    fireEvent.change(within(dialog).getByLabelText("Reply thread ID"), { target: { value: " thread-lead-01 " } });
     fireEvent.change(within(dialog).getByLabelText("Waiting scope"), { target: { value: "queue migration" } });
     fireEvent.change(within(dialog).getByLabelText("Options"), { target: { value: "a*:First\nb:Second" } });
     fireEvent.click(within(dialog).getByRole("button", { name: "Save" }));
@@ -956,6 +984,7 @@ describe("Attention & Decisions inbox", () => {
       title: "Choose the queue",
       source: "ui",
       taskKey: "EX-9",
+      replyThreadId: "thread-lead-01",
       blocksScope: "queue migration",
       options: [{ key: "a", label: "First", recommended: true }, { key: "b", label: "Second" }],
     });
@@ -982,6 +1011,7 @@ describe("Attention & Decisions inbox", () => {
     const decision = await view.findByTestId("attention-item-att-1");
     expect(decision).toHaveTextContent("Decisão");
     expect(decision).toHaveTextContent("Recomendada");
+    expect(decision).toHaveTextContent("Responde à thread");
     expect(decision).toHaveTextContent("Em espera");
     expect(within(decision).getByRole("button", { name: /^Resolver/ })).toBeInTheDocument();
     expect(within(decision).getByRole("button", { name: /^Dispensar/ })).toBeInTheDocument();

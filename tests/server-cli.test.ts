@@ -6,7 +6,7 @@ import plugin, { createBbRuntimeProbe, createHarnessService, rpcContract } from 
 import { runHarnessCli } from "../src/cli";
 import { DEFAULT_GUARD_CONFIG } from "../src/guard";
 import { DEFAULT_MODELS } from "../src/engine";
-import { createHarnessStore, HARNESS_CHANGED_CHANNEL, type KvLike } from "../src/server/storage";
+import { createHarnessStore, HARNESS_CHANGED_CHANNEL, KV_VALUE_LIMIT, type KvLike } from "../src/server/storage";
 
 vi.mock("node:child_process", async (importOriginal) => {
   const original = await importOriginal<typeof import("node:child_process")>();
@@ -89,6 +89,119 @@ it("serializes concurrent attention adds and deduplicates open items", async () 
   expect(await service.attention_add({ kind: "finding", title: "Recurring", dedupeKey: "shared" })).toMatchObject({
     item: { occurrences: 1 }, deduplicated: false, summary: { total: 3, open: 2 },
   });
+});
+
+it("persists a decision before telling the waiting thread and records delivery", async () => {
+  const store = createHarnessStore(memoryKv());
+  let itemsAtDelivery: Awaited<ReturnType<typeof store.getAttentionItems>> = [];
+  const tellThread = vi.fn(async () => { itemsAtDelivery = await store.getAttentionItems(); });
+  const service = createHarnessService({ store, tellThread });
+  const { item } = await service.attention_add({
+    kind: "decision", title: "Choose rollout", taskKey: "EX-1", replyThreadId: "thread-lead-01",
+    options: [{ key: "pilot", label: "Pilot rollout" }],
+  });
+  const resolution = { id: item.id, status: "resolved", selectedOption: "pilot", resolutionNote: "Start Monday" } as const;
+  const [{ item: resolved }, repeated] = await Promise.all([
+    service.attention_resolve(resolution), service.attention_resolve(resolution),
+  ]);
+  expect(tellThread).toHaveBeenCalledExactlyOnceWith(
+    "thread-lead-01", `Attention ${item.id} — Choose rollout (resolved)\nTask: EX-1\nOption: pilot — Pilot rollout\nNote: Start Monday`,
+  );
+  expect(itemsAtDelivery).toMatchObject([{ status: "resolved", replyDeliveredAt: null }]);
+  expect(resolved).toMatchObject({ replyDeliveredAt: expect.any(String), replyDeliveryError: null });
+  expect(repeated.item).toEqual(resolved);
+  expect((await service.attention_list(null)).items).toEqual([resolved]);
+  const reopened = await service.attention_resolve({ id: item.id, status: "open" });
+  expect(reopened.item).toMatchObject({ replyThreadId: "thread-lead-01", replyDeliveredAt: null, replyDeliveryError: null });
+});
+
+it("delivers a reply through the registered Attention RPC using literal CLI arguments", async () => {
+  const { bb, harness } = createFakePluginHost();
+  await plugin(bb);
+  try {
+    const { item } = rpcContract.attention_add.output.parse(await harness.callRpc("attention_add", {
+      kind: "decision", title: "Test shell punctuation", replyThreadId: "thread-lead-01",
+    }));
+    const exec = vi.mocked(execFile);
+    exec.mockImplementationOnce((_bin, _argv, _options, callback) => {
+      callback?.(null, "", "");
+      return {} as ReturnType<typeof execFile>;
+    });
+    const note = 'Keep `literal` and $(text) together';
+    const result = await harness.callRpc("attention_resolve", { id: item.id, status: "resolved", resolutionNote: note });
+    expect(result).toMatchObject({ item: { replyDeliveredAt: expect.any(String), replyDeliveryError: null } });
+    expect(exec).toHaveBeenLastCalledWith(expect.any(String), [
+      "thread", "tell", "thread-lead-01", `Attention ${item.id} — Test shell punctuation (resolved)\nNote: ${note}`,
+    ], { timeout: 15_000 }, expect.any(Function));
+  } finally {
+    await harness.lifecycle.dispose();
+  }
+});
+
+it("records a redacted delivery failure and only tells on dismissal with an answer", async () => {
+  const secret = "sample-credential";
+  const tellThread = vi.fn(async () => { throw new Error(`CLI at "/workspace alpha/bin/bb" failed\nTOKEN=${secret}`); });
+  const service = createHarnessService({ store: createHarnessStore(memoryKv()), tellThread });
+  const { item } = await service.attention_add({ kind: "decision", title: "Choose rollout", replyThreadId: "thread-lead-01" });
+  await service.attention_resolve({ id: item.id, status: "dismissed", resolutionNote: "  " });
+  expect(tellThread).not.toHaveBeenCalled();
+  const result = await service.attention_resolve({ id: item.id, status: "dismissed", resolutionNote: "Cancel the rollout" });
+  expect(tellThread).toHaveBeenCalledExactlyOnceWith("thread-lead-01", expect.stringContaining("Note: Cancel the rollout"));
+  expect(result.item).toMatchObject({
+    status: "dismissed", replyDeliveredAt: null, replyDeliveryError: "CLI at [path] failed TOKEN=***",
+  });
+  expect((await service.attention_list(null)).items).toEqual([result.item]);
+});
+
+it("keeps the active resolution and delivery result in a nearly full inbox", async () => {
+  const store = createHarnessStore(memoryKv());
+  const tellThread = vi.fn(async () => {});
+  const service = createHarnessService({ store, tellThread });
+  const { item } = await service.attention_add({ kind: "decision", title: "Choose rollout", replyThreadId: "thread-lead-01" });
+  const history = [item];
+  for (let index = 0; index < 199; index++) {
+    const filler = { ...item, id: `filler-${index}`, replyThreadId: null, detail: "a".repeat(1400) };
+    if (Buffer.byteLength(JSON.stringify([...history, filler])) > KV_VALUE_LIMIT) break;
+    history.push(filler);
+  }
+  expect(await store.setAttentionItems(history)).toEqual(history);
+
+  const { item: resolved } = await service.attention_resolve({
+    id: item.id, status: "resolved", resolutionNote: "é".repeat(1000),
+  });
+  expect(tellThread).toHaveBeenCalledOnce();
+  expect(resolved.replyDeliveredAt).toEqual(expect.any(String));
+  expect((await service.attention_list({ status: "resolved" })).items).toEqual([resolved]);
+});
+
+it("reports reply delivery in CLI text and accepts both explicit and current-thread routing", async () => {
+  const tellThread = vi.fn(async (_id: string, _message: string) => {});
+  const service = createHarnessService({ store: createHarnessStore(memoryKv()), tellThread });
+  const run = (args: string[]) => runHarnessCli(args, { service, threadId: "thread-context-01" });
+  const add = ["attention", "add", "--kind", "decision", "--title", "Choose rollout"];
+  const explicit = await run([...add, "--reply-thread", "thread-lead-01", "--json"]);
+  expect(explicit.exitCode).toBe(0);
+  const { item } = JSON.parse(explicit.stdout!);
+  expect(item.replyThreadId).toBe("thread-lead-01");
+  expect(await run(["attention", "resolve", item.id])).toMatchObject({
+    exitCode: 0, stdout: expect.stringContaining("Reply delivered to thread-lead-01"),
+  });
+  const self = await run([...add, "--reply-self", "--json"]);
+  expect(self.exitCode).toBe(0);
+  const { item: own } = JSON.parse(self.stdout!);
+  expect(own.replyThreadId).toBe("thread-context-01");
+  tellThread.mockRejectedValueOnce(new Error("Thread unavailable"));
+  expect(await run(["attention", "resolve", own.id])).toMatchObject({
+    exitCode: 0, stdout: expect.stringContaining("Reply delivery failed: Thread unavailable"),
+  });
+  vi.stubEnv("BB_THREAD_ID", "thread-env-01");
+  try {
+    const env = await runHarnessCli([...add, "--reply-self", "--json"], { service });
+    expect(env.exitCode).toBe(0);
+    expect(JSON.parse(env.stdout!).item.replyThreadId).toBe("thread-env-01");
+  } finally {
+    vi.unstubAllEnvs();
+  }
 });
 
 it("filters local attention items without changing the full summary and sorts by status, severity and update time", async () => {
@@ -1006,7 +1119,7 @@ it("accepts hybrid wave triage in the dispatch RPC output", async () => {
     units: [...dispatchManifest.units, { id: "audit", title: "Audit", kind: "readonly", prompt: "Check the docs" }],
   } });
   expect(rpcContract.dispatch_prepare.output.parse(prepared)).toMatchObject({
-    ready: true, triage: { variant: "wave", tier: "T2", flags: { readOnly: false } },
+    ready: true, triage: { variant: "wave_lot", tier: "T2", flags: { readOnly: false } },
   });
 });
 

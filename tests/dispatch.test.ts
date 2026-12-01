@@ -253,14 +253,14 @@ describe("prepareDispatch", () => {
   });
 
   it.each([
-    { codeTiers: ["T1"] as const, variant: "fast_path", tier: "T1" },
-    { codeTiers: ["T1", "T1"] as const, variant: "wave", tier: "T1" },
-    { codeTiers: ["T2"] as const, variant: "wave", tier: "T2" },
-    { codeTiers: ["T3", "T2"] as const, variant: "wave", tier: "T3" },
-  ])("triages a read-only audit with code units $codeTiers as $variant at $tier", ({ codeTiers, variant, tier }) => {
+    { codeTiers: ["T1"] as const, variant: "direct", tier: "T1", profile: "balanced", skills: ["tdd", "cross-review"] },
+    { codeTiers: ["T1", "T1"] as const, variant: "wave_lot", tier: "T1", profile: "balanced", skills: ["tdd", "cross-review"] },
+    { codeTiers: ["T2"] as const, variant: "wave_lot", tier: "T2", profile: "balanced", skills: ["tdd", "cross-review"] },
+    { codeTiers: ["T3", "T2"] as const, variant: "wave_lot", tier: "T3", profile: "quality", skills: ["tdd", "cross-review", "risky-changes"] },
+  ])("triages a read-only audit with code units $codeTiers as $variant at $tier", ({ codeTiers, variant, tier, profile, skills }) => {
     const result = prepareDispatch({
       taskKey: "EX-52",
-      request: "Read-only audit of the docs alongside parser work",
+      request: "Read-only audit of the docs alongside parser work using economy",
       units: [
         ...codeTiers.map((tier, index) => ({
           id: `parser-${index}`, title: "Parser", tier, ownedPaths: [`src/parser-${index}.ts`], prompt: "Build parser",
@@ -268,7 +268,9 @@ describe("prepareDispatch", () => {
         { id: "audit", title: "Audit", kind: "readonly", tier: "T3", prompt: "Check the docs" },
       ],
     }, { pluginDir, models: DEFAULT_MODELS, now });
-    expect(result).toMatchObject({ ready: true, triage: { variant, tier, flags: { readOnly: false } } });
+    expect(result).toMatchObject({ ready: true, triage: {
+      variant, tier, flags: { readOnly: false }, recommendedProfile: profile, suggestedSkills: expect.arrayContaining(skills),
+    } });
   });
 
   it("blocks when contextCheck returns block and forwards operationKind and overrideReason", () => {

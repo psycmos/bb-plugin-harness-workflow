@@ -9,6 +9,10 @@ import { parsePlanContract, validatePlanContract } from "../src/engine/wave-sele
 const root = process.cwd();
 const read = (path: string) => readFile(join(root, path), "utf8");
 const readJson = async (path: string) => JSON.parse(await read(path));
+const screenshotFiles = [
+  "overview-attention.png", "team-templates.png", "capacity-watchdog-guard.png", "shadow-decider.png",
+];
+const screenshotBase = "https://raw.githubusercontent.com/psycmos/bb-plugin-harness-workflow/main/assets/screenshots/";
 const skillNames = [
   "harness-workflow", "firstmate-intake", "before-building", "plan-wave",
   "dispatch-wave", "tdd", "cross-review", "risky-changes", "goal-loop",
@@ -99,7 +103,7 @@ describe("portable distribution", () => {
       category: "tasks-and-workflows",
       secondaryCategories: ["agents-and-providers", "code-and-reviews", "security"],
     });
-    expect(pkg.version).toBe("0.3.2");
+    expect(pkg.version).toBe("0.3.3");
     expect(lock.version).toBe(pkg.version);
     expect(lock.packages[""].version).toBe(pkg.version);
     expect(pkg.description).toContain("15 curated MIT skills");
@@ -116,10 +120,10 @@ describe("portable distribution", () => {
       id: "harness-workflow", displayName: pkg.bb.name, description: pkg.bb.description,
       icon: { url: "./assets/icon.svg" }, tags: ["workflow", "multi-agent", "guardrails", "tdd", "cross-review"],
       author: { name: "BB Harness Workflow Contributors" },
-      source: { git: { url: pkg.repository.url, range: "^0.3.2" } },
+      source: { git: { url: pkg.repository.url, range: "^0.3.3" } },
       category: "tasks-and-workflows",
       secondaryCategories: ["agents-and-providers", "code-and-reviews", "security"],
-      screenshots: [],
+      screenshots: screenshotFiles.map((name) => screenshotBase + name),
       publishedAt: "2026-11-30T00:00:00Z", updatedAt: expect.stringMatching(/^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}Z$/),
     }]);
 
@@ -130,6 +134,17 @@ describe("portable distribution", () => {
     expect(overview).not.toMatch(/<[a-z][^>]*>/i);
     for (const match of overview.matchAll(/\[[^\]]+\]\(([^)]+)\)/g)) {
       expect(match[1]).toMatch(/^https:\/\//);
+    }
+  });
+
+  it("ships four marketplace screenshots with valid PNG headers and a 1280 × 800 viewport", async () => {
+    expect((await readdir(join(root, "assets/screenshots"))).sort()).toEqual([...screenshotFiles].sort());
+    for (const name of screenshotFiles) {
+      const png = await readFile(join(root, "assets/screenshots", name));
+      expect(png.subarray(0, 8).toString("hex")).toBe("89504e470d0a1a0a");
+      expect(png.length).toBeGreaterThan(15_000);
+      expect(png.length).toBeLessThan(500_000);
+      expect([[1280, 800], [2560, 1600]]).toContainEqual([png.readUInt32BE(16), png.readUInt32BE(20)]);
     }
   });
 

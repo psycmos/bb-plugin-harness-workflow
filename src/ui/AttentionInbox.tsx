@@ -1,4 +1,5 @@
 import { useMemo, useRef, useState, type FormEvent, type ReactNode } from "react";
+import { sanitizeAttentionReplyError } from "../attention";
 import type { AttentionItem, AttentionKind, AttentionOption, AttentionSeverity, AttentionStatus, AttentionSummary } from "../attention/types";
 import { Button } from "../../components/ui/button";
 import { Icon } from "../../components/ui/icon";
@@ -59,6 +60,7 @@ function AddItemModal({ open, onClose }: { open: boolean; onClose: () => void })
   const [scope, setScope] = useState("");
   const [evidence, setEvidence] = useState("");
   const [blocksScope, setBlocksScope] = useState("");
+  const [replyThreadId, setReplyThreadId] = useState("");
   const [optionLines, setOptionLines] = useState("");
   const [submitting, setSubmitting] = useState(false);
   const [error, setError] = useState<string | null>(null);
@@ -66,7 +68,7 @@ function AddItemModal({ open, onClose }: { open: boolean; onClose: () => void })
 
   const reset = () => {
     setKind("decision"); setSeverity("medium"); setTitle(""); setDetail(""); setTaskKey("");
-    setScope(""); setEvidence(""); setBlocksScope(""); setOptionLines(""); setError(null);
+    setScope(""); setEvidence(""); setBlocksScope(""); setReplyThreadId(""); setOptionLines(""); setError(null);
   };
   const close = () => { reset(); onClose(); };
 
@@ -84,6 +86,7 @@ function AddItemModal({ open, onClose }: { open: boolean; onClose: () => void })
       ...(optional(scope) === undefined ? {} : { scope: optional(scope) }),
       ...(optional(evidence) === undefined ? {} : { evidence: optional(evidence) }),
       ...(optional(blocksScope) === undefined ? {} : { blocksScope: optional(blocksScope) }),
+      ...(optional(replyThreadId) === undefined ? {} : { replyThreadId: optional(replyThreadId) }),
       ...(options.length === 0 ? {} : { options }),
     };
     setSubmitting(true);
@@ -152,6 +155,9 @@ function AddItemModal({ open, onClose }: { open: boolean; onClose: () => void })
         {field(m.attention.blocksScope, (
           <input className={inputClass} value={blocksScope} maxLength={240} onChange={(event) => setBlocksScope(event.target.value)} aria-label={m.attention.blocksScope} />
         ))}
+        {field(m.attention.replyThreadId, (
+          <input className={cn(inputClass, "font-mono")} value={replyThreadId} maxLength={120} onChange={(event) => setReplyThreadId(event.target.value)} aria-label={m.attention.replyThreadId} placeholder="thread-lead-01" />
+        ))}
         {field(m.attention.options, (
           <textarea
             className={cn(inputClass, "min-h-20 font-mono")}
@@ -182,6 +188,7 @@ function AttentionCard({ item }: { item: AttentionItem }) {
   const kindLabel: Record<AttentionKind, string> = { decision: m.attention.decision, finding: m.attention.finding, blocker: m.attention.blocker };
   const statusLabel: Record<AttentionStatus, string> = { open: m.attention.open, resolved: m.attention.resolved, dismissed: m.attention.dismissed };
   const chosen = item.selectedOption === null ? undefined : item.options.find((option) => option.key === item.selectedOption);
+  const replyError = item.replyThreadId && item.replyDeliveryError ? sanitizeAttentionReplyError(item.replyDeliveryError) : null;
 
   const send = async (status: AttentionStatus) => {
     if (busy) return;
@@ -201,6 +208,9 @@ function AttentionCard({ item }: { item: AttentionItem }) {
       });
       setNote("");
       setPicked(null);
+      if (result.item.replyDeliveryError) {
+        report(new Error(`${m.attention.replyFailed} · ${sanitizeAttentionReplyError(result.item.replyDeliveryError)}`));
+      }
       refresh();
     } catch (cause) {
       report(cause);
@@ -215,6 +225,11 @@ function AttentionCard({ item }: { item: AttentionItem }) {
         <Badge>{kindLabel[item.kind]}</Badge>
         <Badge tone={item.severity}>{m.common.severity[item.severity]}</Badge>
         <Badge>{statusLabel[item.status]}</Badge>
+        {item.replyThreadId ? (
+          item.status === "open" ? <Badge>{m.attention.repliesToThread}</Badge>
+            : replyError ? <Badge tone="high">{m.attention.replyFailed}</Badge>
+              : item.replyDeliveredAt ? <Badge tone="medium">{m.attention.replySent}</Badge> : null
+        ) : null}
         {item.taskKey === null ? null : <Badge className="font-mono">{item.taskKey}</Badge>}
         {item.scope === null ? null : <Badge>{item.scope}</Badge>}
         {item.occurrences > 1 ? <Badge className="tabular-nums">×{item.occurrences}</Badge> : null}
@@ -295,6 +310,7 @@ function AttentionCard({ item }: { item: AttentionItem }) {
               <span className="font-medium">{m.attention.resolutionNote}: </span>{item.resolutionNote}
             </div>
           )}
+          {replyError ? <div className="min-w-0 break-words [overflow-wrap:anywhere]">{replyError}</div> : null}
           {item.resolvedAt === null ? null : (
             <div>
               {statusLabel[item.status]} · <time dateTime={item.resolvedAt} title={item.resolvedAt}>{formatTime(item.resolvedAt, locale)}</time>

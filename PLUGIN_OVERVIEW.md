@@ -5,7 +5,7 @@ Harness Workflow is a standalone, zero-fork, bilingual (**EN + PT**) multi-agent
 ## Release surfaces
 
 - **1 sidebar panel (`navPanel`):** Overview (with the Attention & Decisions inbox), Team & Templates (with bilingual role guide modals), Shadow Decider, and full-height Capacity & Guard.
-- **29 typed RPC methods:** Zod-validated access to status, locale, team templates, wave planning, shadow triage, six Guard Rule Packs, attention, Watchdog, Dispatch and Compliance.
+- **29 typed RPC methods:** Zod-validated access to status, locale, team templates, wave planning, shadow triage, 6 Guard Rule Packs, attention, Watchdog, Dispatch and Compliance.
 - **1 CLI command (`bb harness`):** `status`, `triage`, `plan validate`, `plan assign`, `watchdog status/config/check`, `dispatch`, `compliance status/review`, `templates`, `guard status|mode|check`, `attention list|add|resolve|clear`, `skills list`, and `doctor`.
 - **1 declarative setting:** default interface language (`defaultLocale`, `en` or `pt`).
 - **1 realtime channel:** `harness-changed` for live view refreshes across open panels.
@@ -20,7 +20,7 @@ Harness Workflow is a standalone, zero-fork, bilingual (**EN + PT**) multi-agent
 ## Attention & Decisions inbox
 
 - Findings and decisions that appear outside the current task are raised as visible items with severity, evidence, options and a dedupe key, instead of dying in a chat paragraph.
-- A decision holds only the unit that depends on it. Independent work keeps running, and the owner answers with one click or `bb harness attention resolve`.
+- A decision holds only the unit that depends on it. One-click Attention reply delivery sends the owner's answer to the waiting BB thread when they select **Resolve** or run `bb harness attention resolve`. Set the destination with `--reply-thread` or `--reply-self` when raising the item.
 - Items waiting on you in an installed `crew` appear in the same inbox through a read-only mirror. Harness Workflow never changes crew state.
 - The `side-findings` skill keeps delegated work visible in BB child threads. Enable `Disable provider subagents` on the Claude Code and Codex providers.
 
