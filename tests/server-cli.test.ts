@@ -334,9 +334,10 @@ it("assigns waves with the requested profile and reports invalid waves", async (
 
 it("assigns a dynamic worker override unless its pool usage excludes the model", async () => {
   let usage = 0;
+  const liveAlternative = { id: "codex/gpt-6.2-sol", provider: "codex", model: "gpt-6.2-sol" };
   const { service } = setup({
     listPlugins: async () => [{ id: "account-pool-balanced", status: "running" }],
-    listProviderModels: async () => [mockModel],
+    listProviderModels: async () => [mockModel, liveAlternative],
     callPluginRpc: async <T>() => ({ pools: [], usageMap: { [mockModel.id]: usage } }) as T,
   });
   await service.team_set_override({ role: "worker", modelId: mockModel.id });
@@ -345,11 +346,16 @@ it("assigns a dynamic worker override unless its pool usage excludes the model",
   const excluded = await service.plan_assign({ content: plan, excludeProviders: ["SAMPLE"] });
   expect(excluded).toMatchObject({ ok: true, result: {
     excludedProviders: ["sample"],
-    assignments: [{ author: { modelId: expect.not.stringContaining("sample/") } }],
+    assignments: [{ author: { modelId: liveAlternative.id } }],
   } });
   usage = 100;
   const fallback = await service.plan_assign({ content: plan });
-  expect(fallback).toMatchObject({ ok: true, result: { assignments: [{ warnings: [expect.stringContaining("ineligible")] }] } });
+  expect(fallback).toMatchObject({ ok: true, result: {
+    assignments: [{
+      author: { modelId: liveAlternative.id },
+      warnings: [expect.stringContaining("cross-lab reviewer"), expect.stringContaining("ineligible")],
+    }],
+  } });
 });
 
 it("serves serializable rule metadata and applies pack updates", async () => {
@@ -916,6 +922,30 @@ it("reads provider models from providers.list when models is missing", async () 
   await expect(createBbRuntimeProbe(bb).listProviderModels?.()).resolves.toEqual([mockModel]);
 });
 
+it("normalizes ACP models with their CLI routes and preserves nested model namespaces", async () => {
+  const models = vi.fn(async (options?: { providerId: string }) =>
+    options ? { models: [
+      { provider: "nvidia", model: "acp-opencode-nvidia/deepseek-ai/deepseek-v4.1-flash" },
+      { providerId: "acp-opencode-nvidia", model: "nvidia/deepseek-ai/deepseek-v4.1-flash" },
+    ] } : {
+      providers: [{ id: "acp-opencode-nvidia" }],
+      models: [
+        { id: "zai-coding-plan/glm-5.4", provider: "zai-coding-plan",
+          routeProviderId: "acp-opencode-zai", model: "zai-coding-plan/glm-5.4" },
+        { providerId: "codex", model: "codex/gpt-6.2-sol" },
+      ],
+    },
+  );
+  const bb = { sdk: { providers: { models } } } as unknown as Parameters<typeof plugin>[0];
+  await expect(createBbRuntimeProbe(bb).listProviderModels?.()).resolves.toEqual([
+    { id: "acp-opencode-zai/zai-coding-plan/glm-5.4", provider: "acp-opencode-zai", model: "zai-coding-plan/glm-5.4" },
+    { id: "codex/gpt-6.2-sol", provider: "codex", model: "gpt-6.2-sol" },
+    { id: "acp-opencode-nvidia/deepseek-ai/deepseek-v4.1-flash", provider: "acp-opencode-nvidia", model: "deepseek-ai/deepseek-v4.1-flash" },
+    { id: "acp-opencode-nvidia/nvidia/deepseek-ai/deepseek-v4.1-flash", provider: "acp-opencode-nvidia", model: "nvidia/deepseek-ai/deepseek-v4.1-flash" },
+  ]);
+  expect(models).toHaveBeenCalledWith({ providerId: "acp-opencode-nvidia" });
+});
+
 it("tracks and deduplicates hard context reports, validates thresholds and checks the latest snapshot", async () => {
   const { service, notify } = setup();
   const threadId = "thread-orchestrator";
@@ -947,6 +977,62 @@ const dispatchManifest = {
     { id: "format", title: "Format", ownedPaths: ["src/format.ts"], prompt: "Implement formatting." },
   ],
 };
+
+it("assigns and prepares live coding models from distinct labs with only live overrides", async () => {
+  const discovered = [
+    { providerId: "codex", model: "codex/gpt-6.2-sol" },
+    { routeProviderId: "acp-antigravity", provider: "google", model: "gemini-4-neon" },
+    { routeProviderId: "acp-opencode-zai", provider: "zai-coding-plan", model: "zai-coding-plan/glm-5.4" },
+    { providerId: "nvidia", model: "openai/whisper-large-v3" },
+  ];
+  const bb = { sdk: { providers: { models: async () => discovered } } } as unknown as Parameters<typeof plugin>[0];
+  const { service } = setup({
+    listPlugins: async () => [],
+    listProviderModels: createBbRuntimeProbe(bb).listProviderModels,
+  });
+  const phantomReviewer = "acp-opencode/google/gemini-3.1-pro-preview";
+  const author = {
+    modelId: "acp-opencode-zai/zai-coding-plan/glm-5.4", lab: "zai",
+    provider: "acp-opencode-zai", model: "zai-coding-plan/glm-5.4",
+  };
+  await service.team_set_override({ role: "worker", modelId: author.modelId });
+  await service.team_set_override({ role: "reviewer", modelId: phantomReviewer });
+  const team = await service.team_get(null);
+  expect(team.models.some(({ id }) => id === "codex/gpt-5.4")).toBe(true);
+  expect(team.models.find(({ id }) => id === "nvidia/openai/whisper-large-v3")?.tiers).toEqual([]);
+  expect(team.effectivePolicy.reviewer.id).toBe(phantomReviewer);
+
+  const excludeProviders = ["claude"];
+  const reviewers = [
+    { modelId: "acp-antigravity/gemini-4-neon", lab: "google" },
+    { modelId: "codex/gpt-6.2-sol", lab: "openai" },
+  ];
+  const assignment = { author, reviewers };
+  const assigned = await service.plan_assign({ content: plan.replace("tier: T1", "tier: T3"), excludeProviders });
+  expect.soft(assigned).toMatchObject({ ok: true, result: { assignments: [assignment], lotReview: { reviewers } } });
+
+  const units = dispatchManifest.units.map((unit) => ({ ...unit, tier: "T3" as const }));
+  const prepared = await service.dispatch_prepare({ manifest: { ...dispatchManifest, units, excludeProviders } });
+  expect.soft(prepared).toMatchObject({ ready: true, units: [assignment, assignment] });
+  for (const unit of prepared.ready ? prepared.units : []) {
+    expect(unit.spawnArgs[unit.spawnArgs.indexOf("--provider") + 1]).toBe(author.provider);
+    expect(unit.spawnArgs[unit.spawnArgs.indexOf("--model") + 1]).toBe(author.model);
+  }
+});
+
+it("falls back to the catalog when discovery returns only media models", async () => {
+  const { service } = setup({
+    listPlugins: async () => [],
+    listProviderModels: async () => [{ id: "nvidia/openai/whisper-large-v3", provider: "nvidia", model: "openai/whisper-large-v3" }],
+  });
+  await service.team_set_override({ role: "worker", modelId: "nvidia/openai/whisper-large-v3" });
+  await expect(service.plan_assign({ content: plan })).resolves.toMatchObject({
+    ok: true, result: { assignments: [{
+      author: { modelId: expect.stringMatching(/^(codex|claude-code|acp-opencode)\//) },
+      warnings: [expect.stringContaining("ineligible")],
+    }] },
+  });
+});
 
 it("requires known context under strict policy and warns under other policies", async () => {
   const { service } = setup();

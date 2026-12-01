@@ -83,8 +83,30 @@ describe("model catalog", () => {
     expect(models[0]).toEqual(existing);
     expect(models.at(-2)).toMatchObject({ lab: "google", modelClass: "fast", dynamic: true, label: "Gemini Flash" });
     expect(models.at(-1)).toMatchObject({
-      lab: "unknown", modelClass: "balanced", tiers: ["T1"], reviewerTiers: [],
+      lab: "unknown", modelClass: "balanced", tiers: ["T1"], reviewerTiers: [], qualityScore: 5,
     });
+  });
+
+  it.each([
+    ["acp-opencode/nvidia/deepseek-ai/deepseek-v4.1-flash", "open-weights", "fast", ["T1", "T2"], ["T1"], 72, 2],
+    ["acp-opencode/zai-coding-plan/glm-5.4", "zai", "balanced", ["T1", "T2", "T3"], ["T1", "T2", "T3"], 84, 4],
+    ["acp-antigravity/gemini-4-neon", "google", "frontier", ["T1", "T2", "T3"], ["T1", "T2", "T3"], 90, 6],
+    ["acp-example/x-ai/grok-4", "xai", "balanced", ["T1", "T2", "T3"], ["T1", "T2", "T3"], 84, 4],
+    ["acp-example/z-ai/example", "zai", "balanced", ["T1", "T2", "T3"], ["T1", "T2", "T3"], 84, 4],
+  ])("qualifies discovered coding model %s", (id, lab, modelClass, tiers, reviewerTiers, qualityScore, quotaBurn) => {
+    expect(mergeDynamicModels([], [id])).toMatchObject([
+      { id, lab, modelClass, tiers, reviewerTiers, qualityScore, quotaBurn },
+    ]);
+  });
+
+  it.each([
+    "WHISPER-large-v3", "flux-2", "gpt-tts", "gpt-image-1", "video-v2", "gpt-voice",
+    "paligemma-2", "speaker-detection", "llama-safety-guard", "content-safety", "bevformer",
+    "sparsedrive", "streampetr", "gemini-embedding-2", "nemotron-rerank",
+  ])("excludes media and other non-coding model %s from authoring and review", (model) => {
+    expect(mergeDynamicModels([], [`nvidia/openai/${model}`])).toMatchObject([
+      { lab: "unknown", tiers: [], reviewerTiers: [], qualityScore: 0 },
+    ]);
   });
 
   it("resolves overrides and rejects unavailable or manual assignments", () => {
@@ -599,12 +621,12 @@ waves:
     }
   });
 
-  it("accepts providers with underscores and no longer infers frontier from astra", () => {
+  it("accepts providers with underscores and infers frontier from astra for known labs", () => {
     const models = mergeDynamicModels([], ["acp_custom/demo", { provider: "acp_custom", model: "astra-lite-x" }]);
     expect(models.map(({ id }) => id)).toEqual(["acp_custom/demo", "acp_custom/astra-lite-x"]);
     expect(models.every(({ provider, dynamic }) => provider === "acp_custom" && dynamic)).toBe(true);
     const [astra, pro, opus] = mergeDynamicModels([], ["codex/gpt-astra", "codex/gpt-pro", "claude-code/claude-opus-x"]);
-    expect(astra?.modelClass).toBe("balanced");
+    expect(astra?.modelClass).toBe("frontier");
     expect(pro?.modelClass).toBe("frontier");
     expect(opus?.modelClass).toBe("frontier");
     expect(mergeDynamicModels([], ["_bad/x"])).toHaveLength(0);

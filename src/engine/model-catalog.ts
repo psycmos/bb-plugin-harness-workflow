@@ -7,6 +7,10 @@ export type DiscoveredModel = string | ({
   displayName?: string;
 } & ({ provider: string } | { providerId: string }));
 
+function isNonCodingMediaModel(model: string): boolean {
+  return /(?:^|[\W_])(?:whisper|flux|tts|image|video|voice|paligemma|speaker-detection|safety-guard|content-safety|bevformer|sparsedrive|streampetr|embedding|rerank)(?:$|[\W_])/i.test(model);
+}
+
 function modelLab(provider: string, model: string): string {
   if (provider === "codex") return "openai";
   if (provider === "claude-code") return "anthropic";
@@ -14,17 +18,27 @@ function modelLab(provider: string, model: string): string {
   const identity = model.toLowerCase();
   if (/^(?:(?:openrouter\/)?openai\/|gpt-|o[134](?:-|$))/.test(identity)) return "openai";
   if (/^(?:(?:openrouter\/)?anthropic\/|claude-)/.test(identity)) return "anthropic";
-  if (/^(?:(?:openrouter\/)?google\/|gemini-)/.test(identity)) return "google";
-  if (/^(?:[\w.-]+\/)*(?:qwen[\d.-]|llama[\d.-]|deepseek-)/.test(identity)) return "open-weights";
+  if (/(?:^|\/)(?:google\/|gemini-)/.test(identity)) return "google";
+  if (/(?:^|\/)(?:glm-|zai-coding-plan(?:\/|$)|z-ai\/)/.test(identity)) return "zai";
+  if (/(?:^|\/)grok-/.test(identity)) return "xai";
+  if (/(?:^|\/)(?:qwen|llama|deepseek|kimi|mistral|minimax|nemotron|horizon)(?:$|[\d./_-])/.test(identity)) return "open-weights";
   return "unknown";
 }
 
 function inferredClass(lab: string, model: string): ModelClass {
   if (lab === "unknown") return "balanced";
-  if (/(?:^|[\W_])(?:mini|nano|haiku|flash|lite)(?:$|[\W_])/i.test(model)) return "fast";
-  if (/(?:^|[\W_])(?:opus|pro)(?:$|[\W_])/i.test(model)) return "frontier";
+  if (/(?:^|[\W_])(?:mini|nano|haiku|flash|lite|hydrogen|luna|lightning)(?:$|[\W_])/i.test(model)) return "fast";
+  if (/(?:^|[\W_])(?:opus|pro|astra|sol|neon|ultra|max)(?:$|[\W_])/i.test(model)) return "frontier";
   return "balanced";
 }
+
+type ModelEligibility = Pick<CatalogModel, "tiers" | "reviewerTiers" | "qualityScore" | "quotaBurn">;
+
+const codingEligibility: Record<ModelClass, ModelEligibility> = {
+  fast: { tiers: ["T1", "T2"], reviewerTiers: ["T1"], qualityScore: 72, quotaBurn: 2 },
+  balanced: { tiers: ["T1", "T2", "T3"], reviewerTiers: ["T1", "T2", "T3"], qualityScore: 84, quotaBurn: 4 },
+  frontier: { tiers: ["T1", "T2", "T3"], reviewerTiers: ["T1", "T2", "T3"], qualityScore: 90, quotaBurn: 6 },
+};
 
 export function mergeDynamicModels(
   baseModels: readonly CatalogModel[],
@@ -47,14 +61,26 @@ export function mergeDynamicModels(
     const id = `${provider}/${model}`;
     if (merged.has(id)) continue;
 
-    const lab = modelLab(provider, model);
+    const nonCoding = isNonCodingMediaModel(model);
+    const lab = nonCoding ? "unknown" : modelLab(provider, model);
+    const modelClass = inferredClass(lab, model);
+    const eligibility: ModelEligibility = nonCoding
+      ? { tiers: [], reviewerTiers: [], qualityScore: 0, quotaBurn: 5 }
+      : lab === "unknown"
+        ? { tiers: ["T1"], reviewerTiers: [], qualityScore: 5, quotaBurn: 5 }
+        : codingEligibility[modelClass];
     merged.set(id, {
-      id, provider, model, lab, modelClass: inferredClass(lab, model),
-      tiers: ["T1"], reviewerTiers: [], quotaBurn: 5, qualityScore: 5,
+      id, provider, model, lab, modelClass, ...eligibility,
       label: (typeof item === "string" ? undefined : (item.label ?? item.displayName)?.trim()) || model,
       usageNote: { en: "Discovered from a configured provider.", pt: "Descoberto num fornecedor configurado." },
-      whenToUse: { en: "Trial runs on scoped T1 tasks.", pt: "Ensaios em tarefas T1 delimitadas." },
-      whenNotToUse: { en: "Critical tasks or independent review without catalog qualification.", pt: "Tarefas críticas ou revisão independente sem qualificação no catálogo." },
+      whenToUse: nonCoding
+        ? { en: "Specialized non-coding tasks.", pt: "Tarefas especializadas fora de programação." }
+        : lab === "unknown"
+          ? { en: "Trial runs on scoped T1 tasks.", pt: "Ensaios em tarefas T1 delimitadas." }
+          : { en: "Implementation or review at the eligible tiers.", pt: "Implementação ou revisão nos níveis elegíveis." },
+      whenNotToUse: nonCoding
+        ? { en: "Code authoring or review.", pt: "Implementação ou revisão de código." }
+        : { en: "Tasks outside the eligible tiers.", pt: "Tarefas fora dos níveis elegíveis." },
       dynamic: true,
     });
   }

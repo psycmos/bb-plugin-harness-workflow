@@ -674,7 +674,7 @@ function matchesBb(command: string, group: string, test: (args: string[]) => boo
   });
 }
 
-const receiptArgumentValue = /^(?:disp-[a-z0-9][a-z0-9-]{5,}|[a-f0-9]{16,64})$/i;
+const receiptArgumentValue = /^(?:d(?:i)?sp-[a-z0-9](?:[a-z0-9-]{4,}[a-z0-9])?|[a-f0-9]{16,64})$/i;
 
 function hasReceiptArgument(args: readonly string[]): boolean {
   for (let i = 0; i < args.length; i++) {
