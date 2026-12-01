@@ -3,6 +3,8 @@ import { z } from "zod";
 export const AttentionKindSchema = z.enum(["decision", "finding", "blocker"]);
 export const AttentionSeveritySchema = z.enum(["critical", "high", "medium", "info"]);
 export const AttentionStatusSchema = z.enum(["open", "resolved", "dismissed"]);
+export const ReplyThreadIdSchema = z.string().trim().max(120)
+  .refine((value) => !value.startsWith("-") && !/[\x00-\x1f\s]/.test(value));
 
 export const AttentionOptionSchema = z.object({
   key: z.string().trim().min(1).max(24),
@@ -30,6 +32,9 @@ export const AttentionItemSchema = z.object({
   resolvedAt: z.iso.datetime().nullable(),
   selectedOption: z.string().trim().max(24).nullable(),
   resolutionNote: z.string().max(1000).nullable(),
+  replyThreadId: ReplyThreadIdSchema.nullable().default(null),
+  replyDeliveredAt: z.iso.datetime().nullable().default(null),
+  replyDeliveryError: z.string().max(240).nullable().default(null),
 });
 
 export const CrewAttentionItemSchema = z.object({
@@ -63,7 +68,7 @@ export type CrewAttentionItem = z.infer<typeof CrewAttentionItemSchema>;
 export type AttentionSummary = z.infer<typeof AttentionSummarySchema>;
 
 export type CreateAttentionInput = Pick<AttentionItem, "kind" | "severity" | "title" | "source">
-  & Partial<Pick<AttentionItem, "detail" | "taskKey" | "scope" | "evidence" | "blocksScope" | "dedupeKey">>
+  & Partial<Pick<AttentionItem, "detail" | "taskKey" | "scope" | "evidence" | "blocksScope" | "dedupeKey" | "replyThreadId">>
   & { options?: readonly AttentionOption[] };
 
 export type ResolveAttentionInput = Pick<AttentionItem, "id" | "status">

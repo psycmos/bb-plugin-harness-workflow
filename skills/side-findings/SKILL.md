@@ -65,8 +65,9 @@ Short distance or high need means fix it. Long distance and low risk means a sin
 1. Record the decision durably in a BB Task (label `decision`, `--priority high`) with two or three concrete options, the recommended one first as `(a) Recommended`, the trade-offs, and the list of units that depend on it.
 2. Raise an interactive item in **Harness Workflow → Overview**:
    ```sh
-   bb harness attention add --kind decision --severity high --task <KEY> --title "<decision question>" --scope "<area>" --blocks "Only <dependent unit> waits; independent work continues" --option "a*:Recommended option" --option "b:Alternative option" --detail "<context and trade-offs>" --dedupe "<stable-key>"
+   bb harness attention add --kind decision --severity high --task <KEY> --title "<decision question>" --scope "<area>" --blocks "Only <dependent unit> waits; independent work continues" --option "a*:Recommended option" --option "b:Alternative option" --detail "<context and trade-offs>" --dedupe "<stable-key>" --reply-self
    ```
+   Use `--reply-self` from the waiting BB thread or `--reply-thread thread-lead-01` to identify a specific destination. Resolving sends the saved answer to that thread.
 3. Move on to the next independent unit. Park only the dependent one, with cause, owner and trigger written in the Task.
 4. The owner sees the question in one panel and answers with one click, or from the CLI:
    ```sh

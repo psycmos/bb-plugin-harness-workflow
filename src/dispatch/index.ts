@@ -243,14 +243,16 @@ export function prepareDispatch(
     const maxCodeTier = tiers.reduce((highest, tier) =>
       codeUnits.some((unit) => unit.tier === tier) ? tier : highest,
     );
-    triage = {
-      ...triage,
-      flags: { ...triage.flags, readOnly: false },
-      tier: tiers.indexOf(triage.tier) > tiers.indexOf(maxCodeTier) ? triage.tier : maxCodeTier,
-      variant: triage.variant === "read_only"
-        ? (codeUnits.length === 1 && maxCodeTier === "T1" ? "fast_path" : "wave")
-        : triage.variant,
-    };
+    const tier = tiers.indexOf(triage.tier) > tiers.indexOf(maxCodeTier) ? triage.tier : maxCodeTier;
+    triage = { ...triage, flags: { ...triage.flags, readOnly: false }, tier };
+    if (triage.variant === "read_only") {
+      const variant = codeUnits.length === 1 && tier === "T1" ? "direct" : "wave_lot";
+      const suggestedSkills = variant === "direct"
+        ? ["tdd", "cross-review"]
+        : ["plan-wave", "dispatch-wave", "tdd", "cross-review"];
+      if (tier === "T3") suggestedSkills.push("risky-changes");
+      triage = { ...triage, variant, recommendedProfile: tier === "T3" ? "quality" : "balanced", suggestedSkills };
+    }
   }
   if (triage.variant === "suspended" && !manifest.approvedByOwner) {
     return {

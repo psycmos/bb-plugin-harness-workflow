@@ -53,7 +53,7 @@ const commands = [
   { name: "attention list", summary: "List open attention and the read-only Crew mirror. Use --status to include closed items", usage: "bb harness attention list [--status open|resolved|dismissed|all] [--json]" },
   {
     name: "attention add", summary: "Raise a decision, finding or blocker",
-    usage: 'bb harness attention add --kind <decision|finding|blocker> --title "<title>" [--severity critical|high|medium|info] [--detail "<text>"] [--task <KEY>] [--scope "<area>"] [--evidence "<file:line>"] [--blocks "<waiting scope>"] [--option "<key[*]:label>" ...] [--dedupe "<key>"] [--source cli|agent|wave] [--json]',
+    usage: 'bb harness attention add --kind <decision|finding|blocker> --title "<title>" [--severity critical|high|medium|info] [--detail "<text>"] [--task <KEY>] [--scope "<area>"] [--evidence "<file:line>"] [--blocks "<waiting scope>"] [--option "<key[*]:label>" ...] [--dedupe "<key>"] [--source cli|agent|wave] [--reply-thread <id> | --reply-self] [--json]',
   },
   { name: "attention resolve", summary: "Resolve, dismiss or reopen an attention item", usage: 'bb harness attention resolve <id> [--option "<key>"] [--note "<text>"] [--dismiss] [--reopen] [--json]' },
   { name: "attention clear", summary: "Clear resolved and dismissed attention items", usage: "bb harness attention clear [--json]" },
@@ -113,6 +113,8 @@ const optionDefinitions = {
   blocks: { type: "string" },
   option: { type: "string", multiple: true },
   dedupe: { type: "string" },
+  "reply-thread": { type: "string" },
+  "reply-self": { type: "boolean" },
   source: { type: "string" },
   note: { type: "string" },
   dismiss: { type: "boolean" },
@@ -419,11 +421,19 @@ export async function runHarnessCli(
       }
       case "attention add": {
         if (!values.kind || !values.title?.trim()) return fail("Attention add requires --kind and --title.");
+        if (values["reply-self"] && values["reply-thread"] !== undefined) {
+          return fail("Cannot use --reply-thread and --reply-self together.");
+        }
+        const replyThreadId = values["reply-self"] ? threadId ?? process.env.BB_THREAD_ID : values["reply-thread"];
+        if ((values["reply-self"] || values["reply-thread"] !== undefined) && !replyThreadId?.trim()) {
+          return fail("Provide a thread ID with --reply-thread or run --reply-self from a BB thread.");
+        }
         const result = await service.attention_add({
           kind: AttentionKindSchema.parse(values.kind), title: values.title,
           severity: AttentionSeveritySchema.optional().parse(values.severity), detail: values.detail,
           taskKey: values.task, scope: values.scope, evidence: values.evidence, blocksScope: values.blocks,
           options: values.option?.map(parseAttentionOption), dedupeKey: values.dedupe,
+          replyThreadId,
           source: attentionSourceSchema.parse(values.source ?? "cli"),
         });
         const { item, deduplicated } = result;
@@ -436,7 +446,11 @@ export async function runHarnessCli(
         const result = await service.attention_resolve({
           id: args[0], status, selectedOption: values.option?.[0], resolutionNote: values.note,
         });
-        return reply(result, `${result.item.id} is ${result.item.status}: ${result.item.title}`);
+        const { item } = result;
+        const lines = [`${item.id} is ${item.status}: ${item.title}`];
+        if (item.replyThreadId && item.replyDeliveredAt) lines.push(`Reply delivered to ${item.replyThreadId}`);
+        if (item.replyThreadId && item.replyDeliveryError) lines.push(`Reply delivery failed: ${item.replyDeliveryError}`);
+        return reply(result, lines.join("\n"));
       }
       case "attention clear": {
         const result = await service.attention_clear_resolved(null);

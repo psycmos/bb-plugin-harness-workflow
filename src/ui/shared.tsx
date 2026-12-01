@@ -120,6 +120,7 @@ export interface AttentionAddInput {
   blocksScope?: string | null;
   options?: AttentionOption[];
   dedupeKey?: string | null;
+  replyThreadId?: string | null;
   source?: "cli" | "ui" | "agent" | "wave";
 }
 export interface AttentionResolveInput {

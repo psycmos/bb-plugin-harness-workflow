@@ -54,16 +54,16 @@ const auditEventSchema = GuardAuditEventSchema.extend({
 });
 
 const storedAttentionItemSchema = AttentionItemSchema.transform(sanitizeAttentionItem);
-const isOpenAttention = (value: unknown) =>
-  value !== null && typeof value === "object" && "status" in value && value.status === "open";
+const attentionPriority = (value: unknown) =>
+  Number(value !== null && typeof value === "object" && "status" in value && value.status === "open");
 
 function history<T>(
-  value: unknown, schema: z.ZodType<T>, limit = HISTORY_LIMIT, prefer?: (value: unknown) => boolean,
+  value: unknown, schema: z.ZodType<T>, limit = HISTORY_LIMIT, priority?: (value: unknown) => number,
 ): T[] {
   if (!Array.isArray(value)) return [];
   // Pack preferred records first, newest first within each group.
-  const order = prefer && [...value.keys()].reverse().sort(
-    (a, b) => Number(prefer(value[b])) - Number(prefer(value[a])),
+  const order = priority && [...value.keys()].reverse().sort(
+    (a, b) => priority(value[b]) - priority(value[a]),
   );
   const selected: Array<{ index: number; data: T }> = [];
   let bytes = 2; // Array brackets
@@ -73,7 +73,7 @@ function history<T>(
     if (!parsed.success) continue;
     const itemBytes = Buffer.byteLength(JSON.stringify(parsed.data)) + Number(selected.length > 0);
     if (bytes + itemBytes > KV_VALUE_LIMIT) {
-      if (prefer) continue;
+      if (priority) continue;
       break;
     }
     bytes += itemBytes;
@@ -139,10 +139,14 @@ export function createHarnessStore(kv: KvLike, onChanged?: (topic: string) => vo
       return write("harness:compliance:findings", "compliance", history(chronological, ComplianceFindingSchema));
     },
     async getAttentionItems() {
-      return history(await kv.get("harness:attention"), storedAttentionItemSchema, HISTORY_LIMIT, isOpenAttention);
+      return history(await kv.get("harness:attention"), storedAttentionItemSchema, HISTORY_LIMIT, attentionPriority);
     },
-    setAttentionItems(items: AttentionItem[]) {
-      return write("harness:attention", "attention", history(items, storedAttentionItemSchema, HISTORY_LIMIT, isOpenAttention));
+    setAttentionItems(items: AttentionItem[], keepId?: string) {
+      // Keep the item whose reply is being saved even if the answer exceeds the remaining KV budget.
+      const priority = (value: unknown) =>
+        value !== null && typeof value === "object" && "id" in value && value.id === keepId
+          ? 2 : attentionPriority(value);
+      return write("harness:attention", "attention", history(items, storedAttentionItemSchema, HISTORY_LIMIT, priority));
     },
     async getLocale(fallback: z.infer<typeof localeSchema> = "en") {
       return localeSchema.safeParse(await kv.get("harness:locale")).data ?? fallback;

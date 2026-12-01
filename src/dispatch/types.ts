@@ -3,7 +3,6 @@ import {
   profileIdSchema,
   tierSchema,
   triageRecordSchema,
-  triageVariantSchema,
   type CatalogModel,
   type LocalizedText,
   type ProfileId,
@@ -29,9 +28,7 @@ export const DispatchModeSchema = z.enum(["wave-graph", "draft-pr", "readonly-ar
 export const DispatchUnitKindSchema = z.enum(["code", "readonly", "artifact"]);
 export const DispatchOperationKindSchema = z.enum(["new-wave", "review", "rework", "cleanup"]);
 export const DispatchWorkspaceModeSchema = z.enum(["new-worktree", "existing-workspace", "personal-workspace"]);
-export const DispatchTriageRecordSchema = triageRecordSchema.extend({
-  variant: z.enum([...triageVariantSchema.options, "fast_path", "wave"]),
-});
+export const DispatchTriageRecordSchema = triageRecordSchema;
 export const DispatchBlockedReasonSchema = z.enum([
   "context-budget",
   "triage-approval",

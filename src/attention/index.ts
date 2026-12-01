@@ -1,5 +1,6 @@
 import {
   AttentionItemSchema,
+  ReplyThreadIdSchema,
   type AttentionItem,
   type AttentionSeverity,
   type AttentionSummary,
@@ -48,7 +49,18 @@ function sanitizeOptional(text: string | null, maxLen: number, trim = true): str
   return text === null ? null : sanitizeAttentionText(trim ? text.trim() : text, maxLen);
 }
 
+export function sanitizeAttentionReplyError(message: string): string {
+  const safe = sanitizeAttentionText(message, message.length)
+    // Handle quoted paths first so spaces in a path do not leave partial names.
+    .replace(/(["'\x60])(?:[a-z]:)?(?:[~.]?[\\/]|[^\s"'\x60\\/]+[\\/])[^\r\n]*?\1/gi, "[path]")
+    .replace(/(?:[a-z][a-z0-9+.-]*:\/\/)?(?:[^\s"'<>()[\]{}:,;]+:)?[^\s"'<>()[\]{}:,;]*[\\/][^\s"'<>()[\]{}:,;]*/gi, "[path]")
+    .replace(/[\x00-\x20\x7f\s]+/g, " ")
+    .trim();
+  return safe.slice(0, 240) || "Thread delivery failed.";
+}
+
 export function sanitizeAttentionItem(item: AttentionItem): AttentionItem {
+  const replyThreadId = item.replyThreadId?.trim() || null;
   return {
     ...item,
     id: sanitizeAttentionText(item.id, item.id.length),
@@ -66,7 +78,20 @@ export function sanitizeAttentionItem(item: AttentionItem): AttentionItem {
     dedupeKey: sanitizeOptional(item.dedupeKey, 120),
     selectedOption: sanitizeOptional(item.selectedOption, 24),
     resolutionNote: sanitizeOptional(item.resolutionNote, 1000, false),
+    replyThreadId: replyThreadId === sanitizeOptional(replyThreadId, 120) ? replyThreadId : null,
+    replyDeliveryError: item.replyDeliveryError === null ? null : sanitizeAttentionReplyError(item.replyDeliveryError),
   };
+}
+
+export function formatAttentionReplyMessage(item: AttentionItem): string {
+  const { id, title, status, taskKey, selectedOption, options, resolutionNote } = sanitizeAttentionItem(item);
+  const label = options.find((option) => option.key === selectedOption)?.label;
+  return [
+    `Attention ${id} — ${title} (${sanitizeAttentionText(status, 9)})`,
+    taskKey && `Task: ${taskKey}`,
+    selectedOption && `Option: ${selectedOption}${label ? ` — ${label}` : ""}`,
+    resolutionNote?.trim() && `Note: ${resolutionNote.trim()}`,
+  ].filter(Boolean).join("\n");
 }
 
 const severityRank: Record<AttentionSeverity, number> = { info: 0, medium: 1, high: 2, critical: 3 };
@@ -108,6 +133,7 @@ export function upsertAttentionItem(
 ): { items: AttentionItem[]; item: AttentionItem; deduplicated: boolean } {
   const updatedAt = now.toISOString();
   const dedupeKey = sanitizeOptional(input.dedupeKey ?? null, 120)?.trim() || null;
+  const replyThreadId = ReplyThreadIdSchema.nullable().optional().parse(input.replyThreadId);
   const index = dedupeKey === null ? -1 : existing.findIndex(
     (item) => item.status === "open" && item.dedupeKey === dedupeKey,
   );
@@ -117,6 +143,7 @@ export function upsertAttentionItem(
       ...previous,
       detail: input.detail ?? previous.detail,
       evidence: input.evidence === undefined ? previous.evidence : input.evidence,
+      replyThreadId: replyThreadId === undefined ? previous.replyThreadId : replyThreadId,
       severity: severityRank[input.severity] < severityRank[previous.severity] ? previous.severity : input.severity,
       updatedAt,
       occurrences: previous.occurrences + 1,
@@ -143,6 +170,9 @@ export function upsertAttentionItem(
     resolvedAt: null,
     selectedOption: null,
     resolutionNote: null,
+    replyThreadId: replyThreadId ?? null,
+    replyDeliveredAt: null,
+    replyDeliveryError: null,
   }));
   return { items: retainHistory([...existing, item]), item, deduplicated: false };
 }
@@ -163,6 +193,8 @@ export function resolveAttentionItem(
     resolvedAt: reopening ? null : updatedAt,
     selectedOption: reopening ? null : (input.selectedOption?.trim() || null),
     resolutionNote: reopening ? null : input.resolutionNote ?? null,
+    replyDeliveredAt: null,
+    replyDeliveryError: null,
   }));
   items[index] = item;
   return { items, item };

@@ -1,6 +1,6 @@
 import { expect, it, vi } from "vitest";
 import {
-  AttentionItemSchema, AttentionSummarySchema, resolveAttentionItem, sanitizeAttentionText,
+  AttentionItemSchema, AttentionSummarySchema, formatAttentionReplyMessage, resolveAttentionItem, sanitizeAttentionText,
   summarizeAttention, upsertAttentionItem, type AttentionItem, type CreateAttentionInput,
 } from "../src/attention";
 import { probeOptionalIntegrations } from "../src/adapters";
@@ -172,6 +172,35 @@ it("deduplicates an open key, refreshing evidence and raising severity", () => {
   expect(first.item).toMatchObject({ severity: "medium", occurrences: 1, evidence: "old.ts:1" });
 });
 
+it("loads legacy KV items and preserves, replaces or clears the reply thread on dedupe", async () => {
+  const kv = memoryKv();
+  const store = createHarnessStore(kv);
+  const { item } = upsertAttentionItem([], { ...creation, dedupeKey: "rollout" }, now);
+  const legacy = { ...item };
+  for (const field of ["replyThreadId", "replyDeliveredAt", "replyDeliveryError"]) {
+    Reflect.deleteProperty(legacy, field);
+  }
+  await kv.set("harness:attention", [legacy]);
+  const items = await store.getAttentionItems();
+  expect(items[0]).toMatchObject({ replyThreadId: null, replyDeliveredAt: null, replyDeliveryError: null });
+  const input = { ...creation, dedupeKey: "rollout" };
+  const first = upsertAttentionItem(items, { ...input, replyThreadId: " thread-lead-01 " }, later);
+  expect(first).toMatchObject({ deduplicated: true, item: { id: item.id, replyThreadId: "thread-lead-01" } });
+  const retained = upsertAttentionItem(first.items, input, later);
+  expect(retained.item.replyThreadId).toBe("thread-lead-01");
+  const updated = upsertAttentionItem(retained.items, { ...input, replyThreadId: "thread-review-01" }, later);
+  expect(updated.item.replyThreadId).toBe("thread-review-01");
+  expect(upsertAttentionItem(updated.items, { ...input, replyThreadId: null }, later).item.replyThreadId).toBeNull();
+});
+
+it.each(["--flag", "thread lead", "thread\u0000lead", "a".repeat(121)])(
+  "rejects an unsafe or overlong reply destination (%j)", (replyThreadId) => {
+    const { item } = upsertAttentionItem([], creation, now);
+    expect(AttentionItemSchema.safeParse({ ...item, replyThreadId }).success).toBe(false);
+    expect(() => upsertAttentionItem([], { ...creation, replyThreadId }, now)).toThrow();
+  },
+);
+
 it("keeps the highest severity and clears evidence when explicitly given null", () => {
   const first = upsertAttentionItem([], { ...creation, dedupeKey: "tax", severity: "high", evidence: "tax.ts:2" }, now);
   const result = upsertAttentionItem(first.items, {
@@ -224,6 +253,20 @@ it("resolves a decision with an option, a redacted note, and a timestamp", () =>
     resolvedAt: later.toISOString(), updatedAt: later.toISOString(),
   });
   expect(first.item.status).toBe("open");
+});
+
+it("formats all reply fields safely and keeps unrelated item details out of the reply", () => {
+  const [item] = entries(1);
+  const secret = "sample-credential";
+  const raw = {
+    ...item, id: "att-test", title: `Rollout TOKEN=${secret}`, status: "resolved" as const,
+    taskKey: "EX-1", selectedOption: "pilot", options: [{ key: "pilot", label: `Pilot with Bearer ${secret}` }],
+    resolutionNote: `Start Monday\nPASSWORD=${secret}`, detail: "Internal context",
+  };
+  expect(formatAttentionReplyMessage(raw)).toBe(
+    "Attention att-test — Rollout TOKEN=*** (resolved)\nTask: EX-1\nOption: pilot — Pilot with Bearer ***\nNote: Start Monday\nPASSWORD=***",
+  );
+  expect(formatAttentionReplyMessage(item)).toBe("Attention att-0 — Check a tax edge case (open)");
 });
 
 it("dismisses an open item", () => {
