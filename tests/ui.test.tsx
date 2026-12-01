@@ -1040,9 +1040,9 @@ describe("Attention & Decisions inbox", () => {
 });
 
 it.each([
-  ["en", "Context Watchdog", "Context policy", "Progressive (Recommended)", "Strict", "Soft tokens", "Save", "Hard limit"],
-  ["pt", "Monitor de contexto", "Política de contexto", "Progressiva (Recomendada)", "Estrita", "Tokens de aviso", "Guardar", "Limite crítico"],
-] as const)("edits Watchdog settings and shows live usage in %s", async (locale, title, policy, progressive, strict, soft, save, hard) => {
+  ["en", "Context Watchdog", "Context policy", "Progressive (Recommended)", "Strict", "Soft tokens", "Save", "Hard limit", "Max rework rounds"],
+  ["pt", "Monitor de contexto", "Política de contexto", "Progressiva (Recomendada)", "Estrita", "Tokens de aviso", "Guardar", "Limite crítico", "Máx. rondas de rework"],
+] as const)("edits Watchdog settings and shows live usage in %s", async (locale, title, policy, progressive, strict, soft, save, hard, rework) => {
   const backend = createBackend({ locale, watchdogSnapshots: [
     { threadId: "thread-orchestrator", title: "Release coordination", usedTokens: 310_000,
       modelContextWindow: 400_000, percent: 77.5, activeChildren: 0, updatedAt: "2026-11-30T12:00:00Z" },
@@ -1056,9 +1056,17 @@ it.each([
   expect((select.getByRole("radio", { name: progressive }) as HTMLInputElement).checked).toBe(true);
   fireEvent.click(select.getByRole("radio", { name: strict }));
   fireEvent.change(panel.getByRole("spinbutton", { name: soft }), { target: { value: "140000" } });
+  const reworkLimit = panel.getByRole("spinbutton", { name: rework }) as HTMLInputElement;
+  expect(reworkLimit.valueAsNumber).toBe(3);
+  expect(reworkLimit).toHaveAttribute("min", "1");
+  expect(reworkLimit).toHaveAttribute("max", "10");
+  fireEvent.change(reworkLimit, { target: { value: "4" } });
   fireEvent.click(panel.getByRole("button", { name: save }));
-  await waitFor(() => expect(backend.rpc.watchdog_update_config).toHaveBeenCalledWith({ policy: "strict", softTokens: 140_000 }));
+  await waitFor(() => expect(backend.rpc.watchdog_update_config).toHaveBeenCalledWith({
+    policy: "strict", softTokens: 140_000, maxReworkRounds: 4,
+  }));
   await waitFor(() => expect((panel.getByRole("button", { name: save }) as HTMLButtonElement).disabled).toBe(true));
+  expect(reworkLimit.valueAsNumber).toBe(4);
   expect(panel.getByText("thread-orchestrator")).toBeInTheDocument();
   expect(panel.getByText("Release coordination")).toBeInTheDocument();
   expect(panel.getByText(new RegExp(hard))).toHaveTextContent(locale === "en" ? "77.5%" : "77,5%");

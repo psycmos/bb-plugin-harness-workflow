@@ -80,6 +80,8 @@ bb harness compliance review "$receipt_id" --unit format --verdict PASS --lab "$
 
 The first command prepares and stores a receipt. Review its assignments, prompts and warnings before executing. Add `--exclude-provider a,b` to dispatch or plan assignment to omit a comma-separated list of providers. The flag can be repeated. A suspended dispatch requires `--approved-by-owner` after owner approval. A justified `--override-context-limit` is recorded in the audit when it overrides a context block.
 
+For `operationKind: "rework"`, dispatch checks retained receipts for the same task and matches the unit ID or overlapping `ownedPaths`. The fourth round is blocked by default with exit code 2 and a decision in the Attention inbox. Set the limit in Capacity & Guard or with `bb harness watchdog config --max-rework-rounds N` (1–10). Use `--override-rework-limit "<reason>"` for an audited exception.
+
 ## Installation
 
 Once the release appears in BB Community, install it and inspect its settings.

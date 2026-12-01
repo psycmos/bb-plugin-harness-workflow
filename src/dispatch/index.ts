@@ -232,6 +232,29 @@ export function prepareDispatch(
     warnings.push(contextDecision.reason.en);
   }
 
+  const taskKey = manifest.taskKey || null;
+  const reworkDecision = deps.reworkCheck?.({
+    taskKey,
+    operationKind: manifest.operationKind,
+    units: manifest.units.map(({ id, ownedPaths }) => ({ id, ownedPaths })),
+    overrideReason: manifest.overrideReworkLimit || null,
+  });
+  if (reworkDecision?.action === "block") {
+    return {
+      ready: false,
+      blockedBy: "rework-churn",
+      reason: reworkDecision.reason.en,
+      contextDecision,
+      reworkDecision,
+      triage: null,
+      validation: null,
+      excludedProviders,
+      warnings: [...warnings, reworkDecision.reason.en],
+    };
+  }
+  const reworkOverride = reworkDecision?.action === "overridden" ? { reworkDecision } : {};
+  if (reworkOverride.reworkDecision) warnings.push(reworkOverride.reworkDecision.reason.en);
+
   const codeUnits = manifest.units.filter((unit) => unit.kind === "code");
   const hasCodeUnit = codeUnits.length > 0;
   let triage: DispatchTriageRecord = triageRequest(manifest.request, {
@@ -251,7 +274,9 @@ export function prepareDispatch(
         ? ["tdd", "cross-review"]
         : ["plan-wave", "dispatch-wave", "tdd", "cross-review"];
       if (tier === "T3") suggestedSkills.push("risky-changes");
-      triage = { ...triage, variant, recommendedProfile: tier === "T3" ? "quality" : "balanced", suggestedSkills };
+      const recommendedProfile = tier === "T3" ? "quality"
+        : triage.recommendedProfile === "economy" ? "economy" : "balanced";
+      triage = { ...triage, variant, recommendedProfile, suggestedSkills };
     }
   }
   if (triage.variant === "suspended" && !manifest.approvedByOwner) {
@@ -260,6 +285,7 @@ export function prepareDispatch(
       blockedBy: "triage-approval",
       reason: `Shadow triage suspended request (${triage.vetoReasons.join(", ")}); owner approval is required before dispatch`,
       contextDecision,
+      ...reworkOverride,
       triage,
       validation: null,
       excludedProviders,
@@ -267,7 +293,6 @@ export function prepareDispatch(
     };
   }
 
-  const taskKey = manifest.taskKey?.trim() || null;
   const requiresTaskKey = hasCodeUnit || manifest.mode !== "readonly-artifact";
   if (requiresTaskKey && !taskKey) {
     return {
@@ -275,6 +300,7 @@ export function prepareDispatch(
       blockedBy: "missing-task-key",
       reason: "taskKey is required for code units and non-readonly-artifact dispatch modes",
       contextDecision,
+      ...reworkOverride,
       triage,
       validation: null,
       excludedProviders,
@@ -312,6 +338,7 @@ export function prepareDispatch(
         blockedBy: "invalid-owned-paths",
         reason: `Code unit validation failed: ${validation.errors.join("; ")}`,
         contextDecision,
+        ...reworkOverride,
         triage,
         validation,
         excludedProviders,
@@ -469,6 +496,7 @@ export function prepareDispatch(
     profile: manifest.profile,
     triage,
     contextDecision,
+    ...reworkOverride,
     validation,
     excludedProviders,
     lotReview: waveAssignment.lotReview,

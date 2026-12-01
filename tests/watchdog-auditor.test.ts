@@ -2,9 +2,11 @@ import { describe, expect, it } from "vitest";
 import {
   auditPendingReviews,
   auditUntrackedChild,
+  countPriorReworkRounds,
   ComplianceFindingSchema,
   ComplianceSummarySchema,
   DispatchReceiptSchema,
+  evaluateReworkBudget,
   markReceiptUnitReviewed,
   summarizeCompliance,
   upsertComplianceFinding,
@@ -27,12 +29,15 @@ describe("context budget", () => {
   it("validates defaults, ordered limits and snapshot inputs", () => {
     expect(WatchdogConfigSchema.parse({})).toEqual({
       policy: "progressive", softTokens: 150_000, softPercent: 50,
-      hardTokens: 300_000, hardPercent: 75, maxTrackedThreads: 50,
+      hardTokens: 300_000, hardPercent: 75, maxTrackedThreads: 50, maxReworkRounds: 3,
     });
     expect(WatchdogConfigSchema.safeParse({ softTokens: 300_001 }).success).toBe(false);
     expect(WatchdogConfigSchema.safeParse({ softPercent: 76 }).success).toBe(false);
     expect(WatchdogConfigSchema.safeParse({ hardPercent: 100 }).success).toBe(false);
     expect(WatchdogConfigSchema.safeParse({ maxTrackedThreads: 201 }).success).toBe(false);
+    for (const maxReworkRounds of [0, 1.5, 11]) {
+      expect(WatchdogConfigSchema.safeParse({ maxReworkRounds }).success).toBe(false);
+    }
 
     const snapshot = { ...baseSnapshot, usedTokens: 1_334, modelContextWindow: 4_000 };
     expect(ThreadContextSnapshotSchema.parse(snapshot)).toMatchObject({ percent: 33.4, activeChildren: 0 });
@@ -122,7 +127,7 @@ describe("context tracking and handover", () => {
     ];
     expect(summarizeWatchdog(snapshots, { policy: "advisory" })).toEqual({
       policy: "advisory", trackedThreads: 3, softAlerts: 1, hardAlerts: 1,
-      highestUsedTokens: 320_000, highestPercent: 60,
+      highestUsedTokens: 320_000, highestPercent: 60, maxReworkRounds: 3,
     });
     expect(summarizeWatchdog([])).toMatchObject({
       trackedThreads: 0, softAlerts: 0, hardAlerts: 0, highestUsedTokens: 0, highestPercent: 0,
@@ -158,6 +163,58 @@ const receiptInput = {
   executed: true, overrideContextReason: null,
   units: [{ ...reviewUnit, reviewerModelIds: [...reviewUnit.reviewerModelIds], injectedSkills: [...reviewUnit.injectedSkills] }],
 } as const;
+
+describe("rework budget", () => {
+  const args = {
+    taskKey: " TASK-42 ", operationKind: "rework" as const,
+    units: [{ id: "r4", ownedPaths: ["src/parser/index.ts"] }, { id: "independent", ownedPaths: ["src/parse.ts"] }],
+  };
+  const receipt = (id: string, unitId: string, ownedPaths?: string[], extra = {}) => DispatchReceiptSchema.parse({
+    ...receiptInput, id, operationKind: "rework", taskKey: "task-42",
+    units: [{ ...receiptInput.units[0], id: unitId, ownedPaths }], ...extra,
+  });
+  const rounds = [
+    receipt("receipt-1", "r1", [" ./src\\parser//index.ts "]),
+    receipt("receipt-2", "r2", ["src/parser/"]),
+    receipt("receipt-3", "r3", ["src/parser/index.ts"]),
+  ];
+
+  it("counts executed receipts by normalized task, ID or path and counts each receipt once", () => {
+    const sameId = receipt("receipt-id", " R4 ");
+    const duplicateMatch = { ...rounds[0], units: [...rounds[0].units, ...sameId.units] };
+    const receipts = [
+      duplicateMatch, ...rounds.slice(1), sameId,
+      receipt("draft", "r4", [], { executed: false }),
+      receipt("review", "r4", [], { operationKind: "review" }),
+      receipt("other", "r4", [], { taskKey: "TASK-43" }),
+      receipt("similar-path", "r5", ["src/parser/index.ts.bak"]),
+    ];
+    expect(countPriorReworkRounds(receipts, { taskKey: args.taskKey, unitId: "r4", ownedPaths: args.units[0].ownedPaths }))
+      .toEqual({ priorRounds: 4, matchedReceiptIds: ["receipt-1", "receipt-2", "receipt-3", "receipt-id"] });
+    expect(countPriorReworkRounds([sameId], { taskKey: null, unitId: "r4", ownedPaths: [] }).priorRounds).toBe(0);
+    expect(sameId).toMatchObject({ overrideReworkReason: null, units: [{ ownedPaths: [] }] });
+  });
+
+  it("blocks the fourth round after three renamed rounds and supports an audited exception", () => {
+    for (let prior = 0; prior < 3; prior++) {
+      expect(evaluateReworkBudget(args, rounds.slice(0, prior))).toMatchObject({ action: "allow", exceededUnits: [] });
+    }
+    const blocked = evaluateReworkBudget({ ...args, overrideReason: " \n " }, rounds);
+    expect(blocked).toMatchObject({
+      action: "block", maxReworkRounds: 3,
+      exceededUnits: [{ unitId: "r4", priorRounds: 3, matchedReceiptIds: ["receipt-1", "receipt-2", "receipt-3"] }],
+    });
+    for (const reason of Object.values(blocked.reason)) expect(reason).toMatch(/r4.*3.*3/);
+    expect(evaluateReworkBudget(args, rounds, 4).action).toBe("allow");
+    const overridden = evaluateReworkBudget({ ...args, overrideReason: ` TOKEN=demo-secret \n ${"x".repeat(260)} ` }, rounds);
+    expect(overridden).toMatchObject({ action: "overridden", exceededUnits: blocked.exceededUnits });
+    expect(overridden.overrideReason).toHaveLength(240);
+    expect(overridden.overrideReason).toMatch(/^TOKEN=\*\*\* x+\.\.\.$/);
+    for (const operationKind of ["review", "cleanup", "new-wave"] as const) {
+      expect(evaluateReworkBudget({ ...args, operationKind }, rounds)).toMatchObject({ action: "allow", exceededUnits: [] });
+    }
+  });
+});
 
 describe("blind review audit", () => {
   it("validates receipts and supplies defaults for review state", () => {
@@ -247,14 +304,14 @@ describe("compliance findings", () => {
     const findings = [
       untracked,
       ...auditPendingReviews([receipt]),
-      ...(["context-soft", "context-hard", "context-override", "guard-bypass"] as const).map((kind) => ({
+      ...(["context-soft", "context-hard", "context-override", "guard-bypass", "rework-churn", "rework-override"] as const).map((kind) => ({
         ...untracked, id: kind, dedupeKey: kind, kind,
       })),
     ];
 
     expect(ComplianceSummarySchema.parse(summarizeCompliance([receipt, draft], findings))).toEqual({
       totalReceipts: 2, executedReceipts: 1, pendingBlindReviews: 1,
-      driftFindings: 3, contextBreaches: 2, overrideCount: 1,
+      driftFindings: 4, contextBreaches: 2, overrideCount: 2,
     });
   });
 });

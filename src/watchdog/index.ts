@@ -124,6 +124,7 @@ export function summarizeWatchdog(
   const parsedConfig = WatchdogConfigSchema.parse(config);
   const summary = {
     policy: parsedConfig.policy,
+    maxReworkRounds: parsedConfig.maxReworkRounds,
     trackedThreads: snapshots.length,
     softAlerts: 0,
     hardAlerts: 0,

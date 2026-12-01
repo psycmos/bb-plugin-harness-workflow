@@ -45,7 +45,10 @@ export const pt: Messages = {
     policy: "Política de contexto",
     policies: { progressive: "Progressiva", advisory: "Consultiva", strict: "Estrita" },
     recommended: "Recomendada",
-    limits: { softTokens: "Tokens de aviso", softPercent: "% de aviso", hardTokens: "Tokens críticos", hardPercent: "% crítica" },
+    limits: {
+      softTokens: "Tokens de aviso", softPercent: "% de aviso", hardTokens: "Tokens críticos", hardPercent: "% crítica",
+      maxReworkRounds: "Máx. rondas de rework",
+    },
     levels: { ok: "Dentro dos limites", soft: "Limite de aviso", hard: "Limite crítico" },
     invalidLimits: "Os limites críticos têm de ser iguais ou superiores aos limites de aviso.",
     loadError: "Não foi possível carregar o monitor de contexto.",

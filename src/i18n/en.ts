@@ -1,3 +1,5 @@
+import type { WatchdogLimitLabels } from "./types";
+
 export const en = {
   plugin: {
     name: "Harness Workflow",
@@ -43,7 +45,10 @@ export const en = {
     policy: "Context policy",
     policies: { progressive: "Progressive", advisory: "Advisory", strict: "Strict" },
     recommended: "Recommended",
-    limits: { softTokens: "Soft tokens", softPercent: "Soft %", hardTokens: "Hard tokens", hardPercent: "Hard %" },
+    limits: {
+      softTokens: "Soft tokens", softPercent: "Soft %", hardTokens: "Hard tokens", hardPercent: "Hard %",
+      maxReworkRounds: "Max rework rounds",
+    } satisfies WatchdogLimitLabels,
     levels: { ok: "Within limits", soft: "Soft limit", hard: "Hard limit" },
     invalidLimits: "Hard limits must be at least as high as soft limits.",
     loadError: "Could not load the Context Watchdog.",

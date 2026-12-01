@@ -1,4 +1,7 @@
 import { canonicalLab } from "../lab-aliases.js";
+import { pathInfo, pathsOverlap } from "../engine/wave-selector.js";
+import { sanitizeAuditPreview } from "../guard/rules.js";
+import { DEFAULT_WATCHDOG_CONFIG, type ContextOperationKind } from "../watchdog/index.js";
 import {
   ComplianceFindingSchema,
   ReceiptUnitReviewSchema,
@@ -8,9 +11,77 @@ import {
   type DispatchReceipt,
   type DispatchReceiptUnit,
   type ReceiptUnitReview,
+  type ReworkBudgetDecision,
 } from "./types.js";
 
 export * from "./types.js";
+
+type ReworkScope = {
+  taskKey: string | null;
+  unitId: string;
+  ownedPaths: readonly string[];
+};
+
+function normalizedPaths(paths: readonly string[]): string[] {
+  return paths.map(pathInfo).filter(({ invalid }) => !invalid).map(({ normalized }) => normalized);
+}
+
+export function countPriorReworkRounds(receipts: readonly DispatchReceipt[], scope: ReworkScope) {
+  const taskKey = scope.taskKey?.trim().toLowerCase() ?? null;
+  const unitId = scope.unitId.trim().toLowerCase();
+  const paths = normalizedPaths(scope.ownedPaths);
+  const matchedReceiptIds: string[] = [];
+  for (const receipt of receipts) {
+    if (receipt.executed !== true || receipt.operationKind !== "rework" ||
+        (receipt.taskKey?.trim().toLowerCase() ?? null) !== taskKey) continue;
+
+    if (receipt.units.some((unit) =>
+      unit.id.trim().toLowerCase() === unitId ||
+      normalizedPaths(unit.ownedPaths).some((other) => paths.some((path) => pathsOverlap(path, other))),
+    )) matchedReceiptIds.push(receipt.id);
+  }
+  return { priorRounds: matchedReceiptIds.length, matchedReceiptIds };
+}
+
+export function evaluateReworkBudget(
+  args: {
+    taskKey: string | null;
+    operationKind: ContextOperationKind;
+    units: readonly { id: string; ownedPaths: readonly string[] }[];
+    overrideReason?: string | null;
+  },
+  receipts: readonly DispatchReceipt[],
+  maxReworkRounds = DEFAULT_WATCHDOG_CONFIG.maxReworkRounds,
+): ReworkBudgetDecision {
+  const exceededUnits: ReworkBudgetDecision["exceededUnits"] = [];
+  if (args.operationKind === "rework") {
+    for (const { id, ownedPaths } of args.units) {
+      const count = countPriorReworkRounds(receipts, { taskKey: args.taskKey, unitId: id, ownedPaths });
+      if (count.priorRounds >= maxReworkRounds) exceededUnits.push({ unitId: id, ...count });
+    }
+  }
+  const decision = { maxReworkRounds, exceededUnits };
+  if (exceededUnits.length === 0) return {
+    ...decision, action: "allow", overrideReason: null,
+    reason: { en: "Rework budget permits this operation.", pt: "O limite de rework permite esta operação." },
+  };
+
+  const justification = args.overrideReason?.trim();
+  const overrideReason = justification
+    ? sanitizeAuditPreview(justification.replace(/[\u0000-\u001f\u007f-\u009f]/g, " "), 240) || "[redacted]"
+    : null;
+  const units = exceededUnits.map(({ unitId, priorRounds }) => `${unitId} (${priorRounds}/${maxReworkRounds})`).join(", ");
+  return {
+    ...decision, action: overrideReason ? "overridden" : "block", overrideReason,
+    reason: overrideReason ? {
+      en: `Rework limit overridden. Prior rounds / limit: ${units}.`,
+      pt: `Excepção ao limite de rework. Rondas anteriores / limite: ${units}.`,
+    } : {
+      en: `Rework limit reached. Prior rounds / limit: ${units}.`,
+      pt: `Limite de rework atingido. Rondas anteriores / limite: ${units}.`,
+    },
+  };
+}
 
 function finding(input: ComplianceFindingInput): ComplianceFinding {
   return ComplianceFindingSchema.parse({
@@ -130,7 +201,7 @@ export function summarizeCompliance(
   }
   for (const { kind } of findings) {
     if (kind === "context-soft" || kind === "context-hard") summary.contextBreaches++;
-    else if (kind === "context-override") summary.overrideCount++;
+    else if (kind === "context-override" || kind === "rework-override") summary.overrideCount++;
     else summary.driftFindings++;
   }
   return summary;

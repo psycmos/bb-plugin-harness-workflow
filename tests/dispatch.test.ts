@@ -253,9 +253,9 @@ describe("prepareDispatch", () => {
   });
 
   it.each([
-    { codeTiers: ["T1"] as const, variant: "direct", tier: "T1", profile: "balanced", skills: ["tdd", "cross-review"] },
-    { codeTiers: ["T1", "T1"] as const, variant: "wave_lot", tier: "T1", profile: "balanced", skills: ["tdd", "cross-review"] },
-    { codeTiers: ["T2"] as const, variant: "wave_lot", tier: "T2", profile: "balanced", skills: ["tdd", "cross-review"] },
+    { codeTiers: ["T1"] as const, variant: "direct", tier: "T1", profile: "economy", skills: ["tdd", "cross-review"] },
+    { codeTiers: ["T1", "T1"] as const, variant: "wave_lot", tier: "T1", profile: "economy", skills: ["tdd", "cross-review"] },
+    { codeTiers: ["T2"] as const, variant: "wave_lot", tier: "T2", profile: "economy", skills: ["tdd", "cross-review"] },
     { codeTiers: ["T3", "T2"] as const, variant: "wave_lot", tier: "T3", profile: "quality", skills: ["tdd", "cross-review", "risky-changes"] },
   ])("triages a read-only audit with code units $codeTiers as $variant at $tier", ({ codeTiers, variant, tier, profile, skills }) => {
     const result = prepareDispatch({
@@ -274,6 +274,7 @@ describe("prepareDispatch", () => {
   });
 
   it("blocks when contextCheck returns block and forwards operationKind and overrideReason", () => {
+    const reworkCheck = vi.fn();
     const contextCheck = vi.fn(() => ({
       action: "block" as const,
       level: "hard" as const,
@@ -287,14 +288,49 @@ describe("prepareDispatch", () => {
         overrideContextLimit: null,
         units: [{ id: "u1", title: "Parser", ownedPaths: ["src/parser.ts"], prompt: "Build parser" }],
       },
-      { pluginDir, models: DEFAULT_MODELS, now, contextCheck },
+      { pluginDir, models: DEFAULT_MODELS, now, contextCheck, reworkCheck },
     );
     expect(contextCheck).toHaveBeenCalledWith({ operationKind: "new-wave", overrideReason: null });
+    expect(reworkCheck).not.toHaveBeenCalled();
     expect(result.ready).toBe(false);
     if (!result.ready) {
       expect(result.blockedBy).toBe("context-budget");
       expect(result.contextDecision?.action).toBe("block");
     }
+  });
+
+  it("blocks exhausted rework or returns the override decision and warning", () => {
+    const manifest = {
+      taskKey: " TASK-42 ", request: "Fix parser", operationKind: "rework",
+      units: [{ id: "r4", title: "Parser", ownedPaths: ["src/parser.ts"], prompt: "Fix parser" }],
+    } as const;
+    const decision = {
+      action: "block" as const, maxReworkRounds: 3, overrideReason: null,
+      exceededUnits: [{ unitId: "r4", priorRounds: 3, matchedReceiptIds: ["receipt-1", "receipt-2", "receipt-3"] }],
+      reason: { en: "Rework limit reached", pt: "Limite de rework atingido" },
+    };
+    const contextDecision = {
+      action: "warn" as const, level: "soft" as const,
+      reason: { en: "Context warning", pt: "Aviso de contexto" },
+    };
+    const reworkCheck = vi.fn().mockReturnValueOnce(decision);
+    const deps = { pluginDir, models: DEFAULT_MODELS, now, contextCheck: () => contextDecision, reworkCheck };
+    expect(prepareDispatch(manifest, deps)).toMatchObject({
+      ready: false, blockedBy: "rework-churn", reason: decision.reason.en, reworkDecision: decision,
+      warnings: [contextDecision.reason.en, decision.reason.en],
+    });
+    const override = {
+      ...decision, action: "overridden" as const, overrideReason: "Final round",
+      reason: { en: "Rework limit overridden", pt: "Excepção ao limite de rework" },
+    };
+    reworkCheck.mockReturnValueOnce(override);
+    expect(prepareDispatch({ ...manifest, overrideReworkLimit: " Final round " }, deps)).toMatchObject({
+      ready: true, reworkDecision: override, warnings: expect.arrayContaining([override.reason.en]),
+    });
+    expect(reworkCheck.mock.calls).toEqual([
+      [{ taskKey: "TASK-42", operationKind: "rework", units: [{ id: "r4", ownedPaths: ["src/parser.ts"] }], overrideReason: null }],
+      [{ taskKey: "TASK-42", operationKind: "rework", units: [{ id: "r4", ownedPaths: ["src/parser.ts"] }], overrideReason: "Final round" }],
+    ]);
   });
 
   it("blocks suspended shadow triage requests unless approvedByOwner is true", () => {
