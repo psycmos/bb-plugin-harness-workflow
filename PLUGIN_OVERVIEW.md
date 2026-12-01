@@ -1,33 +1,25 @@
 # Harness Workflow
 
-Harness Workflow is a standalone, zero-fork, bilingual (**EN + PT**) multi-agent engineering workflow plugin for BB. It validates wave plans, assigns authors and independent cross-lab reviewers, triages incoming requests in shadow mode, and evaluates potentially destructive commands with a sanitized audit trail. Optional integrations (`crew`, `firstmate-crew`, `account-pool-balanced`, and dynamic ACP providers) enhance runtime health, capacity, and model discovery automatically through standard BB APIs.
+Stop long-running multi-agent BB sessions from drifting, looping forever, or burning the wrong subscription quota. Harness Workflow puts **mechanical guardrails outside the LLM's context window** — standalone, zero-fork, and bilingual (**EN + PT**).
 
-## Release surfaces
+## What you get
 
-- **1 sidebar panel (`navPanel`):** Overview (with the Attention & Decisions inbox), Team & Templates (with bilingual role guide modals), Shadow Decider, and full-height Capacity & Guard.
-- **29 typed RPC methods:** Zod-validated access to status, locale, team templates, wave planning, shadow triage, 6 Guard Rule Packs, attention, Watchdog, Dispatch and Compliance.
-- **1 CLI command (`bb harness`):** `status`, `triage`, `plan validate`, `plan assign`, `watchdog status/config/check`, `dispatch`, `compliance status/review`, `templates`, `guard status|mode|check`, `attention list|add|resolve|clear`, `skills list`, and `doctor`.
-- **1 declarative setting:** default interface language (`defaultLocale`, `en` or `pt`).
-- **1 realtime channel:** `harness-changed` for live view refreshes across open panels.
-- **15 curated MIT skills:** portable workflow guidance from intake and wave planning to TDD, cross-lab review, guardrails, retrospective, and `side-findings`.
+- **Context Watchdog (2-tier progressive):** Tracks orchestrator token usage (`150k / 50%` soft handover warning, `300k / 75%` hard ceiling) with `progressive`, `advisory`, and `strict` policies. Never interrupts active `review`, `rework`, or `cleanup` turns; blocks only new waves at the ceiling unless an audited `--override-context-limit` is provided.
+- **Rework CHURN Breaker (`max 3 rounds`):** Stops infinite review-patch loops mechanically after three executed rework rounds — even when an agent renames the unit ID across retries while touching the same `ownedPaths` — and escalates a 3-option decision card straight to you.
+- **Unified Multi-Lab Dispatch (`bb harness dispatch`):** One atomic command checks context budget, runs shadow triage, validates disjoint `ownedPaths`, excludes quota-constrained providers (`--exclude-provider claude`), picks real live models across distinct labs, provisions Git worktrees only for `code` units (personal workspaces for `readonly` and `artifact`), injects skills, and seals SHA-256 receipts with mandatory cross-lab blind review.
+- **Attention & Decisions inbox with 1-Click Reply:** Side findings, CHURN escalations, and blockers surface as structured cards with Recommended options and a read-only mirror of `crew`. Clicking **Resolve** (or running `bb harness attention resolve`) automatically sends your answer back to the waiting thread (`--reply-thread` / `--reply-self`).
+- **6-Pack Command Guard (`Advisory` to `Enforce`):** Protects filesystem, Git history, secrets, databases, runtime plugins, and harness discipline (raw `bb thread spawn`, sync `bb thread wait`, ad-hoc integrator sends) with sanitized audit previews.
+- **15 curated MIT skills & full UI:** Portable workflow skills from intake and planning to TDD, cross-lab review, risky changes, retrospective, and `side-findings`, backed by a 4-tab sidebar panel, 29 typed RPC methods, and `bb harness` CLI.
 
-## Context, dispatch and review
+## 30-second Quickstart
 
-- **Context Watchdog** tracks token use, raises threshold alerts and drafts a handover. Progressive, advisory and strict policies are configurable in Capacity & Guard and through `bb harness watchdog`.
-- **Unified Dispatch** uses `bb harness dispatch` to prepare a manifest against live capacity, triage and context. Apply repeatable `--exclude-provider` flags and review the assignments before spawning with `--execute`.
-- **Compliance Auditor** keeps bounded receipts, records overrides and reports pending blind reviews through `bb harness compliance`.
-- **Rework budget** blocks further rework after three executed rework rounds by default. Within a task, matching unit IDs or overlapping owned paths count. A block opens an Attention decision. `--max-rework-rounds` sets the limit, and `--override-rework-limit` requires an audited reason.
+- Check live integrations, guard mode, and pool health: `bb harness status`
+- Preview a multi-lab wave without touching a busy subscription: `bb harness dispatch wave.json --exclude-provider claude`
+- Raise a decision that replies back to the current thread on click: `bb harness attention add --kind decision --title "Choose rollout" --option "a*:Pilot first" --option "b:Full rollout" --reply-self`
+- Verify pending blind reviews and overrides: `bb harness compliance status`
 
-## Attention & Decisions inbox
+## Works standalone, supercharges BB plugins
 
-- Findings and decisions that appear outside the current task are raised as visible items with severity, evidence, options and a dedupe key, instead of dying in a chat paragraph.
-- A decision holds only the unit that depends on it. One-click Attention reply delivery sends the owner's answer to the waiting BB thread when they select **Resolve** or run `bb harness attention resolve`. Set the destination with `--reply-thread` or `--reply-self` when raising the item.
-- Items waiting on you in an installed `crew` appear in the same inbox through a read-only mirror. Harness Workflow never changes crew state.
-- The `side-findings` skill keeps delegated work visible in BB child threads. Enable `Disable provider subagents` on the Claude Code and Codex providers.
+Zero forks and zero external telemetry. Works out of the box in standalone mode and automatically detects `crew`, `firstmate-crew`, `account-pool-balanced` / `account-pool`, and ACP providers when installed. Audit trails and attention messages are sanitized and bounded locally in BB plugin storage.
 
-## Security and data
-
-- Triage runs strictly in **shadow mode** and never mutates workspace state.
-- The command guard defaults to **advisory mode** and requires explicit confirmation to enable `enforce` mode.
-- Audit previews are bounded and sanitized before persistence in BB's local plugin storage, with zero external telemetry.
-- Read the [architecture guide (EN)](https://github.com/psycmos/bb-plugin-harness-workflow/blob/main/docs/HOW-IT-WORKS.md), the [guia de arquitectura (PT)](https://github.com/psycmos/bb-plugin-harness-workflow/blob/main/docs/HOW-IT-WORKS.pt.md), and the [security and portability defence](https://github.com/psycmos/bb-plugin-harness-workflow/blob/main/docs/DEFESA.md).
+Read the [architecture guide (EN)](https://github.com/psycmos/bb-plugin-harness-workflow/blob/main/docs/HOW-IT-WORKS.md), the [guia de arquitectura (PT)](https://github.com/psycmos/bb-plugin-harness-workflow/blob/main/docs/HOW-IT-WORKS.pt.md), and the [security and portability defence](https://github.com/psycmos/bb-plugin-harness-workflow/blob/main/docs/DEFESA.md).

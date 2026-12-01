@@ -107,7 +107,10 @@ describe("portable distribution", () => {
     expect(lock.version).toBe(pkg.version);
     expect(lock.packages[""].version).toBe(pkg.version);
     expect(pkg.description).toContain("15 curated MIT skills");
-    expect(pkg.description).toContain("Context Watchdog, Unified Dispatch (bb harness dispatch), Compliance Auditor, 6 Guard Rule Packs");
+    expect(pkg.description).toContain("Context Watchdog");
+    expect(pkg.description).toContain("Unified Dispatch (bb harness dispatch)");
+    expect(pkg.description).toContain("Compliance Auditor");
+    expect(pkg.description).toContain("6 Guard Rule Packs");
     expect(Date.parse(manifest.plugins[0].updatedAt)).toBeGreaterThan(Date.parse(manifest.plugins[0].publishedAt));
     expect(pkg.bb.description).toContain("Attention & Decisions inbox");
     expect(manifest.schemaVersion).toBe(2);

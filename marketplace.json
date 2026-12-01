@@ -2,7 +2,7 @@
   "schemaVersion": 2,
   "name": "harness-workflow",
   "displayName": "BB Harness Workflow",
-  "description": "Bilingual BB workflow with Context Watchdog, Unified Dispatch (bb harness dispatch), Compliance Auditor, 6 Guard Rule Packs, wave planning, an Attention & Decisions inbox and 15 curated MIT skills.",
+  "description": "Keep multi-agent BB teams from drifting, looping forever, or burning the wrong quota: Context Watchdog, 3-round CHURN breaker, Unified Dispatch (bb harness dispatch), Compliance Auditor, 6 Guard Rule Packs, Attention & Decisions inbox with 1-click reply, and 15 curated MIT skills (EN/PT).",
   "categories": [
     {
       "id": "tasks-and-workflows",
@@ -15,7 +15,7 @@
     {
       "id": "harness-workflow",
       "displayName": "Harness Workflow",
-      "description": "Bilingual BB workflow with Context Watchdog, Unified Dispatch (bb harness dispatch), Compliance Auditor, 6 Guard Rule Packs, wave planning, an Attention & Decisions inbox and 15 curated MIT skills.",
+      "description": "Keep multi-agent BB teams from drifting, looping forever, or burning the wrong quota: Context Watchdog, 3-round CHURN breaker, Unified Dispatch (bb harness dispatch), Compliance Auditor, 6 Guard Rule Packs, Attention & Decisions inbox with 1-click reply, and 15 curated MIT skills (EN/PT).",
       "icon": {
         "url": "./assets/icon.svg"
       },
