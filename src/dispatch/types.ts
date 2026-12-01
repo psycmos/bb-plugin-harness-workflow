@@ -2,6 +2,8 @@ import { z } from "zod";
 import {
   profileIdSchema,
   tierSchema,
+  triageRecordSchema,
+  triageVariantSchema,
   type CatalogModel,
   type LocalizedText,
   type ProfileId,
@@ -9,7 +11,6 @@ import {
   type RoleId,
   type TaskAssignment,
   type Tier,
-  type TriageRecord,
   type ValidationResult,
   type WaveAssignmentResult,
 } from "../engine/types";
@@ -17,11 +18,20 @@ import {
 const safeSkillSlug = /^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$/;
 const unitIdPattern = /^[A-Za-z0-9._-]{1,64}$/;
 const controlChars = /[\x00-\x1f]/;
+const projectIdSchema = z
+  .string()
+  .trim()
+  .min(1)
+  .max(80)
+  .refine((value) => !value.startsWith("-") && !controlChars.test(value), "projectId must be a safe identifier");
 
 export const DispatchModeSchema = z.enum(["wave-graph", "draft-pr", "readonly-artifact", "t1-fast"]);
 export const DispatchUnitKindSchema = z.enum(["code", "readonly", "artifact"]);
 export const DispatchOperationKindSchema = z.enum(["new-wave", "review", "rework", "cleanup"]);
 export const DispatchWorkspaceModeSchema = z.enum(["new-worktree", "existing-workspace", "personal-workspace"]);
+export const DispatchTriageRecordSchema = triageRecordSchema.extend({
+  variant: z.enum([...triageVariantSchema.options, "fast_path", "wave"]),
+});
 export const DispatchBlockedReasonSchema = z.enum([
   "context-budget",
   "triage-approval",
@@ -37,6 +47,7 @@ export const DispatchUnitInputSchema = z.object({
   domain: z.string().trim().min(1).default("general"),
   ownedPaths: z.array(z.string()).default([]),
   verifyCmd: z.string().default("npm test"),
+  projectId: projectIdSchema.optional(),
   workspacePath: z
     .string()
     .max(512)
@@ -70,13 +81,7 @@ export const DispatchManifestSchema = z.object({
   mode: DispatchModeSchema.default("draft-pr"),
   operationKind: DispatchOperationKindSchema.default("new-wave"),
   profile: profileIdSchema.default("balanced"),
-  projectId: z
-    .string()
-    .trim()
-    .min(1)
-    .max(80)
-    .refine((value) => !value.startsWith("-") && !controlChars.test(value), "projectId must be a safe identifier")
-    .optional(),
+  projectId: projectIdSchema.optional(),
   baseBranch: z
     .string()
     .trim()
@@ -108,6 +113,7 @@ export type DispatchUnitKind = z.infer<typeof DispatchUnitKindSchema>;
 export type DispatchOperationKind = z.infer<typeof DispatchOperationKindSchema>;
 export type DispatchWorkspaceMode = z.infer<typeof DispatchWorkspaceModeSchema>;
 export type DispatchBlockedReason = z.infer<typeof DispatchBlockedReasonSchema>;
+export type DispatchTriageRecord = z.infer<typeof DispatchTriageRecordSchema>;
 export type DispatchUnitInput = z.input<typeof DispatchUnitInputSchema>;
 export type DispatchUnit = z.output<typeof DispatchUnitInputSchema>;
 export type DispatchManifestInput = z.input<typeof DispatchManifestSchema>;
@@ -147,6 +153,7 @@ export type DispatchReceiptUnitPayload = {
   verifyCmd: string;
   workspaceMode: DispatchWorkspaceMode;
   workspaceTarget: string | null;
+  projectId?: string;
   provider: string;
   model: string;
   lab: string;
@@ -216,7 +223,7 @@ export type PrepareDispatchBlocked = {
   blockedBy: DispatchBlockedReason;
   reason: string;
   contextDecision: ContextCheckDecision | null;
-  triage: TriageRecord | null;
+  triage: DispatchTriageRecord | null;
   validation: ValidationResult | null;
   excludedProviders: string[];
   warnings: string[];
@@ -231,7 +238,7 @@ export type PrepareDispatchReady = {
   operationKind: DispatchOperationKind;
   taskKey: string | null;
   profile: ProfileId;
-  triage: TriageRecord;
+  triage: DispatchTriageRecord;
   contextDecision: ContextCheckDecision | null;
   validation: ValidationResult | null;
   excludedProviders: string[];

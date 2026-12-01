@@ -941,9 +941,29 @@ it("normalizes ACP models with their CLI routes and preserves nested model names
     { id: "acp-opencode-zai/zai-coding-plan/glm-5.4", provider: "acp-opencode-zai", model: "zai-coding-plan/glm-5.4" },
     { id: "codex/gpt-6.2-sol", provider: "codex", model: "gpt-6.2-sol" },
     { id: "acp-opencode-nvidia/deepseek-ai/deepseek-v4.1-flash", provider: "acp-opencode-nvidia", model: "deepseek-ai/deepseek-v4.1-flash" },
-    { id: "acp-opencode-nvidia/nvidia/deepseek-ai/deepseek-v4.1-flash", provider: "acp-opencode-nvidia", model: "nvidia/deepseek-ai/deepseek-v4.1-flash" },
   ]);
   expect(models).toHaveBeenCalledWith({ providerId: "acp-opencode-nvidia" });
+});
+
+it("deduplicates exact IDs and equivalent ACP routes across discovery sources", async () => {
+  const provider = "acp-example-vendor";
+  const bb = { sdk: { providers: { models: async () => ({
+    models: [
+      { provider, model: "vendor/lab/model" },
+      { provider, model: "lab/model", label: "Canonical model" },
+    ],
+    providers: [{ id: provider, models: [
+      { model: "lab/model" },
+      { model: "vendor/lab/other-model" },
+      { model: "other/lab/model" },
+    ] }],
+  }) } } } as unknown as Parameters<typeof plugin>[0];
+
+  await expect(createBbRuntimeProbe(bb).listProviderModels?.()).resolves.toEqual([
+    { id: `${provider}/lab/model`, provider, model: "lab/model", label: "Canonical model" },
+    { id: `${provider}/vendor/lab/other-model`, provider, model: "vendor/lab/other-model" },
+    { id: `${provider}/other/lab/model`, provider, model: "other/lab/model" },
+  ]);
 });
 
 it("tracks and deduplicates hard context reports, validates thresholds and checks the latest snapshot", async () => {
@@ -977,6 +997,18 @@ const dispatchManifest = {
     { id: "format", title: "Format", ownedPaths: ["src/format.ts"], prompt: "Implement formatting." },
   ],
 };
+
+it("accepts hybrid wave triage in the dispatch RPC output", async () => {
+  const { service } = setup();
+  const prepared = await service.dispatch_prepare({ manifest: {
+    ...dispatchManifest,
+    request: "Read-only audit of the docs alongside report work",
+    units: [...dispatchManifest.units, { id: "audit", title: "Audit", kind: "readonly", prompt: "Check the docs" }],
+  } });
+  expect(rpcContract.dispatch_prepare.output.parse(prepared)).toMatchObject({
+    ready: true, triage: { variant: "wave", tier: "T2", flags: { readOnly: false } },
+  });
+});
 
 it("assigns and prepares live coding models from distinct labs with only live overrides", async () => {
   const discovered = [

@@ -1,6 +1,6 @@
 {
   "name": "bb-plugin-harness-workflow",
-  "version": "0.3.1",
+  "version": "0.3.2",
   "description": "Bilingual BB workflow with Context Watchdog, Unified Dispatch (bb harness dispatch), Compliance Auditor, 6 Guard Rule Packs, wave planning, an Attention & Decisions inbox and 15 curated MIT skills.",
   "license": "MIT",
   "type": "module",
