@@ -472,11 +472,12 @@ function normalizeModels(entries: unknown[], providerId?: string) {
     const { data } = modelRowSchema.safeParse(entry);
     if (!data) return [];
     const separator = data.id?.indexOf("/") ?? -1;
-    const provider = data.provider ?? data.providerId ?? data.routeProviderId ?? providerId
+    const provider = data.routeProviderId ?? providerId ?? data.providerId ?? data.provider
       ?? (separator > 0 ? data.id?.slice(0, separator) : undefined);
-    const model = data.model ?? (provider && data.id?.startsWith(provider + "/")
-      ? data.id.slice(provider.length + 1) : data.id);
-    if (!provider || !model || !/^[^/\s]+$/.test(provider) || !/^[^/\s]+(?:\/[^/\s]+)*$/.test(model)) return [];
+    const modelId = data.model ?? data.id;
+    if (!provider || !modelId || !/^[^/\s]+$/.test(provider)) return [];
+    const model = modelId.startsWith(provider + "/") ? modelId.slice(provider.length + 1) : modelId;
+    if (!/^[^/\s]+(?:\/[^/\s]+)*$/.test(model)) return [];
     const label = data.label ?? data.displayName;
     return [{ id: `${provider}/${model}`, provider, model, ...(label ? { label } : {}) }];
   });
@@ -640,7 +641,14 @@ export function createHarnessService({
 
   async function runtime() {
     const state = await probeOptionalIntegrations(probe);
-    return { ...state, catalog: mergeDynamicModels(DEFAULT_MODELS, state.models) };
+    const catalog = mergeDynamicModels(DEFAULT_MODELS, state.models);
+    const liveIds = new Set(state.models.map(({ id }) => id));
+    const liveModels = catalog.filter(({ id }) => liveIds.has(id));
+    const liveCodingModels = liveModels.filter(({ tiers }) => tiers.length > 0);
+    return {
+      ...state, catalog, liveModels,
+      assignmentModels: liveCodingModels.length > 0 ? liveCodingModels : catalog,
+    };
   }
 
   async function readCrewItems() {
@@ -765,7 +773,7 @@ export function createHarnessService({
 
   async function prepare(input: RpcInput<"dispatch_prepare">) {
     const { manifest, pluginDir: skillsDir, ...metrics } = dispatchInput.parse(input);
-    const [{ catalog, capacity }, team] = await Promise.all([runtime(), store.getTeam()]);
+    const [{ assignmentModels: models, capacity }, team] = await Promise.all([runtime(), store.getTeam()]);
     return mutate(async () => {
       const [config, snapshot] = await Promise.all([store.getWatchdogConfig(), contextSnapshot(metrics, true)]);
       const evaluation = snapshot && evaluateContextBudget(snapshot, config, {
@@ -795,8 +803,8 @@ export function createHarnessService({
         };
       }
       const prepared = prepareDispatch(manifest, {
-        pluginDir: skillsDir ?? pluginDir, models: catalog, poolUsage: capacity.usageMap,
-        roleOverrides: availableOverrides(team, catalog),
+        pluginDir: skillsDir ?? pluginDir, models, poolUsage: capacity.usageMap,
+        roleOverrides: availableOverrides(team, models),
         contextCheck: contextDecision ? () => contextDecision : undefined,
         parentThreadId: metrics.threadId ?? null,
       });
@@ -1043,9 +1051,9 @@ export function createHarnessService({
       try {
         const { content, wave, profile, excludeProviders } = rpcContract.plan_assign.input.parse(input);
         const plan = parsePlanInput(content);
-        const [{ catalog, capacity }, team] = await Promise.all([runtime(), store.getTeam()]);
+        const [{ assignmentModels: models, capacity }, team] = await Promise.all([runtime(), store.getTeam()]);
         const result = assignWave(plan, {
-          wave, profile, excludeProviders, models: catalog, poolUsage: capacity.usageMap, roleOverrides: availableOverrides(team, catalog),
+          wave, profile, excludeProviders, models, poolUsage: capacity.usageMap, roleOverrides: availableOverrides(team, models),
         });
         return { ok: true as const, result };
       } catch (error) {
