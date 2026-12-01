@@ -38,7 +38,7 @@ const destructiveCommand = [
   />\s*\/?dev\/(?!null\b|stdout\b|stderr\b|fd\/)/i,
 ];
 
-function pathInfo(path: string): { normalized: string; invalid: boolean; broad: boolean } {
+export function pathInfo(path: string): { normalized: string; invalid: boolean; broad: boolean } {
   const portable = path.trim().replaceAll("\\", "/");
   const normalized = portable.split("/").filter((part) => part !== "" && part !== ".").join("/") || ".";
   return {
@@ -72,7 +72,7 @@ function literalGlobExtension(path: string): string | null {
   return /^\.[a-z0-9_-]+$/i.test(ext) ? ext.toLowerCase() : null;
 }
 
-function pathsOverlap(first: string, second: string): boolean {
+export function pathsOverlap(first: string, second: string): boolean {
   if (first === second || first === "." || second === "." ||
     first.startsWith(second + "/") || second.startsWith(first + "/")) return true;
   // Globs: `src/**` and `src/a.ts` overlap because their static prefixes nest,

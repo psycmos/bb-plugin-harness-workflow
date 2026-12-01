@@ -16,7 +16,7 @@ import {
   AttentionItemSchema, AttentionKindSchema, AttentionOptionSchema, AttentionSeveritySchema,
   AttentionStatusSchema, AttentionSummarySchema, CrewAttentionItemSchema, resolveAttentionItem, summarizeAttention,
   formatAttentionReplyMessage, ReplyThreadIdSchema, sanitizeAttentionReplyError, sanitizeAttentionText,
-  upsertAttentionItem, type AttentionItem, type CrewAttentionItem,
+  upsertAttentionItem, type AttentionItem, type CreateAttentionInput, type CrewAttentionItem,
 } from "./src/attention";
 import {
   assignWave, catalogModelSchema, DEFAULT_MODELS, DEFAULT_ROLE_GUIDE, DEFAULT_TEAM_TEMPLATES,
@@ -41,6 +41,7 @@ import {
 } from "./src/watchdog";
 import {
   auditPendingReviews, auditUntrackedChild, ComplianceFindingSchema, ComplianceSummarySchema, DispatchReceiptSchema,
+  evaluateReworkBudget, ReworkBudgetDecisionSchema,
   markReceiptUnitReviewed, ReceiptUnitReviewSchema, summarizeCompliance, upsertComplianceFinding,
   type ComplianceFindingInput, type DispatchReceipt,
 } from "./src/auditor";
@@ -133,9 +134,11 @@ const watchdogConfigPatch = z.object({
   hardTokens: WatchdogConfigSchema.shape.hardTokens.removeDefault(),
   hardPercent: WatchdogConfigSchema.shape.hardPercent.removeDefault(),
   maxTrackedThreads: WatchdogConfigSchema.shape.maxTrackedThreads.removeDefault(),
+  maxReworkRounds: WatchdogConfigSchema.shape.maxReworkRounds.removeDefault(),
 }).partial();
 const watchdogSummarySchema = z.object({
   policy: WatchdogConfigSchema.shape.policy.removeDefault(),
+  maxReworkRounds: WatchdogConfigSchema.shape.maxReworkRounds.removeDefault(),
   trackedThreads: z.number(),
   softAlerts: z.number(),
   hardAlerts: z.number(),
@@ -145,6 +148,7 @@ const watchdogSummarySchema = z.object({
 const watchdogState = z.object({ config: WatchdogConfigSchema, summary: watchdogSummarySchema });
 
 const dispatchInput = contextMetrics.extend({
+  threadId: ReplyThreadIdSchema.min(1).optional(),
   manifest: DispatchManifestSchema,
   pluginDir: z.string().min(1).max(512)
     .refine((path) => isAbsolute(path) && !/[\x00-\x1f\x7f]/.test(path),
@@ -154,6 +158,7 @@ const dispatchInput = contextMetrics.extend({
 const strings = z.array(z.string());
 const preparedFields = {
   contextDecision: WatchdogEvaluationSchema.pick({ action: true, level: true, reason: true }).nullable(),
+  reworkDecision: ReworkBudgetDecisionSchema.optional(),
   validation: validationResultSchema.nullable(),
   excludedProviders: strings,
   warnings: strings,
@@ -738,13 +743,21 @@ export function createHarnessService({
   }
 
   // Called within mutate so the finding and inbox upserts share the service's write queue.
-  async function recordFinding(input: ComplianceFindingInput, attentionKey: string, blocker = false) {
+  async function recordFinding(
+    input: ComplianceFindingInput,
+    attentionKey: string,
+    {
+      kind = "finding", optionsByLocale, replyThreadId,
+    }: Partial<Pick<CreateAttentionInput, "kind" | "replyThreadId">> & {
+      optionsByLocale?: Record<"en" | "pt", NonNullable<CreateAttentionInput["options"]>>;
+    } = {},
+  ) {
     const findings = upsertComplianceFinding(await store.getComplianceFindings(), input);
     await store.setComplianceFindings(findings);
     const locale = await store.getLocale(defaultLocale);
+    const options = optionsByLocale?.[locale];
     const dedupeKey = attentionKey.length <= 120 ? attentionKey
       : `harness:${createHash("sha256").update(attentionKey).digest("hex")}`;
-    const kind = blocker ? "blocker" : "finding";
     const { item, items } = upsertAttentionItem(await store.getAttentionItems(), {
       kind,
       severity: input.severity,
@@ -753,9 +766,11 @@ export function createHarnessService({
       taskKey: input.taskKey,
       dedupeKey,
       source: "agent",
+      options,
+      replyThreadId,
     });
-    await store.setAttentionItems(item.kind === kind ? items
-      : items.map((entry) => entry.id === item.id ? { ...entry, kind } : entry));
+    await store.setAttentionItems(item.kind === kind && !options ? items
+      : items.map((entry) => entry.id === item.id ? { ...entry, kind, options: options ? [...options] : entry.options } : entry));
   }
 
   async function recordContextFinding(
@@ -776,7 +791,42 @@ export function createHarnessService({
         en: override ? `${briefing.en}\nOverride reason: ${overrideReason}` : briefing.en,
         pt: override ? `${briefing.pt}\nJustificação da excepção: ${overrideReason}` : briefing.pt,
       },
-    }, attentionKey, evaluation.action === "block");
+    }, attentionKey, { kind: evaluation.action === "block" ? "blocker" : "finding" });
+  }
+
+  async function recordReworkFinding(
+    decision: z.infer<typeof ReworkBudgetDecisionSchema>,
+    { taskKey, threadId, receiptId, timestamp }: Pick<ComplianceFindingInput, "taskKey" | "threadId" | "receiptId" | "timestamp">,
+  ) {
+    const overridden = decision.action === "overridden";
+    const kind = overridden ? "rework-override" : "rework-churn";
+    const unitIds = decision.exceededUnits.map(({ unitId }) => unitId);
+    const dedupeKey = `${kind}:${taskKey ?? "untracked"}:${unitIds.join(",")}${overridden && receiptId ? `:${receiptId}` : ""}`;
+    const detail = overridden ? {
+      en: `${decision.reason.en}\nOverride reason: ${decision.overrideReason}`,
+      pt: `${decision.reason.pt}\nJustificação da excepção: ${decision.overrideReason}`,
+    } : decision.reason;
+    const title = overridden
+      ? { en: "Rework limit overridden", pt: "Excepção ao limite de rework" }
+      : { en: "Rework limit reached", pt: "Limite de rework atingido" };
+    await recordFinding({
+      kind, timestamp, threadId, taskKey, receiptId, severity: "high", dedupeKey, title, detail,
+    }, dedupeKey, overridden ? {} : {
+      kind: "decision",
+      replyThreadId: threadId,
+      optionsByLocale: {
+        en: [
+          { key: "a", label: "Accept current verified state and stop the rework loop", recommended: true },
+          { key: "b", label: "Simplify or redesign the failing check instead of another patch" },
+          { key: "c", label: "Authorize one final rework round with --override-rework-limit" },
+        ],
+        pt: [
+          { key: "a", label: "Aceitar o estado verificado e encerrar o ciclo de rework", recommended: true },
+          { key: "b", label: "Simplificar ou redesenhar a verificação que falha em vez de aplicar outra correcção" },
+          { key: "c", label: "Autorizar uma última ronda de rework com --override-rework-limit" },
+        ],
+      },
+    });
   }
 
   async function complianceStatus() {
@@ -797,7 +847,9 @@ export function createHarnessService({
     const { manifest, pluginDir: skillsDir, ...metrics } = dispatchInput.parse(input);
     const [{ assignmentModels: models, capacity }, team] = await Promise.all([runtime(), store.getTeam()]);
     return mutate(async () => {
-      const [config, snapshot] = await Promise.all([store.getWatchdogConfig(), contextSnapshot(metrics, true)]);
+      const [config, snapshot, receipts] = await Promise.all([
+        store.getWatchdogConfig(), contextSnapshot(metrics, true), store.getDispatchReceipts(),
+      ]);
       const evaluation = snapshot && evaluateContextBudget(snapshot, config, {
         operationKind: manifest.operationKind, overrideReason: manifest.overrideContextLimit,
       });
@@ -828,6 +880,7 @@ export function createHarnessService({
         pluginDir: skillsDir ?? pluginDir, models, poolUsage: capacity.usageMap,
         roleOverrides: availableOverrides(team, models),
         contextCheck: contextDecision ? () => contextDecision : undefined,
+        reworkCheck: (args) => evaluateReworkBudget(args, receipts, config.maxReworkRounds),
         parentThreadId: metrics.threadId ?? null,
       });
       const timestamp = new Date().toISOString();
@@ -844,6 +897,11 @@ export function createHarnessService({
           ...contextDecision, threadId: metrics.threadId ?? "current-context", overrideReason,
         }, contextDecision.reason, { timestamp, taskKey, receiptId });
       }
+      if (prepared.reworkDecision?.action === "block" || prepared.reworkDecision?.action === "overridden") {
+        await recordReworkFinding(prepared.reworkDecision, {
+          timestamp, taskKey, receiptId, threadId: metrics.threadId ?? null,
+        });
+      }
       if (!prepared.ready) {
         if (prepared.blockedBy === "triage-approval") {
           const scope = createHash("sha256").update(JSON.stringify([metrics.threadId, taskKey, manifest.request])).digest("hex");
@@ -856,25 +914,29 @@ export function createHarnessService({
               en: "Shadow triage suspended this request. Obtain owner approval before dispatch.",
               pt: "A triagem suspendeu este pedido. Obtenha aprovação do responsável antes do despacho.",
             },
-          }, dedupeKey, true);
+          }, dedupeKey, { kind: "blocker" });
         }
         return { prepared, receipt: null };
       }
 
-      const previous = (await store.getDispatchReceipts()).find(({ id }) => id === receiptId);
+      const previous = receipts.find(({ id }) => id === receiptId);
       const receipt: DispatchReceipt = {
         id: prepared.receiptId, receiptHash: prepared.receiptHash, createdAt: previous?.createdAt ?? timestamp,
         mode: prepared.mode, operationKind: prepared.operationKind, taskKey, profile: prepared.profile,
         excludedProviders: prepared.excludedProviders, executed: previous?.executed ?? false,
         overrideContextReason: overrideReason ?? previous?.overrideContextReason ?? null,
-        units: previous?.units ?? prepared.units.map((unit) => ({
+        overrideReworkReason: prepared.reworkDecision?.overrideReason ?? previous?.overrideReworkReason ?? null,
+        units: prepared.units.map((unit, index) => previous ? {
+          ...previous.units[index], ownedPaths: unit.ownedPaths,
+        } : {
           id: unit.id, kind: unit.kind, title: unit.title, tier: unit.tier, domain: unit.domain,
           authorModelId: unit.author.modelId, authorLab: unit.author.lab,
           reviewerModelIds: unit.reviewers.map(({ modelId }) => modelId),
           workspaceMode: unit.workspace.mode, workspaceTarget: unit.workspace.target,
           injectedSkills: unit.skills.skillNames, requiresBlindReview: unit.requiresBlindReview,
           spawnedThreadId: null, reviewCompleted: false, reviewVerdict: null, reviewerLab: null,
-        })),
+          ownedPaths: unit.ownedPaths,
+        }),
       };
       // A unit can gain an ASCII thread ID and a JSON-escaped reviewer lab.
       const progressBytes = receipt.units.length * (120 + 6 * 120);

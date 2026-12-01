@@ -49,6 +49,7 @@ const limits = [
   { key: "softPercent", min: 10, max: 95, step: "any" },
   { key: "hardTokens", min: 10_000, step: 1 },
   { key: "hardPercent", min: 10, max: 99, step: "any" },
+  { key: "maxReworkRounds", min: 1, max: 10, step: 1 },
 ] as const;
 type WatchdogDraft = { policy?: ContextPolicy } & Partial<Record<(typeof limits)[number]["key"], string>>;
 

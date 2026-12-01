@@ -10,6 +10,7 @@ export const WatchdogConfigSchema = z.object({
   hardTokens: z.number().int().min(10_000).default(300_000),
   hardPercent: z.number().min(10).max(99).default(75),
   maxTrackedThreads: z.number().int().min(1).max(200).default(50),
+  maxReworkRounds: z.number().int().min(1).max(10).default(3),
 }).refine((config) => config.hardTokens >= config.softTokens, {
   path: ["hardTokens"],
   message: "The hard token limit must be at least the soft token limit.",

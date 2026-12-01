@@ -16,6 +16,7 @@ Harness Workflow is a standalone, zero-fork, bilingual (**EN + PT**) multi-agent
 - **Context Watchdog** tracks token use, raises threshold alerts and drafts a handover. Progressive, advisory and strict policies are configurable in Capacity & Guard and through `bb harness watchdog`.
 - **Unified Dispatch** uses `bb harness dispatch` to prepare a manifest against live capacity, triage and context. Apply repeatable `--exclude-provider` flags and review the assignments before spawning with `--execute`.
 - **Compliance Auditor** keeps bounded receipts, records overrides and reports pending blind reviews through `bb harness compliance`.
+- **Rework budget** blocks further rework after three executed rework rounds by default. Within a task, matching unit IDs or overlapping owned paths count. A block opens an Attention decision. `--max-rework-rounds` sets the limit, and `--override-rework-limit` requires an audited reason.
 
 ## Attention & Decisions inbox
 

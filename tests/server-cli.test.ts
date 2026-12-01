@@ -1307,6 +1307,99 @@ it("blocks dispatch against the latest context, audits overrides and preserves s
   for (const file of promptFiles) await expect(readFile(file)).rejects.toMatchObject({ code: "ENOENT" });
 });
 
+it("blocks the fourth renamed rework round in the CLI and audits a justified override", async () => {
+  const spawnThread = vi.fn(async () => JSON.stringify({ id: "thread-rework-worker" }));
+  const service = createHarnessService({ store: createHarnessStore(memoryKv()), spawnThread });
+  const threadId = "thread-lead-01";
+  const manifest = (id: string, operationKind: "rework" | "review" | "cleanup" | "new-wave" = "rework") => ({
+    ...dispatchManifest, taskKey: "TASK-42", operationKind,
+    units: [{ ...dispatchManifest.units[0], id }],
+  });
+  const cli = (args: string[], input = manifest("r4")) => runHarnessCli(args, {
+    service, threadId, projectId: "project-demo",
+    fs: { readFile: async () => JSON.stringify(input) },
+  });
+  const execute = ["dispatch", "manifest.json", "--execute"];
+  for (const id of ["r1", "r2", "r3"]) {
+    expect(await cli(execute, manifest(id))).toMatchObject({ exitCode: 0 });
+  }
+  for (const args of [["dispatch", "manifest.json"], execute]) {
+    expect(await cli(args)).toMatchObject({ exitCode: 2, stdout: expect.stringContaining("rework-churn") });
+  }
+  expect(spawnThread).toHaveBeenCalledTimes(3);
+  const { receipts, findings, summary } = await service.compliance_status(null);
+  expect(receipts).toHaveLength(3);
+  expect(receipts.map(({ units }) => units[0].ownedPaths)).toEqual(Array(3).fill(["src/report.ts"]));
+  expect(findings).toEqual([expect.objectContaining({ kind: "rework-churn", severity: "high", threadId, taskKey: "TASK-42" })]);
+  expect(summary.driftFindings).toBe(1);
+  expect((await service.attention_list(null)).items).toEqual([expect.objectContaining({
+    kind: "decision", severity: "high", occurrences: 2, taskKey: "TASK-42",
+    dedupeKey: "rework-churn:TASK-42:r4", replyThreadId: threadId,
+    options: [
+      { key: "a", label: "Accept current verified state and stop the rework loop", recommended: true },
+      { key: "b", label: "Simplify or redesign the failing check instead of another patch" },
+      { key: "c", label: "Authorize one final rework round with --override-rework-limit" },
+    ],
+  })]);
+  const block = await service.dispatch_prepare({ manifest: manifest("r4"), threadId });
+  expect(rpcContract.dispatch_prepare.output.parse(block)).toMatchObject({
+    reworkDecision: {
+      action: "block", maxReworkRounds: 3,
+      exceededUnits: [{ unitId: "r4", priorRounds: 3, matchedReceiptIds: receipts.map(({ id }) => id) }],
+    },
+  });
+  const release = await cli([...execute, "--override-rework-limit", " Finish the verified fix. TOKEN=demo-secret ", "--json"]);
+  expect(release.exitCode).toBe(0);
+  const output = rpcContract.dispatch_execute.output.parse(JSON.parse(release.stdout!));
+  expect(output).toMatchObject({
+    executed: true,
+    prepared: { ready: true, reworkDecision: { action: "overridden", overrideReason: "Finish the verified fix. TOKEN=***" } },
+  });
+  expect(spawnThread).toHaveBeenCalledTimes(4);
+  const status = await service.compliance_status(null);
+  expect(status.summary.overrideCount).toBe(1);
+  expect(status.findings).toContainEqual(expect.objectContaining({
+    kind: "rework-override", severity: "high", detail: { en: expect.stringContaining("TOKEN=***"), pt: expect.stringContaining("TOKEN=***") },
+  }));
+  expect(status.receipts.at(-1)).toMatchObject({ executed: true, overrideReworkReason: "Finish the verified fix. TOKEN=***" });
+  const inbox = await service.attention_list(null);
+  expect(inbox.items).toContainEqual(expect.objectContaining({ kind: "finding", severity: "high", title: "Rework limit overridden" }));
+  expect(JSON.stringify({ output, status, inbox })).not.toContain("demo-secret");
+  for (const operationKind of ["review", "cleanup", "new-wave"] as const) {
+    expect(await cli(["dispatch", "manifest.json"], manifest("r5", operationKind))).toMatchObject({ exitCode: 0 });
+  }
+});
+
+it("uses the stored Watchdog rework limit and serializes concurrent execution attempts", async () => {
+  const spawnThread = vi.fn(async () => JSON.stringify({ id: "thread-rework-worker" }));
+  const service = createHarnessService({ store: createHarnessStore(memoryKv()), spawnThread });
+  const cli = (...args: string[]) => runHarnessCli(args, { service });
+  expect(await cli("watchdog", "status")).toMatchObject({ stdout: expect.stringContaining("Max rework rounds: 3") });
+  expect(await cli("watchdog", "config", "--max-rework-rounds", "1")).toMatchObject({
+    exitCode: 0, stdout: expect.stringContaining("Max rework rounds: 1"),
+  });
+  expect(await cli("watchdog", "config", "--max-rework-rounds", "11")).toMatchObject({ exitCode: 1 });
+  const watchdog = await service.watchdog_get(null);
+  expect(rpcContract.watchdog_get.output.parse(watchdog)).toMatchObject({
+    config: { maxReworkRounds: 1 }, summary: { maxReworkRounds: 1 },
+  });
+  const request = (id: string) => ({
+    manifest: {
+      ...dispatchManifest, taskKey: "TASK-42", operationKind: "rework" as const,
+      units: [{ ...dispatchManifest.units[0], id }],
+    },
+  });
+  expect(await service.dispatch_execute({ ...request("preview"), dryRun: true })).toMatchObject({
+    prepared: { ready: true }, executed: false,
+  });
+  const [first, second] = await Promise.all([
+    service.dispatch_execute(request("r1")), service.dispatch_execute(request("r2")),
+  ]);
+  expect(first).toMatchObject({ executed: true });
+  expect(second).toMatchObject({ executed: false, prepared: { blockedBy: "rework-churn" } });
+  expect(spawnThread).toHaveBeenCalledOnce();
+});
+
 it("supports new CLI groups, repeatable exclusions, block exit codes and safe dispatch by default", async () => {
   const spawnThread = vi.fn(async (_argv: string[]) => JSON.stringify({ id: "thread-cli-worker" }));
   const service = createHarnessService({ store: createHarnessStore(memoryKv()), spawnThread });

@@ -41,9 +41,9 @@ const commands = [
   { name: "plan validate", summary: "Validate a plan contract", usage: "bb harness plan validate <file> [--strict-owned-paths] [--json]" },
   { name: "plan assign", summary: "Assign a wave", usage: "bb harness plan assign <file> [--wave N] [--profile balanced|economy|quality] [--exclude-provider a,b] [--json]" },
   { name: "watchdog status", summary: "Show context policy and tracked threads", usage: "bb harness watchdog status [--json]" },
-  { name: "watchdog config", summary: "Show or update context policy and limits", usage: "bb harness watchdog config [--policy progressive|advisory|strict] [--soft-tokens N] [--soft-percent N] [--hard-tokens N] [--hard-percent N] [--json]" },
+  { name: "watchdog config", summary: "Show or update context policy and limits", usage: "bb harness watchdog config [--policy progressive|advisory|strict] [--soft-tokens N] [--soft-percent N] [--hard-tokens N] [--hard-percent N] [--max-rework-rounds N] [--json]" },
   { name: "watchdog check", summary: "Check context before an operation", usage: 'bb harness watchdog check [--thread <id>] [--used-tokens N] [--window N] [--active-children N] [--operation new-wave|review|rework|cleanup] [--override "<reason>"] [--json]' },
-  { name: "dispatch", summary: "Prepare a dispatch or explicitly execute it", usage: 'bb harness dispatch <manifest.json> [--execute] [--approved-by-owner] [--exclude-provider a,b] [--override-context-limit "<reason>"] [--thread <id>] [--used-tokens N] [--window N] [--json]' },
+  { name: "dispatch", summary: "Prepare a dispatch or explicitly execute it", usage: 'bb harness dispatch <manifest.json> [--execute] [--approved-by-owner] [--exclude-provider a,b] [--override-context-limit "<reason>"] [--override-rework-limit "<reason>"] [--thread <id>] [--used-tokens N] [--window N] [--json]' },
   { name: "compliance status", summary: "Show dispatch receipts, findings and pending reviews", usage: "bb harness compliance status [--json]" },
   { name: "compliance review", summary: "Record a blind review verdict", usage: "bb harness compliance review <receiptId> --unit <unitId> --verdict PASS|REWORK|CHURN --lab <lab> [--json]" },
   { name: "templates", summary: "List team templates and overrides", usage: "bb harness templates [--json]" },
@@ -90,6 +90,7 @@ const optionDefinitions = {
   "soft-percent": { type: "string" },
   "hard-tokens": { type: "string" },
   "hard-percent": { type: "string" },
+  "max-rework-rounds": { type: "string" },
   thread: { type: "string" },
   "used-tokens": { type: "string" },
   window: { type: "string" },
@@ -99,6 +100,7 @@ const optionDefinitions = {
   execute: { type: "boolean" },
   "approved-by-owner": { type: "boolean" },
   "override-context-limit": { type: "string" },
+  "override-rework-limit": { type: "string" },
   unit: { type: "string" },
   verdict: { type: "string" },
   lab: { type: "string" },
@@ -225,6 +227,7 @@ function formatWatchdog({ config, summary }: Awaited<ReturnType<Service["watchdo
   return [
     `Context Watchdog: ${config.policy}`,
     `Soft: ${config.softTokens} tokens or ${config.softPercent}% | Hard: ${config.hardTokens} tokens or ${config.hardPercent}%`,
+    `Max rework rounds: ${config.maxReworkRounds}`,
     `Tracked: ${summary.trackedThreads} | Soft: ${summary.softAlerts} | Hard: ${summary.hardAlerts}`,
   ];
 }
@@ -319,6 +322,7 @@ export async function runHarnessCli(
           softPercent: numericOption.parse(values["soft-percent"]),
           hardTokens: numericOption.parse(values["hard-tokens"]),
           hardPercent: numericOption.parse(values["hard-percent"]),
+          maxReworkRounds: numericOption.parse(values["max-rework-rounds"]),
         };
         if (Object.values(patch).every((value) => value === undefined)) {
           const { config, summary } = await service.watchdog_get(null);
@@ -349,6 +353,7 @@ export async function runHarnessCli(
             excludeProviders: normalizeExcludedProviders([...manifest.excludeProviders, ...(exclusions ?? [])]),
             approvedByOwner: values["approved-by-owner"] ?? manifest.approvedByOwner,
             overrideContextLimit: values["override-context-limit"] ?? manifest.overrideContextLimit,
+            overrideReworkLimit: values["override-rework-limit"] ?? manifest.overrideReworkLimit,
           },
         };
         const execution = values.execute ? await service.dispatch_execute(request) : null;

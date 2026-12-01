@@ -9,6 +9,7 @@ export const DispatchReceiptUnitSchema = z.object({
   id: requiredText,
   kind: z.enum(["code", "readonly", "artifact"]),
   title: requiredText,
+  ownedPaths: z.array(z.string()).default([]),
   tier: z.enum(["T1", "T2", "T3"]),
   domain: requiredText,
   authorModelId: requiredText,
@@ -35,14 +36,29 @@ export const DispatchReceiptSchema = z.object({
   excludedProviders: z.array(z.string()),
   executed: z.boolean(),
   overrideContextReason: z.string().nullable(),
+  overrideReworkReason: z.string().trim().max(240).nullable().default(null),
   units: z.array(DispatchReceiptUnitSchema),
 });
 
 export const ComplianceFindingKindSchema = z.enum([
-  "context-soft", "context-hard", "context-override", "untracked-spawn", "missing-blind-review", "guard-bypass", "triage-approval",
+  "context-soft", "context-hard", "context-override", "untracked-spawn", "missing-blind-review", "guard-bypass",
+  "triage-approval", "rework-churn", "rework-override",
 ]);
 
 const localizedText = z.object({ en: z.string(), pt: z.string() });
+export const ReworkBudgetDecisionSchema = z.object({
+  action: z.enum(["allow", "block", "overridden"]),
+  maxReworkRounds: z.number().int().min(1).max(10),
+  exceededUnits: z.array(z.object({
+    unitId: requiredText,
+    priorRounds: z.number().int().nonnegative(),
+    matchedReceiptIds: z.array(z.string()),
+  })),
+  reason: localizedText,
+  overrideReason: z.string().max(240).nullable(),
+});
+export type ReworkBudgetDecision = z.infer<typeof ReworkBudgetDecisionSchema>;
+
 export const ComplianceFindingSchema = z.object({
   id: requiredText,
   timestamp: z.iso.datetime(),

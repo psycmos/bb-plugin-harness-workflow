@@ -1,4 +1,5 @@
 import { z } from "zod";
+import type { ReworkBudgetDecision } from "../auditor/types";
 import {
   profileIdSchema,
   tierSchema,
@@ -31,6 +32,7 @@ export const DispatchWorkspaceModeSchema = z.enum(["new-worktree", "existing-wor
 export const DispatchTriageRecordSchema = triageRecordSchema;
 export const DispatchBlockedReasonSchema = z.enum([
   "context-budget",
+  "rework-churn",
   "triage-approval",
   "missing-task-key",
   "invalid-owned-paths",
@@ -89,6 +91,7 @@ export const DispatchManifestSchema = z.object({
   excludeProviders: z.array(z.string()).default([]),
   approvedByOwner: z.boolean().default(false),
   overrideContextLimit: z.string().trim().max(240).nullable().optional(),
+  overrideReworkLimit: z.string().trim().max(240).nullable().optional(),
   units: z.array(DispatchUnitInputSchema).min(1).max(16),
 }).superRefine((manifest, ctx) => {
   const seen = new Set<string>();
@@ -194,6 +197,12 @@ export type PrepareDispatchDeps = {
   now?: Date;
   customVetoKeywords?: readonly string[];
   contextCheck?: ContextCheckFn;
+  reworkCheck?: (args: {
+    taskKey: string | null;
+    operationKind: DispatchOperationKind;
+    units: Array<{ id: string; ownedPaths: string[] }>;
+    overrideReason: string | null;
+  }) => ReworkBudgetDecision;
 };
 
 export type PreparedDispatchUnit = {
@@ -220,6 +229,7 @@ export type PrepareDispatchBlocked = {
   blockedBy: DispatchBlockedReason;
   reason: string;
   contextDecision: ContextCheckDecision | null;
+  reworkDecision?: ReworkBudgetDecision;
   triage: DispatchTriageRecord | null;
   validation: ValidationResult | null;
   excludedProviders: string[];
@@ -237,6 +247,7 @@ export type PrepareDispatchReady = {
   profile: ProfileId;
   triage: DispatchTriageRecord;
   contextDecision: ContextCheckDecision | null;
+  reworkDecision?: ReworkBudgetDecision;
   validation: ValidationResult | null;
   excludedProviders: string[];
   lotReview: WaveAssignmentResult["lotReview"];

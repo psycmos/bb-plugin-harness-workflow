@@ -103,7 +103,7 @@ describe("portable distribution", () => {
       category: "tasks-and-workflows",
       secondaryCategories: ["agents-and-providers", "code-and-reviews", "security"],
     });
-    expect(pkg.version).toBe("0.3.3");
+    expect(pkg.version).toBe("0.3.4");
     expect(lock.version).toBe(pkg.version);
     expect(lock.packages[""].version).toBe(pkg.version);
     expect(pkg.description).toContain("15 curated MIT skills");
@@ -120,7 +120,7 @@ describe("portable distribution", () => {
       id: "harness-workflow", displayName: pkg.bb.name, description: pkg.bb.description,
       icon: { url: "./assets/icon.svg" }, tags: ["workflow", "multi-agent", "guardrails", "tdd", "cross-review"],
       author: { name: "BB Harness Workflow Contributors" },
-      source: { git: { url: pkg.repository.url, range: "^0.3.3" } },
+      source: { git: { url: pkg.repository.url, range: "^0.3.4" } },
       category: "tasks-and-workflows",
       secondaryCategories: ["agents-and-providers", "code-and-reviews", "security"],
       screenshots: screenshotFiles.map((name) => screenshotBase + name),
@@ -130,6 +130,7 @@ describe("portable distribution", () => {
     // Official bb-community PLUGIN_OVERVIEW.md rules: <= 4000 chars, no tables, no raw HTML, only https:// links.
     const overview = await read("PLUGIN_OVERVIEW.md");
     expect(overview.length).toBeLessThanOrEqual(4000);
+    expect(overview).toContain("three executed rework rounds");
     expect(overview).not.toMatch(/^\|.*\|$/m);
     expect(overview).not.toMatch(/<[a-z][^>]*>/i);
     for (const match of overview.matchAll(/\[[^\]]+\]\(([^)]+)\)/g)) {
