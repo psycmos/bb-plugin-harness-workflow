@@ -892,7 +892,7 @@ export function createHarnessService({
     return store.setDispatchReceipts([...receipts, validated]);
   }
 
-  async function prepare(input: RpcInput<"dispatch_prepare">) {
+  async function prepare(input: RpcInput<"dispatch_prepare">, { auditDryStreak = true } = {}) {
     const { manifest, pluginDir: skillsDir, ...metrics } = dispatchInput.parse(input);
     const [{ assignmentModels: models, capacity }, team] = await Promise.all([runtime(), store.getTeam()]);
     return mutate(async () => {
@@ -957,7 +957,7 @@ export function createHarnessService({
           const matchesKey = item.dedupeKey === key;
           if (manifest.approvalId === undefined) return matchesKey;
           return item.id === manifest.approvalId &&
-            (matchesKey || (item.dedupeKey?.startsWith("rework-churn:") && item.taskKey === taskKey));
+            (matchesKey || (taskKey !== null && item.dedupeKey?.startsWith("rework-churn:")));
         });
         for (const item of candidates.reverse()) {
           if (item.status === "resolved" && item.selectedOption === "c" &&
@@ -981,7 +981,7 @@ export function createHarnessService({
               triage: null, validation: null, excludedProviders: prepared.excludedProviders,
               warnings: [reason[locale]],
             },
-            receipt: null,
+            receipt: null, overrideApprovalId: null,
           };
         }
         await recordReworkFinding(decision, findingContext);
@@ -1002,7 +1002,7 @@ export function createHarnessService({
             },
           }, dedupeKey, { kind: "blocker" });
         }
-        return { prepared, receipt: null };
+        return { prepared, receipt: null, overrideApprovalId: null };
       }
 
       const previous = receipts.find(({ id }) => id === receiptId);
@@ -1031,19 +1031,22 @@ export function createHarnessService({
         throw new Error("Dispatch receipt exceeds the storage limit.");
       }
       const saved = await saveReceipt(receipt);
-      if (!receipt.executed) {
+      if (auditDryStreak && !receipt.executed) {
         const finding = auditDryBypassStreak(saved, taskKey, undefined, timestamp);
         if (finding) await recordFinding(finding, finding.dedupeKey);
       }
-      return { prepared, receipt };
+      return { prepared, receipt, overrideApprovalId };
     });
   }
 
-  async function spawnPrepared(prepared: PrepareDispatchReady, initialReceipt: DispatchReceipt) {
+  async function spawnPrepared(
+    prepared: PrepareDispatchReady, initialReceipt: DispatchReceipt, overrideApprovalId: string | null,
+  ) {
     const spawned: z.infer<typeof spawnedUnitSchema>[] = [];
     const failures: z.infer<typeof spawnFailureSchema>[] = [];
     const previousFindings = await store.getComplianceFindings();
     let receipt = initialReceipt;
+    let approvalToConsume = overrideApprovalId;
     let promptDir: string | undefined;
 
     async function reportUntrackedSpawn(dedupeKey: string, unitId: string, threadId: string | null) {
@@ -1103,10 +1106,12 @@ export function createHarnessService({
             receipt = await mutate(async () => {
               const latest = (await store.getDispatchReceipts()).find(({ id }) => id === receipt.id) ?? receipt;
               // Keep consumption after the bounded receipt history rotates.
-              const approvalId = receipt.overrideApprovalId;
-              if (!receipt.executed && approvalId) await store.markReworkApprovalConsumed(approvalId);
+              if (approvalToConsume !== null) {
+                await store.markReworkApprovalConsumed(approvalToConsume);
+                approvalToConsume = null;
+              }
               const updated = {
-                ...latest, executed: true, overrideApprovalId: approvalId,
+                ...latest, executed: true, overrideApprovalId: overrideApprovalId ?? receipt.overrideApprovalId,
                 units: latest.units.map((entry) => entry.id === unit.id ? { ...entry, spawnedThreadId: confirmedId } : entry),
               };
               await saveReceipt(updated);
@@ -1291,9 +1296,9 @@ export function createHarnessService({
     async dispatch_execute(input: RpcInput<"dispatch_execute">): Promise<z.output<typeof rpcContract.dispatch_execute.output>> {
       const { dryRun, ...request } = rpcContract.dispatch_execute.input.parse(input);
       return executeDispatch(async () => {
-        const { prepared, receipt } = await prepare(request);
+        const { prepared, receipt, overrideApprovalId } = await prepare(request, { auditDryStreak: dryRun === true });
         if (!prepared.ready || !receipt || dryRun === true) return { prepared, executed: false, spawned: [] };
-        return spawnPrepared(prepared, receipt);
+        return spawnPrepared(prepared, receipt, overrideApprovalId);
       });
     },
     async dispatch_list(_input: null) {
