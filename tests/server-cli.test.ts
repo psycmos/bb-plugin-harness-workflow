@@ -1972,7 +1972,7 @@ it("skips archiving with --no-archive and preserves PASS despite sanitized failu
   const last = await review(1);
   expect(last.exitCode).toBe(0);
   expect(JSON.parse(last.stdout!)).toMatchObject({
-    archivedThreadIds: ["thread-notes", "thread-coordinator"], archiveWarnings: [expect.any(String)],
+    archivedThreadIds: ["thread-report", "thread-notes", "thread-coordinator"], archiveWarnings: [expect.any(String)],
   });
   expect(last.stdout).not.toContain("/private/host/path");
   expect(last.stdout).not.toContain("secret details");
@@ -2120,6 +2120,44 @@ it("closes through one serialized RPC so a queued REWORK cannot slip past the pe
   expect(closed.exitCode).toBe(1);
   expect(closed.stderr).toContain("pending blind review");
   expect(archiveThread).toHaveBeenCalledTimes(4);
+});
+
+it("serializes dispatch_mark_reviewed behind an in-flight close so a REWORK cannot land mid-archive", async () => {
+  const { service, store, receiptId, review, archiveThread } = await archiveFixture();
+  const [{ units }] = (await service.dispatch_list(null)).receipts;
+  const lab = units[1].authorLab === "openai" ? "anthropic" : "openai";
+  await review(0, "--no-archive");
+  await review(1, "--no-archive");
+  let release!: () => void;
+  archiveThread.mockImplementationOnce(() => new Promise<void>((resolve) => { release = resolve; }));
+  // close passed its pending check and is archiving; a REWORK must queue behind it, not interleave.
+  const closing = service.compliance_close_receipt({ receiptId });
+  await vi.waitFor(() => expect(archiveThread).toHaveBeenCalledTimes(1));
+  const rework = service.dispatch_mark_reviewed({
+    receiptId, unitId: units[1].id, verdict: "REWORK", reviewerLab: lab,
+  });
+  await new Promise((resolve) => setTimeout(resolve, 20));
+  const midFlight = (await store.getDispatchReceipts())[0].units[1];
+  expect(midFlight.reviewCompleted).toBe(true);
+  release();
+  await expect(closing).resolves.toMatchObject({ closed: true });
+  const { receipt } = await rework;
+  expect(receipt.units[1]).toMatchObject({ reviewVerdict: "REWORK", reviewCompleted: false });
+  expect(archiveThread).toHaveBeenCalledTimes(4);
+});
+
+it("retries earlier builds whose archive failed when the last mandatory PASS lands", async () => {
+  const { service, receiptId, review, archiveThread } = await archiveFixture();
+  archiveThread.mockRejectedValueOnce(new Error("boom"));
+  const first = JSON.parse((await review(0)).stdout!);
+  expect(first.archivedThreadIds).toEqual([]);
+  expect(first.archiveWarnings).toHaveLength(1);
+  archiveThread.mockClear();
+  const last = JSON.parse((await review(1)).stdout!);
+  expect(last.archivedThreadIds).toEqual(["thread-format", "thread-report", "thread-notes", "thread-coordinator"]);
+  expect(last.archiveWarnings).toEqual([]);
+  expect((await service.dispatch_list(null)).receipts.find(({ id }) => id === receiptId)!.archivedThreadIds)
+    .toEqual(expect.arrayContaining(["thread-report", "thread-format", "thread-notes", "thread-coordinator"]));
 });
 
 it("compliance_close_receipt refuses pending reviews atomically and honours archiveCompleted=false", async () => {

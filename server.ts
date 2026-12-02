@@ -1527,8 +1527,12 @@ export function createHarnessService({
       return { receipts, summary };
     },
     async dispatch_mark_reviewed(input: RpcInput<"dispatch_mark_reviewed">) {
-      const { receipt, summary } = await recordReview(ReceiptUnitReviewSchema.parse(input));
-      return { receipt, summary };
+      const review = ReceiptUnitReviewSchema.parse(input);
+      // Same queue as compliance_record_review/close so a REWORK cannot land between a close's check and archive.
+      return executeDispatch(async () => {
+        const { receipt, summary } = await recordReview(review);
+        return { receipt, summary };
+      });
     },
     async compliance_record_review(input: RpcInput<"compliance_record_review">) {
       const review = recordReviewInput.parse(input);
@@ -1536,7 +1540,7 @@ export function createHarnessService({
         const result = await recordReview(review);
         const ids: (string | null)[] = [];
         if (review.archiveCompleted !== false) {
-          const { units, coordinatorThreadId } = result.receipt;
+          const { units } = result.receipt;
           const unit = units.find(({ id }) => id === review.unitId)!;
           // The review has finished whatever the verdict, so its reviewer thread is done.
           ids.push(review.reviewerThreadId ?? unit.reviewerThreadId);
@@ -1544,8 +1548,8 @@ export function createHarnessService({
             // Also retry reviewer threads whose archive failed in an earlier round of this unit.
             ids.push(unit.spawnedThreadId, ...reviewerThreadIdsOf(unit));
             if (units.every((entry) => !entry.requiresBlindReview || entry.reviewCompleted)) {
-              ids.push(...units.filter((entry) => !entry.requiresBlindReview).map((entry) => entry.spawnedThreadId));
-              ids.push(...units.flatMap((entry) => reviewerThreadIdsOf(entry)), coordinatorThreadId);
+              // Every receipt thread, so builds whose archive failed on an earlier PASS are retried too.
+              ids.push(...receiptThreadIds(result.receipt));
             }
           } else if (review.archiveSuperseded !== false) {
             // REWORK/CHURN: this round's build thread is superseded by the next rework round.
