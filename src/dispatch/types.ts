@@ -1,4 +1,5 @@
 import { z } from "zod";
+import { SafeThreadIdSchema } from "../attention/types";
 import type { ReworkBudgetDecision } from "../auditor/types";
 import {
   profileIdSchema,
@@ -74,6 +75,11 @@ export const DispatchUnitInputSchema = z.object({
 );
 
 export const DispatchManifestSchema = z.object({
+  coordinator: z.object({
+    enabled: z.boolean().default(true),
+    title: z.string().trim().min(1).max(160).optional(),
+    threadId: SafeThreadIdSchema.optional(),
+  }).optional(),
   taskKey: z.string().trim().max(40).nullable().optional(),
   title: z.string().trim().max(160).optional(),
   request: z.string().trim().min(1).max(4000),
@@ -174,6 +180,7 @@ export type DispatchReceiptPayload = {
     parentThreadId: string | null;
     projectId: string | null;
     promptHashes: string[];
+    coordinator?: NonNullable<DispatchManifest["coordinator"]>;
   };
 };
 

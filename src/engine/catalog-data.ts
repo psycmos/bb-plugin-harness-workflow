@@ -78,8 +78,8 @@ export const DEFAULT_TEAM_TEMPLATES: readonly TeamTemplate[] = [
     description: text("Implementation and review for routine work across several providers.", "Implementação e revisão para trabalho corrente com vários fornecedores."),
     profile: "balanced",
     roles: {
-      coordinator: sonnet.id, integrator: codex.id, reviewer: geminiFlash.id,
-      worker: sonnet.id, triager: codexMini.id, arbiter: opus.id,
+      coordinator: opus.id, integrator: codex.id, reviewer: codex.id,
+      worker: sonnet.id, triager: sonnet.id, arbiter: sonnet.id,
     },
   },
   {

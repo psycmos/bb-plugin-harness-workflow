@@ -2,7 +2,7 @@ import { execFile } from "node:child_process";
 import { readFile } from "node:fs/promises";
 import { createFakePluginHost } from "@get-bb/plugin-sdk/testing";
 import { expect, it, vi } from "vitest";
-import plugin, { createBbRuntimeProbe, createHarnessService, readBbThreadContext, rpcContract } from "../server";
+import plugin, { archiveBbThread, createBbRuntimeProbe, createHarnessService, readBbThreadContext, rpcContract } from "../server";
 import { runHarnessCli } from "../src/cli";
 import { DEFAULT_GUARD_CONFIG } from "../src/guard";
 import { DEFAULT_MODELS, DEFAULT_TEAM_TEMPLATES } from "../src/engine";
@@ -712,7 +712,7 @@ it("returns an empty Crew mirror when the SDK is unbound, listing fails or Crew 
   }
 });
 
-it("registers 29 RPCs and one CLI with the SDK, honors defaults and broadcasts mutations", async () => {
+it("registers 31 RPCs and one CLI with the SDK, honors defaults and broadcasts mutations", async () => {
   const { bb, harness } = createFakePluginHost({ settings: { defaultLocale: "pt", defaultGuardMode: "enforce" } });
   const registerCli = vi.spyOn(bb.cli, "register");
   const onDispose = vi.spyOn(bb, "onDispose");
@@ -723,7 +723,7 @@ it("registers 29 RPCs and one CLI with the SDK, honors defaults and broadcasts m
       commands: expect.arrayContaining([expect.objectContaining({ name: "attention", usage: expect.stringContaining("bb harness attention clear") })]),
     }));
     expect(harness.registrations.rpcMethods).toEqual(Object.keys(rpcContract));
-    expect(harness.registrations.rpcMethods).toHaveLength(29);
+    expect(harness.registrations.rpcMethods).toHaveLength(31);
     expect(harness.registrations.settingsDescriptors).toEqual({
       defaultLocale: { type: "string", label: "Default language (en or pt)", default: "en" },
     });
@@ -876,7 +876,7 @@ it("serves live templates and consistent effective policies to CLI and team RPCs
   const ids = [
     "claude-code/claude-sonnet-5-5", "claude-code/claude-sonnet-5-1",
     "claude-code/claude-opus-5-5", "codex/gpt-6.2-sol",
-    "codex/gpt-6-astra", "codex/gpt-6-luna",
+    "codex/gpt-6.2-astra", "codex/gpt-6-luna",
     "acp-antigravity/gemini-4-neon", "acp-antigravity/gemini-4-hydrogen",
   ];
   const discovered = ids.map((id) => {
@@ -890,7 +890,7 @@ it("serves live templates and consistent effective policies to CLI and team RPCs
   expect(JSON.parse(result.stdout!)).toMatchObject({
     activeTemplateId: "balanced",
     templates: [expect.objectContaining({ roles: {
-      coordinator: ids[0], integrator: ids[3], reviewer: ids[7], worker: ids[0], triager: ids[5], arbiter: ids[2],
+      coordinator: ids[2], integrator: ids[4], reviewer: ids[4], worker: ids[0], triager: ids[0], arbiter: ids[0],
     } }), ...team.templates.slice(1)],
   });
   expect(JSON.parse(result.stdout!).templates).toEqual(team.templates);
@@ -1724,7 +1724,7 @@ it("records supported SDK context events passively and unsubscribes on disposal"
   await expect(listener?.({ threadId, usedTokens: 200_000, modelContextWindow: 500_000 })).resolves.toBeUndefined();
 });
 
-it("round-trips all 11 new RPC outputs through the SDK JSON boundary", async () => {
+it("round-trips dispatch, compliance and Watchdog RPC outputs through the SDK JSON boundary", async () => {
   const { bb, harness } = createFakePluginHost();
   await plugin(bb);
   try {
@@ -1762,6 +1762,17 @@ it("round-trips all 11 new RPC outputs through the SDK JSON boundary", async () 
     await call("dispatch_list", null);
     const { lab } = prepared.units[0].reviewers[0];
     await call("dispatch_mark_reviewed", { receiptId: prepared.receiptId, unitId: "report", verdict: "PASS", reviewerLab: lab });
+    await call("compliance_record_review", {
+      receiptId: prepared.receiptId, unitId: "report", verdict: "PASS", reviewerLab: lab, archiveCompleted: false,
+    });
+    exec.mockImplementationOnce((_bin, argv, options, callback) => {
+      expect(argv).toEqual(["thread", "archive", "thread-report"]);
+      expect(options).toEqual({ timeout: 15_000 });
+      callback?.(null, "", "");
+      return {} as ReturnType<typeof execFile>;
+    });
+    expect(await call("compliance_archive_receipt", { receiptId: prepared.receiptId }))
+      .toMatchObject({ archivedThreadIds: ["thread-report"], archiveWarnings: [] });
     await call("compliance_status", null);
     await call("compliance_audit_child", { threadId: "thread-report", parentThreadId: threadId });
     await call("compliance_clear", null);
@@ -1840,4 +1851,171 @@ it("bounds receipts by count and findings by both count and encoded KV size", as
   expect(findings.length).toBeLessThan(200);
   expect(findings.at(-1)?.id).toBe("finding-209");
   expect(Buffer.byteLength(JSON.stringify(await kv.get("harness:compliance:findings")))).toBeLessThanOrEqual(256 * 1024);
+});
+
+it("spawns one Coordinator under the orchestrator and durably reuses it on partial resume", async () => {
+  const store = createHarnessStore(memoryKv());
+  const spawnThread = vi.fn(async (_argv: string[]) => JSON.stringify({ id: "thread-format" }))
+    .mockResolvedValueOnce(JSON.stringify({ id: "thread-coordinator" }))
+    .mockImplementationOnce(async () => {
+      expect((await store.getDispatchReceipts())[0].coordinatorThreadId).toBe("thread-coordinator");
+      return JSON.stringify({ id: "thread-report" });
+    })
+    .mockRejectedValueOnce(new Error("Unavailable"));
+  const service = createHarnessService({ store, spawnThread });
+  const manifest = { ...dispatchManifest, coordinator: { enabled: true } };
+  expect(await service.dispatch_execute({ manifest, dryRun: true, threadId: "thread-orchestrator", usedTokens: 10, modelContextWindow: 1000 })).toMatchObject({ executed: false });
+  expect(spawnThread).not.toHaveBeenCalled();
+  const cli = (currentService = service) => runHarnessCli([
+    "dispatch", "wave.json", "--execute", "--coordinator", "--thread", "thread-orchestrator",
+    "--used-tokens", "10", "--window", "1000",
+  ], { service: currentService, fs: { readFile: async () => JSON.stringify(dispatchManifest) } });
+  expect(await cli()).toMatchObject({ exitCode: 1, stdout: expect.stringContaining("thread-coordinator") });
+  expect(spawnThread.mock.calls[0][0]).toEqual([
+    "thread", "spawn", "--provider", "claude-code", "--model", "claude-opus-4-6",
+    "--title", "[EX-42] Coordinator: Implement the report", "--prompt", expect.any(String),
+    "--json", "--parent-thread", "thread-orchestrator",
+  ]);
+  expect(await cli(createHarnessService({ store, spawnThread }))).toMatchObject({ exitCode: 0 });
+  expect(spawnThread).toHaveBeenCalledTimes(4);
+  for (const [argv] of spawnThread.mock.calls.slice(1)) {
+    expect(argv).not.toContain("--parent-self");
+    expect(argv).not.toContain("thread-orchestrator");
+    expect(argv.slice(argv.indexOf("--parent-thread"), argv.indexOf("--parent-thread") + 2))
+      .toEqual(["--parent-thread", "thread-coordinator"]);
+  }
+  expect(await service.compliance_audit_child({ threadId: "thread-coordinator" })).toMatchObject({ finding: null });
+});
+
+it("attaches CLI follow-up units to an existing Coordinator without spawning another", async () => {
+  const spawnThread = vi.fn(async (_argv: string[]) => JSON.stringify({ id: "thread-review" }));
+  const service = createHarnessService({ store: createHarnessStore(memoryKv()), spawnThread });
+  expect(await runHarnessCli(["dispatch", "wave.json", "--execute", "--coordinator-thread", "thread-existing"], {
+    service, fs: { readFile: async () => JSON.stringify({
+      ...dispatchManifest, operationKind: "review", units: dispatchManifest.units.slice(0, 1),
+      coordinator: { enabled: false, title: "Existing wave" },
+    }) },
+  })).toMatchObject({ exitCode: 0, stdout: expect.stringContaining("thread-existing") });
+  expect(spawnThread).toHaveBeenCalledOnce();
+  const argv = spawnThread.mock.calls[0][0];
+  expect(argv.slice(argv.indexOf("--parent-thread"), argv.indexOf("--parent-thread") + 2))
+    .toEqual(["--parent-thread", "thread-existing"]);
+  expect((await service.dispatch_list(null)).receipts[0].coordinatorThreadId).toBe("thread-existing");
+});
+
+it("selects an eligible live Coordinator when its policy provider is excluded", async () => {
+  const spawnThread = vi.fn(async (_argv: string[]) => JSON.stringify({ id: "thread-child" }));
+  const service = createHarnessService({
+    store: createHarnessStore(memoryKv()), spawnThread,
+    probe: { listPlugins: async () => [], listProviderModels: async () => [
+      { id: "claude-code/claude-opus-5-5", provider: "claude-code", model: "claude-opus-5-5" },
+      { id: "codex/gpt-6.2-astra", provider: "codex", model: "gpt-6.2-astra" },
+    ] },
+  });
+  const result = await service.dispatch_execute({ manifest: {
+    ...dispatchManifest, operationKind: "review", coordinator: { title: "Wave follow-up" },
+    excludeProviders: ["claude"], units: [{ id: "audit", title: "Audit", kind: "readonly", prompt: "Check docs" }],
+  } });
+  expect(result).toMatchObject({ executed: true });
+  expect(spawnThread.mock.calls[0][0]).toEqual([
+    "thread", "spawn", "--provider", "codex", "--model", "gpt-6.2-astra",
+    "--title", "Wave follow-up", "--prompt", expect.any(String), "--json", "--parent-self",
+  ]);
+});
+
+async function archiveFixture() {
+  const kv = memoryKv();
+  const store = createHarnessStore(kv);
+  const spawnThread = vi.fn()
+    .mockResolvedValueOnce(JSON.stringify({ id: "thread-report" }))
+    .mockResolvedValueOnce(JSON.stringify({ id: "thread-format" }))
+    .mockResolvedValueOnce(JSON.stringify({ id: "thread-notes" }))
+    .mockResolvedValueOnce(JSON.stringify({ id: "thread-notes" }));
+  const archiveThread = vi.fn(async (_id: string) => {});
+  const service = createHarnessService({ store, spawnThread, archiveThread });
+  const execution = await service.dispatch_execute({ manifest: {
+    ...dispatchManifest, coordinator: { threadId: "thread-coordinator" },
+    units: [...dispatchManifest.units,
+      { id: "notes", title: "Notes", kind: "readonly", prompt: "Check docs." },
+      { id: "extra", title: "Extra", kind: "readonly", prompt: "Check examples." }],
+  } });
+  if (!execution.prepared.ready) throw new Error("Expected dispatch to be ready");
+  const { receiptId, units } = execution.prepared;
+  const review = (index: number, ...flags: string[]) => runHarnessCli([
+    "compliance", "review", receiptId, "--unit", units[index].id, "--verdict", "PASS",
+    "--lab", units[index].reviewers[0].lab, "--json", ...flags,
+  ], { service });
+  return { kv, store, service, receiptId, review, archiveThread };
+}
+
+it("archives PASS units and only closes the Coordinator after the last blind review", async () => {
+  const { review, archiveThread } = await archiveFixture();
+  const first = await review(0);
+  expect(first.exitCode).toBe(0);
+  expect(JSON.parse(first.stdout!)).toMatchObject({ archivedThreadIds: ["thread-report"], archiveWarnings: [] });
+  const last = await review(1);
+  expect(last.exitCode).toBe(0);
+  expect(JSON.parse(last.stdout!).archivedThreadIds).toEqual(["thread-format", "thread-notes", "thread-coordinator"]);
+  expect(archiveThread.mock.calls.flat()).toEqual(["thread-report", "thread-format", "thread-notes", "thread-coordinator"]);
+});
+
+it("skips archiving with --no-archive and preserves PASS despite sanitized failures", async () => {
+  const { review, archiveThread, store } = await archiveFixture();
+  const first = await review(0, "--no-archive");
+  expect(first.exitCode).toBe(0);
+  expect(JSON.parse(first.stdout!)).toMatchObject({ archivedThreadIds: [], archiveWarnings: [] });
+  expect(archiveThread).not.toHaveBeenCalled();
+  archiveThread.mockRejectedValueOnce(new Error("Command failed: /private/host/path\nsecret details"));
+  const last = await review(1);
+  expect(last.exitCode).toBe(0);
+  expect(JSON.parse(last.stdout!)).toMatchObject({
+    archivedThreadIds: ["thread-notes", "thread-coordinator"], archiveWarnings: [expect.any(String)],
+  });
+  expect(last.stdout).not.toContain("/private/host/path");
+  expect(last.stdout).not.toContain("secret details");
+  expect((await store.getDispatchReceipts())[0].units.slice(0, 2).map((unit) => unit.reviewVerdict)).toEqual(["PASS", "PASS"]);
+});
+
+it("archives every distinct receipt thread explicitly and reads old KV receipts", async () => {
+  const { kv, store, service, receiptId, archiveThread } = await archiveFixture();
+  const run = (id: string) => runHarnessCli(["compliance", "archive", id, "--json"], { service });
+  const result = await run(receiptId);
+  expect(result.exitCode).toBe(0);
+  expect(JSON.parse(result.stdout!)).toMatchObject({
+    receiptId, archivedThreadIds: ["thread-report", "thread-format", "thread-notes", "thread-coordinator"],
+    skippedThreadIds: expect.any(Array), archiveWarnings: [],
+  });
+  expect(archiveThread).toHaveBeenCalledTimes(4);
+  expect(await run("absent")).toMatchObject({ exitCode: 1 });
+  const [{ coordinatorThreadId, ...legacy }] = await store.getDispatchReceipts();
+  expect(coordinatorThreadId).toBe("thread-coordinator");
+  await kv.set("harness:dispatch:receipts", [legacy]);
+  expect((await service.dispatch_list(null)).receipts[0].coordinatorThreadId).toBeNull();
+});
+
+it.each(["", "-option", "padding ", "embedded space", "bad\x7fid", "a".repeat(121)])(
+  "rejects unsafe Coordinator and archive thread identifiers (%j)", async (threadId) => {
+    const exec = vi.mocked(execFile).mockClear();
+    const { service } = setup();
+    await expect(archiveBbThread(threadId)).rejects.toThrow();
+    await expect(service.dispatch_execute({ manifest: { ...dispatchManifest, coordinator: { threadId } } }))
+      .rejects.toThrow();
+    expect(exec).not.toHaveBeenCalled();
+  },
+);
+
+it("does not archive on REWORK and retries only outstanding automatic archive work", async () => {
+  const { service, store, receiptId, review, archiveThread } = await archiveFixture();
+  const [receipt] = await store.getDispatchReceipts();
+  const [unit] = receipt.units;
+  const reviewerLab = unit.authorLab === "openai" ? "anthropic" : "openai";
+  await expect(service.compliance_record_review({ receiptId, unitId: unit.id, reviewerLab, verdict: "REWORK" }))
+    .resolves.toMatchObject({ archivedThreadIds: [], receipts: [{ units: [{ reviewVerdict: "REWORK" }, ...receipt.units.slice(1)] }] });
+  expect(archiveThread).not.toHaveBeenCalled();
+  await review(0);
+  await review(1);
+  archiveThread.mockClear();
+  const repeated = await review(1);
+  expect(JSON.parse(repeated.stdout!).archivedThreadIds).toEqual([]);
+  expect(archiveThread).not.toHaveBeenCalled();
 });

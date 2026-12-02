@@ -22,7 +22,7 @@ export interface HarnessCliDeps {
     "guard_get" | "guard_update_config" | "checkGuard" | "diagnostics" |
     "attention_list" | "attention_add" | "attention_resolve" | "attention_clear_resolved" |
     "watchdog_get" | "watchdog_update_config" | "watchdog_check" |
-    "dispatch_prepare" | "dispatch_execute" | "compliance_status" | "dispatch_mark_reviewed">;
+    "dispatch_prepare" | "dispatch_execute" | "compliance_status" | "compliance_record_review" | "compliance_archive_receipt">;
   fs?: {
     readFile?(path: string, encoding: "utf8"): Promise<string>;
     readdir?(path: string): Promise<string[]>;
@@ -43,9 +43,10 @@ const commands = [
   { name: "watchdog status", summary: "Show context policy and tracked threads", usage: "bb harness watchdog status [--json]" },
   { name: "watchdog config", summary: "Show or update context policy and limits", usage: "bb harness watchdog config [--policy progressive|advisory|strict] [--soft-tokens N] [--soft-percent N] [--hard-tokens N] [--hard-percent N] [--max-rework-rounds N] [--json]" },
   { name: "watchdog check", summary: "Check context before an operation", usage: 'bb harness watchdog check [--thread <id>] [--used-tokens N] [--window N] [--active-children N] [--operation new-wave|review|rework|cleanup] [--override "<reason>"] [--json]' },
-  { name: "dispatch", summary: "Prepare a dispatch or explicitly execute it", usage: 'bb harness dispatch <manifest.json> [--execute] [--approved-by-owner] [--exclude-provider a,b] [--override-context-limit "<reason>"] [--override-rework-limit "<reason>"] [--approval-id <id>] [--thread <id>] [--used-tokens N] [--window N] [--json]' },
+  { name: "dispatch", summary: "Prepare a dispatch or explicitly execute it", usage: 'bb harness dispatch <manifest.json> [--execute] [--coordinator | --coordinator-thread <id>] [--approved-by-owner] [--exclude-provider a,b] [--override-context-limit "<reason>"] [--override-rework-limit "<reason>"] [--approval-id <id>] [--thread <id>] [--used-tokens N] [--window N] [--json]' },
   { name: "compliance status", summary: "Show dispatch receipts, findings and pending reviews", usage: "bb harness compliance status [--json]" },
-  { name: "compliance review", summary: "Record a blind review verdict", usage: "bb harness compliance review <receiptId> --unit <unitId> --verdict PASS|REWORK|CHURN --lab <lab> [--json]" },
+  { name: "compliance review", summary: "Record a blind review verdict", usage: "bb harness compliance review <receiptId> --unit <unitId> --verdict PASS|REWORK|CHURN --lab <lab> [--no-archive] [--json]" },
+  { name: "compliance archive", summary: "Archive all threads recorded on a dispatch receipt", usage: "bb harness compliance archive <receiptId> [--json]" },
   { name: "templates", summary: "List team templates and overrides", usage: "bb harness templates [--json]" },
   { name: "guard status", summary: "Show guard mode, packs and audit totals", usage: "bb harness guard status [--json]" },
   { name: "guard mode", summary: "Set guard mode", usage: "bb harness guard mode <advisory|enforce> [--confirm] [--json]" },
@@ -98,6 +99,9 @@ const optionDefinitions = {
   operation: { type: "string" },
   override: { type: "string" },
   execute: { type: "boolean" },
+  coordinator: { type: "boolean" },
+  "coordinator-thread": { type: "string" },
+  "no-archive": { type: "boolean" },
   "approved-by-owner": { type: "boolean" },
   "override-context-limit": { type: "string" },
   "approval-id": { type: "string" },
@@ -260,7 +264,7 @@ export async function runHarnessCli(
     for (const flag of Object.keys(values)) {
       if (!new Set(spec.usage.match(/--[a-z-]+/g)).has(`--${flag}`)) return fail(`Unexpected option --${flag}. Usage: ${spec.usage}`);
     }
-    const takesArgument = ["triage", "plan validate", "plan assign", "guard mode", "guard check", "attention resolve", "dispatch", "compliance review"].includes(verb);
+    const takesArgument = ["triage", "plan validate", "plan assign", "guard mode", "guard check", "attention resolve", "dispatch", "compliance review", "compliance archive"].includes(verb);
     if (args.length !== Number(takesArgument)) return fail(`Usage: ${spec.usage}`);
 
     const exclusions = values["exclude-provider"]?.flatMap((entry) => entry.split(","));
@@ -347,10 +351,14 @@ export async function runHarnessCli(
         let decoded: unknown;
         try { decoded = JSON.parse(content); } catch { return fail("Invalid dispatch manifest JSON."); }
         const manifest = DispatchManifestSchema.parse(decoded);
+        const requestedCoordinatorId = values["coordinator-thread"];
+        const coordinator = values.coordinator || requestedCoordinatorId !== undefined
+          ? { ...manifest.coordinator, enabled: true, threadId: requestedCoordinatorId ?? manifest.coordinator?.threadId }
+          : manifest.coordinator;
         const request = {
           ...context(), pluginDir,
           manifest: {
-            ...manifest, projectId: manifest.projectId ?? projectId,
+            ...manifest, coordinator, projectId: manifest.projectId ?? projectId,
             excludeProviders: normalizeExcludedProviders([...manifest.excludeProviders, ...(exclusions ?? [])]),
             approvedByOwner: values["approved-by-owner"] ?? manifest.approvedByOwner,
             overrideContextLimit: values["override-context-limit"] ?? manifest.overrideContextLimit,
@@ -363,8 +371,10 @@ export async function runHarnessCli(
         const result = execution ?? prepared;
         if (!prepared.ready) return reply(result, `Blocked (${prepared.blockedBy}): ${prepared.reason}`, 2);
         const spawned = new Map(execution?.spawned.map(({ unitId, threadId }) => [unitId, threadId]));
+        const coordinatorThreadId = execution?.coordinatorThreadId ?? (coordinator?.enabled ? coordinator.threadId : undefined);
         return reply(result, [
           `${execution ? "Dispatch" : "Prepared"} ${prepared.receiptId} (${prepared.mode})`,
+          ...(coordinatorThreadId ? [`  Coordinator: ${coordinatorThreadId}`] : []),
           ...prepared.units.map(({ id, author }) => `  ${id}: ${spawned.get(id) ?? author.modelId}`),
           ...prepared.warnings,
           ...(execution?.failures ?? []).map(({ unitId, error }) => `  ${unitId}: ${error}`),
@@ -384,8 +394,22 @@ export async function runHarnessCli(
         const input = ReceiptUnitReviewSchema.parse({
           receiptId: args[0], unitId: values.unit, verdict: values.verdict, reviewerLab: values.lab,
         });
-        const result = await service.dispatch_mark_reviewed(input);
-        return reply(result, `Recorded ${input.verdict} for ${input.receiptId} / ${input.unitId}.`);
+        const result = await service.compliance_record_review({
+          ...input, archiveCompleted: values["no-archive"] ? false : undefined,
+        });
+        return reply(result, [
+          `Recorded ${input.verdict} for ${input.receiptId} / ${input.unitId}.`,
+          ...(result.archivedThreadIds.length ? [`Archived ${result.archivedThreadIds.length} thread(s).`] : []),
+          ...result.archiveWarnings,
+        ].join("\n"));
+      }
+      case "compliance archive": {
+        const result = await service.compliance_archive_receipt({ receiptId: args[0] });
+        return reply(result, [
+          `Archived ${result.archivedThreadIds.length} thread(s) for ${result.receiptId}.`,
+          `Skipped ${result.skippedThreadIds.length} thread(s).`,
+          ...result.archiveWarnings,
+        ].join("\n"));
       }
       case "templates": {
         const { activeTemplateId, roleOverrides, templates } = await service.team_get(null);

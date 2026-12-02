@@ -178,7 +178,8 @@ export function auditUntrackedChild(
   receipts: readonly DispatchReceipt[],
   timestamp = UNKNOWN_OBSERVATION_TIME,
 ): ComplianceFinding | null {
-  if (receipts.some(({ units }) => units.some((unit) => unit.spawnedThreadId === child.threadId))) return null;
+  if (receipts.some(({ coordinatorThreadId, units }) => coordinatorThreadId === child.threadId ||
+    units.some((unit) => unit.spawnedThreadId === child.threadId))) return null;
 
   const thread = child.title ? `${child.threadId} (${child.title})` : child.threadId;
   const parent = child.parentThreadId;

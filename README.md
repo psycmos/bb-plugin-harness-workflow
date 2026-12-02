@@ -73,13 +73,18 @@ Save a manifest as `dispatch.json`. Code units need exclusive `ownedPaths` and a
 
 ```sh
 bb harness dispatch dispatch.json --json
-bb harness dispatch dispatch.json --execute
+bb harness dispatch dispatch.json --execute --coordinator
 bb harness watchdog status
 bb harness compliance status
 bb harness compliance review "$receipt_id" --unit format --verdict PASS --lab "$reviewer_lab"
+bb harness compliance archive "$receipt_id"
 ```
 
 The first command prepares and stores a receipt. Review its assignments, prompts and warnings before executing. The Watchdog reads live usage for the current or specified `--thread` when either context metric is omitted. Explicit metrics take precedence, and observed snapshots are saved for `watchdog status`.
+
+With `--coordinator`, execution creates an Orchestrator → Coordinator → Units tree. The receipt records the Coordinator before launching any units so a partial retry reuses it. Use `--coordinator-thread <id>` to attach follow-up units to an existing Coordinator. Previews never spawn threads.
+
+A `PASS` review archives its unit. When the last required review passes, the plugin also archives the Coordinator and any remaining non-review units on the receipt. Use `--no-archive` to record the verdict without archiving, or `compliance archive <receiptId>` to explicitly archive all threads on the receipt, even without a PASS. Archive failures are reported without undoing the verdict.
 
 Parallel wave assignments spread comparably scored workers across eligible providers and labs while reserving independent lot reviewers. An eligible worker override pins the worker. Three consecutive unexecuted receipts for the same task after its last execution raise a dry-bypass suspicion in Compliance and Attention. Add `--exclude-provider a,b` to dispatch or plan assignment to omit a comma-separated list of providers. The flag can be repeated. A suspended dispatch requires `--approved-by-owner` after owner approval. A justified `--override-context-limit` is recorded in the audit when it overrides a context block.
 
@@ -113,7 +118,7 @@ bb plugin config harness-workflow
 | `bb harness plan assign` | Authors and reviewers for a wave with optional `--exclude-provider` |
 | `bb harness watchdog status\|config\|check` | Context usage, thresholds and operation checks |
 | `bb harness dispatch` | Prepare a manifest or spawn its units with `--execute` |
-| `bb harness compliance status\|review` | Findings, receipts and blind review verdicts |
+| `bb harness compliance status\|review\|archive` | Findings, receipts, blind review verdicts and thread archiving |
 | `bb harness templates` | Team templates and role recommendations |
 | `bb harness attention list\|add\|resolve\|clear` | Findings and decisions inbox |
 | `bb harness guard check` | Command dry run and matched rules |

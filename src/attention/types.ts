@@ -6,6 +6,9 @@ export const AttentionStatusSchema = z.enum(["open", "resolved", "dismissed"]);
 export const ReplyThreadIdSchema = z.string().trim().max(120)
   .refine((value) => !value.startsWith("-") && !/[\x00-\x1f\s]/.test(value));
 
+export const SafeThreadIdSchema = z.string().min(1).max(120)
+  .refine((value) => !value.startsWith("-") && !/[\x00-\x1f\x7f-\x9f\s]/.test(value), "Invalid thread ID.");
+
 export const AttentionOptionSchema = z.object({
   key: z.string().trim().min(1).max(24),
   label: z.string().trim().min(1).max(240),
