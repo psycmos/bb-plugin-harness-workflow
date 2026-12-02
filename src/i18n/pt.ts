@@ -181,11 +181,15 @@ const integrationDetailsPt = new Map([
   ["Plugin is installed but disabled", "O plugin está instalado mas desactivado."],
   ["Plugin could not be reached.", "Não foi possível contactar o plugin."],
   ["Plugin is installed but unavailable", "O plugin está instalado mas indisponível."],
+  ["Graph Studio available", "O Graph Studio está disponível."],
+  ["Optional plugin was not detected.", "Plugin opcional não detectado."],
   ["Could not list installed plugins.", "Não foi possível listar os plugins instalados."],
   ["Could not read an available pool capacity summary.", "Não foi possível ler o resumo da capacidade da pool."],
 ]);
 
 export function localizeIntegrationDetail(detail: string, locale: "en" | "pt"): string {
   if (locale === "en") return detail;
+  const graphs = /^(\d+) custom graphs? available$/.exec(detail);
+  if (graphs) return `${graphs[1]} ${graphs[1] === "1" ? "grafo próprio disponível" : "grafos próprios disponíveis"}`;
   return integrationDetailsPt.get(detail) ?? integrationDetailsPt.get(detail.replace(/\.$/, "")) ?? detail;
 }

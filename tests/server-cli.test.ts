@@ -2,7 +2,10 @@ import { execFile } from "node:child_process";
 import { readFile } from "node:fs/promises";
 import { createFakePluginHost } from "@get-bb/plugin-sdk/testing";
 import { expect, it, vi } from "vitest";
-import plugin, { archiveBbThread, createBbRuntimeProbe, createHarnessService, readBbThreadContext, rpcContract } from "../server";
+import plugin, {
+  archiveBbThread, cacheGraphStudioReader, createBbRuntimeProbe, createHarnessService, parseGraphStudioGraphs,
+  readBbGraphStudioGraphs, readBbThreadContext, rpcContract,
+} from "../server";
 import { runHarnessCli } from "../src/cli";
 import { DEFAULT_GUARD_CONFIG } from "../src/guard";
 import { DEFAULT_MODELS, DEFAULT_TEAM_TEMPLATES } from "../src/engine";
@@ -2004,18 +2007,143 @@ it.each(["", "-option", "padding ", "embedded space", "bad\x7fid", "a".repeat(12
   },
 );
 
-it("does not archive on REWORK and retries only outstanding automatic archive work", async () => {
+it("archives the superseded build thread on REWORK, keeps the review open and retries only outstanding work", async () => {
   const { service, store, receiptId, review, archiveThread } = await archiveFixture();
   const [receipt] = await store.getDispatchReceipts();
   const [unit] = receipt.units;
   const reviewerLab = unit.authorLab === "openai" ? "anthropic" : "openai";
   await expect(service.compliance_record_review({ receiptId, unitId: unit.id, reviewerLab, verdict: "REWORK" }))
-    .resolves.toMatchObject({ archivedThreadIds: [], receipts: [{ units: [{ reviewVerdict: "REWORK" }, ...receipt.units.slice(1)] }] });
-  expect(archiveThread).not.toHaveBeenCalled();
+    .resolves.toMatchObject({
+      archivedThreadIds: ["thread-report"],
+      receipts: [{ archivedThreadIds: ["thread-report"], units: [{ reviewVerdict: "REWORK", reviewCompleted: false }, ...receipt.units.slice(1)] }],
+    });
+  expect(archiveThread.mock.calls.flat()).toEqual(["thread-report"]);
   await review(0);
   await review(1);
   archiveThread.mockClear();
   const repeated = await review(1);
   expect(JSON.parse(repeated.stdout!).archivedThreadIds).toEqual([]);
   expect(archiveThread).not.toHaveBeenCalled();
+});
+
+it.each([
+  ["REWORK", ["thread-rev", "thread-report"]],
+  ["CHURN", ["thread-rev", "thread-report"]],
+] as const)("records %s with a reviewer thread, never duplicating archived IDs", async (verdict, expected) => {
+  const { service, store, receiptId, archiveThread } = await archiveFixture();
+  const [{ units: [unit] }] = await store.getDispatchReceipts();
+  const reviewerLab = unit.authorLab === "openai" ? "anthropic" : "openai";
+  const input = { receiptId, unitId: unit.id, reviewerLab, verdict, reviewerThreadId: "thread-rev" };
+  const first = await service.compliance_record_review(input);
+  expect(first.archivedThreadIds).toEqual(expected);
+  expect(first.receipt.units[0]).toMatchObject({ reviewerThreadId: "thread-rev", reviewCompleted: false });
+  expect(first.receipt.archivedThreadIds).toEqual(expected);
+  const again = await service.compliance_record_review(input);
+  expect(again.archivedThreadIds).toEqual([]);
+  expect(again.receipt.archivedThreadIds).toEqual(expected);
+  expect(archiveThread).toHaveBeenCalledTimes(2);
+});
+
+it("honours --keep-superseded and --no-archive on REWORK, still archiving only the reviewer thread when kept", async () => {
+  const { store, receiptId, archiveThread } = await archiveFixture();
+  const [{ units: [unit] }] = await store.getDispatchReceipts();
+  const lab = unit.authorLab === "openai" ? "anthropic" : "openai";
+  const service = createHarnessService({ store, archiveThread });
+  const run = (...flags: string[]) => runHarnessCli([
+    "compliance", "review", receiptId, "--unit", unit.id, "--verdict", "REWORK", "--lab", lab,
+    "--reviewer-thread", "thread-rev", "--json", ...flags,
+  ], { service });
+  expect(JSON.parse((await run("--no-archive")).stdout!)).toMatchObject({ archivedThreadIds: [] });
+  expect(archiveThread).not.toHaveBeenCalled();
+  expect(JSON.parse((await run("--keep-superseded")).stdout!)).toMatchObject({ archivedThreadIds: ["thread-rev"] });
+  expect(archiveThread.mock.calls.flat()).toEqual(["thread-rev"]);
+  expect((await store.getDispatchReceipts())[0].units[0].reviewerThreadId).toBe("thread-rev");
+});
+
+it("rejects unsafe reviewer thread IDs and keeps PASS reviewer archiving after the last review", async () => {
+  const { service, receiptId, review, archiveThread } = await archiveFixture();
+  const lab = (await service.dispatch_list(null)).receipts[0].units[0].authorLab === "openai" ? "anthropic" : "openai";
+  await expect(service.compliance_record_review({
+    receiptId, unitId: "report", verdict: "PASS", reviewerLab: lab, reviewerThreadId: "-bad",
+  })).rejects.toThrow();
+  expect(archiveThread).not.toHaveBeenCalled();
+  await review(0, "--reviewer-thread", "thread-rev-a");
+  const last = JSON.parse((await review(1, "--reviewer-thread", "thread-rev-b")).stdout!);
+  expect(last.archivedThreadIds).toEqual(["thread-rev-b", "thread-format", "thread-notes", "thread-coordinator"]);
+});
+
+it("reads legacy receipts without reviewerThreadId", async () => {
+  const { kv, store, service } = await archiveFixture();
+  const receipts = await store.getDispatchReceipts();
+  await kv.set("harness:dispatch:receipts", receipts.map((receipt) => ({
+    ...receipt, units: receipt.units.map(({ reviewerThreadId: _removed, ...unit }) => unit),
+  })));
+  expect((await service.dispatch_list(null)).receipts[0].units.map((unit) => unit.reviewerThreadId)).toEqual([null, null, null, null]);
+});
+
+it("closes receipts without pending reviews and refuses while reviews are pending", async () => {
+  const { service, receiptId, review, archiveThread } = await archiveFixture();
+  const close = (id: string, ...flags: string[]) => runHarnessCli(["compliance", "close", id, "--json", ...flags], { service });
+  const refused = await close(receiptId);
+  expect(refused.exitCode).toBe(1);
+  expect(refused.stderr).toContain("pending blind review");
+  expect(archiveThread).not.toHaveBeenCalled();
+  expect((await close("absent")).exitCode).toBe(1);
+  await review(0, "--no-archive");
+  await review(1, "--no-archive");
+  expect(JSON.parse((await close(receiptId, "--no-archive")).stdout!)).toMatchObject({ archivedThreadIds: [] });
+  expect(archiveThread).not.toHaveBeenCalled();
+  const closed = await close(receiptId);
+  expect(closed.exitCode).toBe(0);
+  expect(JSON.parse(closed.stdout!).archivedThreadIds).toEqual(["thread-report", "thread-format", "thread-notes", "thread-coordinator"]);
+});
+
+it("parses only the user's own graphs from the Graph Studio listing", () => {
+  const listing = [
+    "Your graphs", "  alpha-flow        15 nodes  Alpha flow", "  beta.2  3 nodes", "  (none)", "",
+    "Patterns — established flows", "  routing   4 nodes  Routing", "",
+  ].join("\n");
+  expect(parseGraphStudioGraphs(listing)).toEqual(["alpha-flow", "beta.2"]);
+  expect(parseGraphStudioGraphs("Patterns — established flows\n  routing  4 nodes\n")).toEqual([]);
+  expect(parseGraphStudioGraphs("")).toEqual([]);
+  expect(parseGraphStudioGraphs("Your graphs\n  -bad  1 node\n  ok  1 node")).toEqual(["ok"]);
+});
+
+it("reads Graph Studio graphs with execFile and no shell, returning null when unavailable", async () => {
+  const exec = vi.mocked(execFile);
+  exec.mockClear();
+  exec.mockImplementationOnce(((_file: string, _args: readonly string[], _options: unknown, callback: (error: Error | null, stdout: string) => void) => {
+    callback(null, "Your graphs\n  one  2 nodes\n");
+  }) as never);
+  await expect(readBbGraphStudioGraphs()).resolves.toEqual(["one"]);
+  expect(exec.mock.calls[0][1]).toEqual(["graph-studio", "graphs"]);
+  expect(exec.mock.calls[0][2]).toMatchObject({ timeout: 10_000 });
+  expect(exec.mock.calls[0][2]).not.toHaveProperty("shell");
+  exec.mockImplementationOnce(((_file: string, _args: readonly string[], _options: unknown, callback: (error: Error | null, stdout: string) => void) => {
+    callback(new Error("unknown command"), "");
+  }) as never);
+  await expect(readBbGraphStudioGraphs()).resolves.toBeNull();
+});
+
+it("shares one Graph Studio read inside the cache window", async () => {
+  const read = vi.fn(async () => ["a"]);
+  const cached = cacheGraphStudioReader(read, 60_000);
+  await Promise.all([cached(), cached()]);
+  expect(read).toHaveBeenCalledOnce();
+  const failing = cacheGraphStudioReader(async () => { throw new Error("x"); });
+  await expect(failing()).resolves.toBeNull();
+});
+
+it("shows the Graph Studio integration in status and doctor", async () => {
+  const mk = (graphs: string[] | null) => createHarnessService({
+    store: createHarnessStore(memoryKv()), listGraphStudioGraphs: async () => graphs,
+  });
+  expect((await mk(["a", "b"]).diagnostics()).integrations.at(-1))
+    .toMatchObject({ id: "graph-studio", status: "connected", detail: "2 custom graphs available" });
+  const status = await runHarnessCli(["status"], { service: mk(["a", "b"]) });
+  expect(status.stdout).toContain("graph-studio: connected — 2 custom graphs available");
+  expect((await runHarnessCli(["status"], { service: mk(null) })).stdout).toContain("graph-studio: optional");
+  const overview = await mk(["a"]).get_overview(null);
+  expect(overview.integrations.at(-1)).toMatchObject({ id: "graph-studio", status: "connected" });
+  expect(overview.alerts).toEqual([]);
 });

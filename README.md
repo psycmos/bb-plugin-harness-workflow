@@ -13,6 +13,7 @@ The nine-phase Elefante–Peixe workflow runs independent tasks in parallel, wit
 | `crew` | Shows the installed crew integration and its health. | Plan and coordinate work with the built-in role guide and templates. |
 | `firstmate-crew` | Shows whether the FirstMate integration is available. | Choose the FirstMate manually and use the intake skill. |
 | `account-pool-balanced` | Supplies a read-only pool usage snapshot for capacity-aware assignment. | Use configured runtime capacity and catalogue scoring. |
+| `graph-studio` | Shows how many custom graphs are available. | Reported as optional; nothing else changes. |
 | Dynamic ACP providers | Add models discovered by the BB runtime to the catalogue. | Use the built-in catalogue and verify availability before dispatch. |
 
 BB's plugin APIs provide the optional integration points. The engine, rules and skills ship with the plugin. Zero forks are required.
@@ -84,7 +85,7 @@ The first command prepares and stores a receipt. Review its assignments, prompts
 
 With `--coordinator`, execution creates an Orchestrator → Coordinator → Units tree. The receipt records the Coordinator before launching any units so a partial retry reuses it. Use `--coordinator-thread <id>` to attach follow-up units to an existing Coordinator. Previews never spawn threads.
 
-A `PASS` review archives its unit. When the last required review passes, the plugin also archives the Coordinator and any remaining non-review units on the receipt. Use `--no-archive` to record the verdict without archiving, or `compliance archive <receiptId>` to explicitly archive all threads on the receipt, even without a PASS. Archive failures are reported without undoing the verdict.
+Pass `--reviewer-thread <id>` to record the blind reviewer's thread. A `PASS` review archives its unit and that reviewer thread. When the last required review passes, the plugin also archives the Coordinator and any remaining non-review units on the receipt. A `REWORK` or `CHURN` verdict archives the reviewer thread and the build thread of that round, because the next rework round runs in a new thread. Add `--keep-superseded` to keep the build thread, or `--no-archive` to record the verdict without archiving. For receipts with no blind reviews pending, `compliance close <receiptId>` archives their threads and refuses while reviews are still pending. Use `compliance archive <receiptId>` to explicitly archive all threads on the receipt, even without a PASS. Archive failures are reported without undoing the verdict.
 
 Parallel wave assignments spread comparably scored workers across eligible providers and labs while reserving independent lot reviewers. An eligible worker override pins the worker. Three consecutive unexecuted receipts for the same task after its last execution raise a dry-bypass suspicion in Compliance and Attention. Add `--exclude-provider a,b` to dispatch or plan assignment to omit a comma-separated list of providers. The flag can be repeated. A suspended dispatch requires `--approved-by-owner` after owner approval. A justified `--override-context-limit` is recorded in the audit when it overrides a context block.
 
@@ -118,7 +119,7 @@ bb plugin config harness-workflow
 | `bb harness plan assign` | Authors and reviewers for a wave with optional `--exclude-provider` |
 | `bb harness watchdog status\|config\|check` | Context usage, thresholds and operation checks |
 | `bb harness dispatch` | Prepare a manifest or spawn its units with `--execute` |
-| `bb harness compliance status\|review\|archive` | Findings, receipts, blind review verdicts and thread archiving |
+| `bb harness compliance status\|review\|close\|archive` | Findings, receipts, blind review verdicts and thread archiving |
 | `bb harness templates` | Team templates and role recommendations |
 | `bb harness attention list\|add\|resolve\|clear` | Findings and decisions inbox |
 | `bb harness guard check` | Command dry run and matched rules |

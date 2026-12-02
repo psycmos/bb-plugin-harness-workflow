@@ -3,6 +3,7 @@ import type {
   BbRuntimeProbe,
   CrewAttentionItem,
   DiscoveredProviderModel,
+  GraphStudioGraphsReader,
   InstalledPluginEntry,
   IntegrationHealth,
   OptionalIntegrationId,
@@ -10,6 +11,7 @@ import type {
 } from "./types";
 
 const integrationIds = ["crew", "firstmate-crew", "account-pool-balanced"] as const;
+const graphStudioId = "graph-studio";
 const poolId = "account-pool-balanced";
 type PoolSource = Exclude<PoolCapacitySnapshot["source"], "standalone">;
 
@@ -18,7 +20,30 @@ const details: Record<IntegrationHealth["status"], string> = {
   not_installed: "Plugin is not installed.",
   disabled: "Plugin is disabled.",
   unavailable: "Plugin could not be reached.",
+  optional: "Optional plugin was not detected.",
 };
+
+async function graphStudioHealth(read: GraphStudioGraphsReader | undefined): Promise<IntegrationHealth> {
+  let graphs: string[] | null = null;
+  try {
+    const result = await read?.();
+    graphs = Array.isArray(result) ? result.filter((id) => typeof id === "string") : null;
+  } catch {
+    graphs = null;
+  }
+  if (graphs === null) {
+    return {
+      id: graphStudioId, installed: false, running: false, status: "optional", version: null, detail: details.optional,
+    };
+  }
+  return {
+    id: graphStudioId, installed: true, running: true, status: "connected", version: null,
+    detail: graphs.length > 0
+      ? `${graphs.length} custom ${graphs.length === 1 ? "graph" : "graphs"} available`
+      : "Graph Studio available",
+    summary: { graphs: graphs.slice(0, 50) },
+  };
+}
 
 function record(value: unknown): Record<string, unknown> | undefined {
   return value !== null && typeof value === "object" && !Array.isArray(value)
@@ -164,7 +189,9 @@ function normalizeModels(models: DiscoveredProviderModel[]): DiscoveredProviderM
   return [...byId.values()];
 }
 
-export async function probeOptionalIntegrations(probe: BbRuntimeProbe): Promise<{
+export async function probeOptionalIntegrations(
+  probe: BbRuntimeProbe, { listGraphStudioGraphs }: { listGraphStudioGraphs?: GraphStudioGraphsReader } = {},
+): Promise<{
   mode: "standalone" | "enhanced";
   integrations: IntegrationHealth[];
   capacity: PoolCapacitySnapshot;
@@ -190,6 +217,9 @@ export async function probeOptionalIntegrations(probe: BbRuntimeProbe): Promise<
       ...pluginHealth(id, undefined), status: "unavailable", detail,
     }));
   }
+
+  // Graph Studio is an optional authoring surface: it never changes mode or raises errors.
+  integrations.push(await graphStudioHealth(listGraphStudioGraphs));
 
   let capacity: PoolCapacitySnapshot = { source: "standalone", available: false, pools: [], usageMap: {} };
   const poolHealth = integrations.find(({ id }) => id === poolId);
@@ -236,7 +266,7 @@ export async function probeOptionalIntegrations(probe: BbRuntimeProbe): Promise<
   }
 
   return {
-    mode: integrations.some(({ status }) => status === "connected") ? "enhanced" : "standalone",
+    mode: integrations.some(({ id, status }) => id !== graphStudioId && status === "connected") ? "enhanced" : "standalone",
     integrations, capacity, models, errors, crewAttention,
   };
 }

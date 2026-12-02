@@ -123,7 +123,7 @@ export function markReceiptUnitReviewed(
   receipts: readonly DispatchReceipt[],
   input: ReceiptUnitReview,
 ): DispatchReceipt[] {
-  const { receiptId, unitId, verdict, reviewerLab } = ReceiptUnitReviewSchema.parse(input);
+  const { receiptId, unitId, verdict, reviewerLab, reviewerThreadId } = ReceiptUnitReviewSchema.parse(input);
   const receiptIndex = receipts.findIndex((receipt) => receipt.id === receiptId);
   if (receiptIndex === -1) throw new Error(`Dispatch receipt ${receiptId} was not found.`);
   const receipt = receipts[receiptIndex];
@@ -135,7 +135,10 @@ export function markReceiptUnitReviewed(
   }
 
   const units = [...receipt.units];
-  units[unitIndex] = { ...unit, reviewCompleted: verdict === "PASS", reviewVerdict: verdict, reviewerLab };
+  units[unitIndex] = {
+    ...unit, reviewCompleted: verdict === "PASS", reviewVerdict: verdict, reviewerLab,
+    reviewerThreadId: reviewerThreadId ?? unit.reviewerThreadId,
+  };
   const updated = [...receipts];
   updated[receiptIndex] = { ...receipt, units };
   return updated;
