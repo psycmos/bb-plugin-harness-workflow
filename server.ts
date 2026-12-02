@@ -15,12 +15,13 @@ import { probeOptionalIntegrations, type BbRuntimeProbe, type DiscoveredProvider
 import {
   AttentionItemSchema, AttentionKindSchema, AttentionOptionSchema, AttentionSeveritySchema,
   AttentionStatusSchema, AttentionSummarySchema, CrewAttentionItemSchema, resolveAttentionItem, summarizeAttention,
-  formatAttentionReplyMessage, ReplyThreadIdSchema, sanitizeAttentionReplyError, sanitizeAttentionText,
+  formatAttentionReplyMessage, ReplyThreadIdSchema, SafeThreadIdSchema, sanitizeAttentionReplyError, sanitizeAttentionText,
   upsertAttentionItem, type AttentionItem, type CreateAttentionInput, type CrewAttentionItem,
 } from "./src/attention";
 import {
   assignWave, catalogModelSchema, DEFAULT_MODELS, DEFAULT_ROLE_GUIDE, DEFAULT_TEAM_TEMPLATES,
-  getEffectiveRolePolicy, localeSchema, mergeDynamicModels, parsePlanContract, planContractSchema,
+  getEffectiveRolePolicy, localeSchema, matchesExcludedProvider, mergeDynamicModels, parsePlanContract, planContractSchema,
+  selectCoordinatorFallback,
   profileIdSchema, resolveTeamTemplates, roleGuideEntrySchema, summarizeTriageTelemetry, teamTemplateSchema,
   triageRecordSchema, triageRequest, triageVariantSchema, validatePlanContract,
   taskAssignmentSchema, tierSchema, validationResultSchema, waveAssignmentResultSchema,
@@ -195,7 +196,13 @@ const preparedDispatchSchema = z.discriminatedUnion("ready", [
   }),
 ]);
 const complianceState = z.object({ receipts: z.array(DispatchReceiptSchema), summary: ComplianceSummarySchema });
+const archiveOutcome = z.object({ archivedThreadIds: strings, archiveWarnings: strings });
+const archiveReceiptInput = z.object({ receiptId: z.string().trim().min(1) });
+const recordReviewInput = ReceiptUnitReviewSchema.extend({ archiveCompleted: z.boolean().optional() });
 const spawnResultSchema = z.object({ id: snapshotFields.threadId.regex(/^[A-Za-z0-9][A-Za-z0-9._-]*$/) });
+function parseSpawnedThreadId(response: string | { stdout: string }) {
+  return spawnResultSchema.parse(JSON.parse(typeof response === "string" ? response : response.stdout)).id;
+}
 const spawnedUnitSchema = z.object({ unitId: z.string(), threadId: z.string() });
 const spawnFailureSchema = z.object({
   unitId: z.string(), error: z.string(), code: z.literal("untracked-spawn").optional(),
@@ -295,13 +302,23 @@ export const rpcContract = defineRpcContract({
     input: dispatchInput.extend({ dryRun: z.boolean().optional() }),
     output: z.object({
       prepared: preparedDispatchSchema, executed: z.boolean(), spawned: z.array(spawnedUnitSchema),
-      failures: z.array(spawnFailureSchema).optional(),
+      failures: z.array(spawnFailureSchema).optional(), coordinatorThreadId: z.string().optional(),
     }),
   },
   dispatch_list: { input: z.null(), output: complianceState },
   dispatch_mark_reviewed: {
     input: ReceiptUnitReviewSchema,
     output: z.object({ receipt: DispatchReceiptSchema, summary: ComplianceSummarySchema }),
+  },
+  compliance_record_review: {
+    input: recordReviewInput,
+    output: complianceState.merge(archiveOutcome).extend({
+      receipt: DispatchReceiptSchema, findings: z.array(ComplianceFindingSchema),
+    }),
+  },
+  compliance_archive_receipt: {
+    input: archiveReceiptInput,
+    output: archiveOutcome.extend({ receiptId: z.string(), skippedThreadIds: strings }),
   },
   compliance_status: {
     input: z.null(),
@@ -627,7 +644,7 @@ const liveContextSchema = z.object({
 type LiveThreadContext = z.infer<typeof liveContextSchema>;
 
 export async function readBbThreadContext(threadId: string): Promise<LiveThreadContext | null> {
-  if (!threadId || threadId.length > 120 || threadId.startsWith("-") || /[\x00-\x1f\x7f-\x9f\s]/.test(threadId)) return null;
+  if (!SafeThreadIdSchema.safeParse(threadId).success) return null;
   try {
     const stdout = await new Promise<string>((resolveOutput, reject) => {
       execFile(resolveBbCli(), ["thread", "context", threadId, "--json"], { timeout: 10_000 }, (error, output) => {
@@ -671,15 +688,26 @@ function tellBbThread(threadId: string, message: string): Promise<void> {
   });
 }
 
+export async function archiveBbThread(threadId: string): Promise<void> {
+  const id = SafeThreadIdSchema.parse(threadId);
+  await new Promise<void>((resolveArchive, reject) => {
+    execFile(resolveBbCli(), ["thread", "archive", id], { timeout: 15_000 }, (error) => {
+      if (error) reject(new Error(error.killed ? "BB thread archive timed out." : "BB thread archive failed."));
+      else resolveArchive();
+    });
+  });
+}
+
 export function createHarnessService({
   store, probe = { listPlugins: async () => [] }, defaultLocale = "en",
   spawnThread = spawnBbThread, tellThread = tellBbThread, pluginDir = resolvePluginDir(),
-  readThreadContext = async () => null,
+  readThreadContext = async () => null, archiveThread = async () => undefined,
 }: {
   store: ReturnType<typeof createHarnessStore>;
   probe?: BbRuntimeProbe;
   defaultLocale?: z.infer<typeof localeSchema>;
   spawnThread?: (argv: string[]) => Promise<string | { stdout: string }>;
+  archiveThread?: (threadId: string) => Promise<void>;
   tellThread?: (threadId: string, message: string) => Promise<void>;
   pluginDir?: string;
   readThreadContext?: (threadId: string) => Promise<LiveThreadContext | null>;
@@ -898,7 +926,7 @@ export function createHarnessService({
 
   async function prepare(input: RpcInput<"dispatch_prepare">, { auditDryStreak = true } = {}) {
     const { manifest, pluginDir: skillsDir, ...metrics } = dispatchInput.parse(input);
-    const [{ assignmentModels: models, capacity }, team] = await Promise.all([runtime(), store.getTeam()]);
+    const [{ assignmentModels: models, capacity, catalog, liveCodingModels }, team] = await Promise.all([runtime(), store.getTeam()]);
     return mutate(async () => {
       const [config, receipts] = await Promise.all([store.getWatchdogConfig(), store.getDispatchReceipts()]);
       const snapshot = await contextSnapshot(metrics, config, true);
@@ -1014,6 +1042,9 @@ export function createHarnessService({
         id: prepared.receiptId, receiptHash: prepared.receiptHash, createdAt: previous?.createdAt ?? timestamp,
         mode: prepared.mode, operationKind: prepared.operationKind, taskKey, profile: prepared.profile,
         excludedProviders: prepared.excludedProviders, executed: previous?.executed ?? false,
+        coordinatorThreadId: previous?.coordinatorThreadId ??
+          (manifest.coordinator?.enabled ? manifest.coordinator.threadId ?? null : null),
+        archivedThreadIds: previous?.archivedThreadIds,
         overrideContextReason: overrideReason ?? previous?.overrideContextReason ?? null,
         overrideApprovalId: previous?.executed ? previous.overrideApprovalId : overrideApprovalId,
         overrideReworkReason: prepared.reworkDecision?.overrideReason ?? previous?.overrideReworkReason ?? null,
@@ -1030,7 +1061,8 @@ export function createHarnessService({
         }),
       };
       // A unit can gain an ASCII thread ID and a JSON-escaped reviewer lab.
-      const progressBytes = receipt.units.length * (120 + 6 * 120);
+      const progressBytes = receipt.units.length * (120 + 6 * 120) +
+        (manifest.coordinator?.enabled && !receipt.coordinatorThreadId ? 120 : 0);
       if (Buffer.byteLength(JSON.stringify([receipt])) + progressBytes > KV_VALUE_LIMIT) {
         throw new Error("Dispatch receipt exceeds the storage limit.");
       }
@@ -1039,12 +1071,31 @@ export function createHarnessService({
         const finding = auditDryBypassStreak(saved, taskKey, undefined, timestamp);
         if (finding) await recordFinding(finding, finding.dedupeKey);
       }
-      return { prepared, receipt, overrideApprovalId };
+      let coordinatorArgs: string[] | null | undefined;
+      if (manifest.coordinator?.enabled && !receipt.coordinatorThreadId) {
+        const { state: { effectivePolicy } } = teamState(team, catalog, liveCodingModels);
+        const preferred = effectivePolicy.coordinator;
+        const coord = matchesExcludedProvider(preferred, prepared.excludedProviders)
+          ? selectCoordinatorFallback(liveCodingModels, prepared.profile, capacity.usageMap, prepared.excludedProviders)
+          : preferred;
+        const title = manifest.coordinator.title ?? `[${taskKey ?? prepared.receiptId}] Coordinator: ${manifest.request}`.slice(0, 160);
+        const prompt = [
+          `This thread coordinates dispatch receipt ${prepared.receiptId}.`,
+          `Request: ${manifest.request}`,
+          "The dispatcher launches the units. Do not spawn threads or perform unit work. End this turn so child units can run.",
+        ].join("\n");
+        coordinatorArgs = coord ? [
+          "thread", "spawn", "--provider", coord.provider, "--model", coord.model, "--title", title,
+          "--prompt", prompt, "--json", ...(metrics.threadId ? ["--parent-thread", metrics.threadId] : ["--parent-self"]),
+        ] : null;
+      }
+      return { prepared, receipt, overrideApprovalId, coordinatorArgs };
     });
   }
 
   async function spawnPrepared(
     prepared: PrepareDispatchReady, initialReceipt: DispatchReceipt, overrideApprovalId: string | null,
+    coordinatorArgs: string[] | null | undefined, attachCoordinatorParent: boolean,
   ) {
     const spawned: z.infer<typeof spawnedUnitSchema>[] = [];
     const failures: z.infer<typeof spawnFailureSchema>[] = [];
@@ -1075,6 +1126,46 @@ export function createHarnessService({
       failures.push({ unitId, code: "untracked-spawn", error });
     }
 
+    const result = () => ({
+      prepared, executed: receipt.executed, spawned,
+      ...(receipt.coordinatorThreadId ? { coordinatorThreadId: receipt.coordinatorThreadId } : {}),
+      ...(failures.length ? { failures } : {}),
+    });
+    if (coordinatorArgs !== undefined) {
+      const unitId = "Coordinator";
+      const dedupeKey = `untracked-spawn:dispatch:coordinator:${receipt.receiptHash}`;
+      if (coordinatorArgs === null) {
+        failures.push({ unitId, error: "No eligible live Coordinator model remains after provider exclusions." });
+        return result();
+      }
+      if (previousFindings.some((finding) => finding.dedupeKey === dedupeKey)) {
+        failures.push({ unitId, code: "untracked-spawn", error: "Reconcile the earlier Coordinator spawn before retrying." });
+        return result();
+      }
+      let response: Awaited<ReturnType<typeof spawnThread>>;
+      try {
+        response = await spawnThread(coordinatorArgs);
+      } catch {
+        failures.push({ unitId, error: "BB did not confirm a Coordinator spawn." });
+        return result();
+      }
+      let coordinatorThreadId: string;
+      try {
+        coordinatorThreadId = parseSpawnedThreadId(response);
+      } catch {
+        await reportUntrackedSpawn(dedupeKey, unitId, null);
+        return result();
+      }
+      try {
+        const updated = { ...receipt, coordinatorThreadId };
+        await mutate(() => saveReceipt(updated));
+        receipt = updated;
+      } catch {
+        await reportUntrackedSpawn(dedupeKey, unitId, coordinatorThreadId);
+        return result();
+      }
+    }
+
     try {
       for (const [index, unit] of prepared.units.entries()) {
         let threadId = receipt.units[index].spawnedThreadId;
@@ -1094,13 +1185,15 @@ export function createHarnessService({
             promptDir ??= await mkdtemp(join(tmpdir(), "harness-dispatch-"));
             const file = join(promptDir, `${index}.md`);
             await writeFile(file, unit.promptText, { encoding: "utf8", flag: "wx", mode: 0o600 });
-            response = await spawnThread([...unit.spawnArgs.slice(0, -1), file]);
+            const parent = attachCoordinatorParent && receipt.coordinatorThreadId
+              ? ["--parent-thread", receipt.coordinatorThreadId] : [];
+            response = await spawnThread([...unit.spawnArgs.slice(0, -2), ...parent, "--prompt-file", file]);
           } catch {
             failures.push({ unitId: unit.id, error: "BB did not confirm a spawned thread ID." });
             continue;
           }
           try {
-            threadId = spawnResultSchema.parse(JSON.parse(typeof response === "string" ? response : response.stdout)).id;
+            threadId = parseSpawnedThreadId(response);
           } catch {
             await reportUntrackedSpawn(dedupeKey, unit.id, null);
             continue;
@@ -1131,7 +1224,72 @@ export function createHarnessService({
     } finally {
       if (promptDir !== undefined) await rm(promptDir, { recursive: true, force: true });
     }
-    return { prepared, executed: receipt.executed, spawned, ...(failures.length ? { failures } : {}) };
+    return result();
+  }
+
+  async function archiveThreads(receipt: DispatchReceipt, ids: readonly (string | null)[], skipArchived = false) {
+    const knownArchived = new Set(receipt.archivedThreadIds);
+    const previousCount = knownArchived.size;
+    const archivedThreadIds: string[] = [];
+    const skippedThreadIds: string[] = [];
+    const archiveWarnings: string[] = [];
+    for (const id of new Set(ids)) {
+      if (id === null) continue;
+      if (skipArchived && knownArchived.has(id)) {
+        skippedThreadIds.push(id);
+        continue;
+      }
+      if (!SafeThreadIdSchema.safeParse(id).success) {
+        skippedThreadIds.push(id);
+        archiveWarnings.push("Skipped an invalid thread ID in the receipt.");
+        continue;
+      }
+      try {
+        await archiveThread(id);
+        archivedThreadIds.push(id);
+        knownArchived.add(id);
+      } catch (error) {
+        // Do not leak arbitrary subprocess output, arguments or injected error messages.
+        archiveWarnings.push(error instanceof Error && error.message === "BB thread archive timed out."
+          ? "BB thread archive timed out." : "BB thread archive failed.");
+      }
+    }
+    let savedReceipt = receipt;
+    if (knownArchived.size > previousCount) {
+      try {
+        savedReceipt = await mutate(async () => {
+          const receipts = await store.getDispatchReceipts();
+          const latest = receipts.find(({ id }) => id === receipt.id);
+          if (!latest) throw new Error("Dispatch receipt is no longer retained.");
+          const updated = {
+            ...latest, archivedThreadIds: [...new Set([...(latest.archivedThreadIds ?? []), ...knownArchived])],
+          };
+          if (Buffer.byteLength(JSON.stringify([updated])) > KV_VALUE_LIMIT) {
+            throw new Error("Dispatch receipt exceeds the storage limit.");
+          }
+          await store.setDispatchReceipts(receipts.map((entry) => entry.id === updated.id ? updated : entry));
+          return updated;
+        });
+      } catch {
+        archiveWarnings.push("Could not save archive progress.");
+      }
+    }
+    return { archivedThreadIds, skippedThreadIds, archiveWarnings, savedReceipt };
+  }
+
+  async function recordReview(review: z.output<typeof recordReviewInput>) {
+    return mutate(async () => {
+      const { receipts, findings } = await complianceStatus();
+      const unit = receipts.find(({ id }) => id === review.receiptId)?.units.find(({ id }) => id === review.unitId);
+      if (unit && (!unit.spawnedThreadId || !unit.requiresBlindReview)) {
+        throw new Error("Blind reviews require a spawned code unit.");
+      }
+      const updated = markReceiptUnitReviewed(receipts, review);
+      const receipt = updated.find(({ id }) => id === review.receiptId)!;
+      await saveReceipt(receipt);
+      const stored = await store.getDispatchReceipts();
+      return { receipt, receipts: stored, findings, summary: summarizeCompliance(stored, findings) };
+    });
   }
 
   const handlers = {
@@ -1300,9 +1458,10 @@ export function createHarnessService({
     async dispatch_execute(input: RpcInput<"dispatch_execute">): Promise<z.output<typeof rpcContract.dispatch_execute.output>> {
       const { dryRun, ...request } = rpcContract.dispatch_execute.input.parse(input);
       return executeDispatch(async () => {
-        const { prepared, receipt, overrideApprovalId } = await prepare(request, { auditDryStreak: dryRun === true });
+        const { prepared, receipt, overrideApprovalId, coordinatorArgs } = await prepare(request, { auditDryStreak: dryRun === true });
         if (!prepared.ready || !receipt || dryRun === true) return { prepared, executed: false, spawned: [] };
-        return spawnPrepared(prepared, receipt, overrideApprovalId);
+        return spawnPrepared(prepared, receipt, overrideApprovalId, coordinatorArgs,
+          request.manifest.coordinator?.enabled === true && !request.manifest.coordinator.threadId);
       });
     },
     async dispatch_list(_input: null) {
@@ -1310,18 +1469,39 @@ export function createHarnessService({
       return { receipts, summary };
     },
     async dispatch_mark_reviewed(input: RpcInput<"dispatch_mark_reviewed">) {
-      const review = ReceiptUnitReviewSchema.parse(input);
-      return mutate(async () => {
-        const { receipts, findings } = await complianceStatus();
-        const unit = receipts.find(({ id }) => id === review.receiptId)?.units.find(({ id }) => id === review.unitId);
-        if (unit && (!unit.spawnedThreadId || !unit.requiresBlindReview)) {
-          throw new Error("Blind reviews require a spawned code unit.");
+      const { receipt, summary } = await recordReview(ReceiptUnitReviewSchema.parse(input));
+      return { receipt, summary };
+    },
+    async compliance_record_review(input: RpcInput<"compliance_record_review">) {
+      const review = recordReviewInput.parse(input);
+      return executeDispatch(async () => {
+        const result = await recordReview(review);
+        const ids: (string | null)[] = [];
+        if (review.verdict === "PASS" && review.archiveCompleted !== false) {
+          const { units, coordinatorThreadId } = result.receipt;
+          const unit = units.find(({ id }) => id === review.unitId)!;
+          ids.push(unit.spawnedThreadId);
+          if (units.every((entry) => !entry.requiresBlindReview || entry.reviewCompleted)) {
+            ids.push(...units.filter((entry) => !entry.requiresBlindReview).map((entry) => entry.spawnedThreadId));
+            ids.push(coordinatorThreadId);
+          }
         }
-        const updated = markReceiptUnitReviewed(receipts, review);
-        const receipt = updated.find(({ id }) => id === review.receiptId)!;
-        await saveReceipt(receipt);
-        const stored = await store.getDispatchReceipts();
-        return { receipt, summary: summarizeCompliance(stored, findings) };
+        const { archivedThreadIds, archiveWarnings, savedReceipt } = await archiveThreads(result.receipt, ids, true);
+        return {
+          ...result, receipt: savedReceipt, archivedThreadIds, archiveWarnings,
+          receipts: result.receipts.map((entry) => entry.id === savedReceipt.id ? savedReceipt : entry),
+        };
+      });
+    },
+    async compliance_archive_receipt(input: RpcInput<"compliance_archive_receipt">) {
+      const { receiptId } = archiveReceiptInput.parse(input);
+      return executeDispatch(async () => {
+        const receipt = (await store.getDispatchReceipts()).find(({ id }) => id === receiptId);
+        if (!receipt) throw new Error("Dispatch receipt was not found.");
+        const { archivedThreadIds, skippedThreadIds, archiveWarnings } = await archiveThreads(receipt, [
+          ...receipt.units.map(({ spawnedThreadId }) => spawnedThreadId), receipt.coordinatorThreadId,
+        ]);
+        return { receiptId, archivedThreadIds, skippedThreadIds, archiveWarnings };
       });
     },
     async compliance_status(_input: null) {
@@ -1463,7 +1643,7 @@ export default async function plugin(bb: BbPluginApi) {
   const pluginDir = resolvePluginDir();
   const { checkGuard, diagnostics, ...handlers } = createHarnessService({
     store, pluginDir, probe: createBbRuntimeProbe(bb), defaultLocale: localeSchema.safeParse(defaultLocale).data,
-    readThreadContext: readBbThreadContext,
+    readThreadContext: readBbThreadContext, archiveThread: archiveBbThread,
   });
   bb.rpc.register(rpcContract, handlers);
   const service = { ...handlers, checkGuard, diagnostics };

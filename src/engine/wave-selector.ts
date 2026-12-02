@@ -262,6 +262,17 @@ function scoreModels(
   });
 }
 
+export function selectCoordinatorFallback(
+  models: readonly CatalogModel[],
+  profile: ProfileId,
+  poolUsage: Record<string, number>,
+  exclusions: readonly string[],
+): CatalogModel | undefined {
+  return scoreModels(models.filter((model) =>
+    model.tiers.length > 0 && !matchesExcludedProvider(model, exclusions),
+  ), profile, poolUsage).find(({ usage }) => isQuotaEligible(usage, "T2"))?.model;
+}
+
 function preferredFirst(models: RankedModel[], preferredId: string | undefined): RankedModel[] {
   const preferred = models.find(({ model }) => model.id === preferredId);
   return preferred ? [preferred, ...models.filter((entry) => entry !== preferred)] : models;

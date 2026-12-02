@@ -35,6 +35,8 @@ export const DispatchReceiptSchema = z.object({
   profile: z.enum(["economy", "balanced", "quality"]),
   excludedProviders: z.array(z.string()),
   executed: z.boolean(),
+  coordinatorThreadId: z.string().nullable().default(null),
+  archivedThreadIds: z.array(z.string()).optional(),
   overrideContextReason: z.string().nullable(),
   overrideApprovalId: z.string().nullable().default(null),
   overrideReworkReason: z.string().trim().max(240).nullable().default(null),

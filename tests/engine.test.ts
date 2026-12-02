@@ -73,7 +73,7 @@ describe("model catalog", () => {
   it("resolves every template slot against live coding models instead of offline defaults", () => {
     const ids = [
       "claude-code/claude-sonnet-5-5", "claude-code/claude-opus-5-5", "claude-code/claude-fable-5-1",
-      "acp-antigravity/claude-sonnet-5-5", "codex/gpt-6.2-sol", "codex/gpt-6-astra",
+      "acp-antigravity/claude-sonnet-5-5", "codex/gpt-6.2-sol", "codex/gpt-6.2-astra",
       "codex/gpt-6-luna", "codex/gpt-5.6-luna", "acp-antigravity/gemini-4-neon",
       "acp-antigravity/gemini-4-hydrogen", "acp-antigravity/gemini-pro-orchestrator",
       "zai-coding-plan/glm-5.4", "zai-coding-plan/glm-5.3",
@@ -82,16 +82,20 @@ describe("model catalog", () => {
     const catalog = mergeDynamicModels(DEFAULT_MODELS, ids);
     const templates = resolveTeamTemplates(catalog);
     expect(templates.map(({ roles }) => roles)).toEqual([
-      { coordinator: ids[0], integrator: ids[4], reviewer: ids[9], worker: ids[0], triager: ids[6], arbiter: ids[1] },
-      { coordinator: ids[4], integrator: ids[1], reviewer: ids[8], worker: ids[1], triager: ids[0], arbiter: ids[4] },
-      { coordinator: ids[0], integrator: ids[4], reviewer: ids[9], worker: ids[11], triager: ids[6], arbiter: ids[0] },
+      { coordinator: ids[1], integrator: ids[5], reviewer: ids[5], worker: ids[0], triager: ids[0], arbiter: ids[0] },
+      { coordinator: ids[5], integrator: ids[1], reviewer: ids[8], worker: ids[1], triager: ids[0], arbiter: ids[5] },
+      { coordinator: ids[0], integrator: ids[5], reviewer: ids[9], worker: ids[11], triager: ids[6], arbiter: ids[0] },
       { coordinator: ids[9], integrator: ids[0], reviewer: ids[9], worker: ids[6], triager: ids[6], arbiter: ids[0] },
     ]);
     expect(resolveTeamTemplates([...catalog].reverse())).toEqual(templates);
-    expect(getEffectiveRolePolicy(catalog, "balanced", {}, templates).triager.id).toBe(ids[6]);
+    expect(getEffectiveRolePolicy(catalog, "balanced", {}, templates).triager.id).toBe(ids[0]);
 
     const offline = resolveTeamTemplates(catalog, []);
     expect(offline).toEqual(DEFAULT_TEAM_TEMPLATES);
+    expect(offline[0].roles).toEqual({
+      coordinator: "claude-code/claude-opus-4-6", integrator: "codex/gpt-5.4", reviewer: "codex/gpt-5.4",
+      worker: "claude-code/claude-sonnet-4-6", triager: "claude-code/claude-sonnet-4-6", arbiter: "claude-code/claude-sonnet-4-6",
+    });
     expect(offline[0].roles).not.toBe(DEFAULT_TEAM_TEMPLATES[0].roles);
     expect(resolveTeamTemplates(catalog, [DEFAULT_MODELS[0]])[0].roles.worker).toBe(DEFAULT_MODELS[0].id);
   });
@@ -103,9 +107,9 @@ describe("model catalog", () => {
       "sample/unfamiliar-pro", "nvidia/whisper-large-v3",
     ]);
     const [balanced] = resolveTeamTemplates(catalog);
-    expect(balanced.roles.triager).toBe("codex/gpt-6.1");
+    expect(balanced.roles.triager).toBe("claude-code/claude-sonnet-5-5");
     expect(balanced.roles.arbiter).toBe("claude-code/claude-sonnet-5-5");
-    expect(balanced.roles.reviewer).toBe("gemini-cli/gemini-4-hydrogen");
+    expect(balanced.roles.reviewer).toBe("codex/gpt-6.2-sol");
     expect(resolveTeamTemplates(catalog, catalog.slice(-2))).toEqual(DEFAULT_TEAM_TEMPLATES);
   });
 

@@ -424,6 +424,7 @@ export function prepareDispatch(
     executionScope: {
       parentThreadId: deps.parentThreadId ?? null,
       projectId: manifest.projectId ?? null,
+      ...(manifest.coordinator?.enabled ? { coordinator: manifest.coordinator } : {}),
       promptHashes: staged.map(({ unit }) => createHash("sha256")
         .update(JSON.stringify([unit.prompt?.trim() ?? "", unit.promptFile?.trim() ?? ""])).digest("hex")),
     },
@@ -454,7 +455,7 @@ export function prepareDispatch(
       kind: unit.kind,
       projectId,
       promptFilePath,
-      parentThreadId: deps.parentThreadId,
+      parentThreadId: manifest.coordinator?.enabled ? manifest.coordinator.threadId ?? null : deps.parentThreadId,
     });
     return {
       id: unit.id,
