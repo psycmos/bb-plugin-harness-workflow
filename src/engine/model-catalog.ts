@@ -1,11 +1,52 @@
-import { DEFAULT_TEAM_TEMPLATES } from "./catalog-data";
-import { roleIdSchema, type CatalogModel, type ModelClass, type RoleId } from "./types";
+import { DEFAULT_MODELS, DEFAULT_TEAM_TEMPLATES } from "./catalog-data";
+import { roleIdSchema, type CatalogModel, type ModelClass, type RoleId, type TeamTemplate } from "./types";
 
 export type DiscoveredModel = string | ({
   model: string;
   label?: string;
   displayName?: string;
 } & ({ provider: string } | { providerId: string }));
+
+export function parseModelVersion(model: string): number[] {
+  const tokens = (model.split("/").at(-1) ?? "")
+    .replace(/(^|[-_:])(?:19\d{2}|[2-9]\d{3})[-.]\d{2}[-.]\d{2}(?=$|[-_.:])/g, "$1date")
+    .replace(/(^|[-_:])\d+(?:\.\d+)?[btk](?=$|[-_.:])/gi, "$1params")
+    .split(/[-_.:]/);
+  const version: number[] = [];
+  for (const token of tokens) {
+    // A major can be attached to a family name or a v prefix. Subsequent
+    // components must be numeric, so variant suffixes end the release tuple.
+    const digits = (version.length === 0 ? /^(?:[a-z]+)?(\d+)$/i : /^(\d+)$/).exec(token)?.[1];
+    if (!digits || digits.length > 8 || Number(digits) >= 1900) {
+      if (version.length) break;
+      continue;
+    }
+    version.push(Number(digits));
+  }
+  return version;
+}
+
+export function compareModelVersions(a: string, b: string): number {
+  const left = parseModelVersion(a);
+  const right = parseModelVersion(b);
+  for (let i = 0; i < Math.min(left.length, right.length); i++) {
+    if (left[i] !== right[i]) return left[i] - right[i];
+  }
+  return left.length - right.length;
+}
+
+const nativeProviders = new Map([
+  ["anthropic", ["claude-code"]],
+  ["openai", ["codex"]],
+  ["google", ["acp-antigravity", "gemini-cli", "google"]],
+  ["zai", ["zai-coding-plan", "acp-opencode-zai"]],
+  ["xai", ["acp-grok", "xai"]],
+  ["open-weights", ["ollama", "nvidia", "acp-opencode"]],
+]);
+
+export function isNativeProviderForLab(provider: string, lab: string): boolean {
+  return nativeProviders.get(lab)?.includes(provider) ?? false;
+}
 
 function isNonCodingMediaModel(model: string): boolean {
   return /(?:^|[\W_])(?:whisper|flux|tts|image|video|voice|paligemma|speaker-detection|safety-guard|content-safety|bevformer|sparsedrive|streampetr|embedding|rerank)(?:$|[\W_])/i.test(model);
@@ -89,12 +130,76 @@ export function mergeDynamicModels(
 
 export type RolePolicy = Record<Exclude<RoleId, "firstMate">, CatalogModel>;
 
+const teamRoles = roleIdSchema.exclude(["firstMate"]).options;
+const classPreference: Record<ModelClass, readonly ModelClass[]> = {
+  fast: ["fast", "balanced", "frontier"],
+  balanced: ["balanced", "frontier", "fast"],
+  frontier: ["frontier", "balanced", "fast"],
+};
+
+function modelFamily(model: string): string | undefined {
+  return /(?:^|[-_])(?:sonnet|opus|haiku|gpt|gemini|qwen)(?=$|[-_\d])/i
+    .exec(model.split("/").at(-1) ?? "")?.[0].replace(/^[-_]/, "").toLowerCase();
+}
+
+export function resolveTeamTemplates(
+  catalog: readonly CatalogModel[],
+  liveModels?: readonly CatalogModel[],
+  baseTemplates: readonly TeamTemplate[] = DEFAULT_TEAM_TEMPLATES,
+): TeamTemplate[] {
+  const liveCoding = (liveModels ?? catalog.filter((m) => m.dynamic))
+    .filter((m) => m.tiers.length > 0 && m.lab !== "unknown");
+  const templates = structuredClone([...baseTemplates]);
+  if (!liveCoding.length) return templates;
+
+  const models = new Map([...DEFAULT_MODELS, ...catalog].map((m) => [m.id, m]));
+  return templates.map((template) => {
+    const usedLabs = new Set<string>();
+    const crossLabRoles: typeof teamRoles = [];
+    function select(role: typeof teamRoles[number], candidates: readonly CatalogModel[], crossLab: boolean) {
+      const intent = models.get(template.roles[role]);
+      const classes = classPreference[intent?.modelClass ?? "balanced"];
+      const family = intent && modelFamily(intent.model);
+      const familyMatch = (m: CatalogModel) => Number(
+        (family === "sonnet" || family === "opus" || family === "haiku") && modelFamily(m.model) === family,
+      );
+      const native = (m: CatalogModel) => Number(isNativeProviderForLab(m.provider, m.lab));
+      const crossLabRank = (a: CatalogModel, b: CatalogModel) =>
+        Number(usedLabs.has(a.lab)) - Number(usedLabs.has(b.lab)) ||
+        (classes[0] === "fast" || template.profile === "economy" ? a.quotaBurn - b.quotaBurn
+          : classes[0] === "frontier" ? b.qualityScore - a.qualityScore : 0);
+      const [best] = [...candidates].sort((a, b) =>
+        classes.indexOf(a.modelClass) - classes.indexOf(b.modelClass) ||
+        (crossLab ? crossLabRank(a, b) : 0) ||
+        familyMatch(b) - familyMatch(a) ||
+        native(b) - native(a) ||
+        compareModelVersions(b.model, a.model) ||
+        b.qualityScore - a.qualityScore ||
+        a.id.localeCompare(b.id),
+      );
+      template.roles[role] = best.id;
+      usedLabs.add(best.lab);
+    }
+
+    // Reserve all same-lab choices before filling any cross-lab slots.
+    for (const role of teamRoles) {
+      const lab = models.get(template.roles[role])?.lab;
+      const sameLab = liveCoding.filter((m) => m.lab === lab);
+      if (sameLab.length) select(role, sameLab, false);
+      else crossLabRoles.push(role);
+    }
+    for (const role of crossLabRoles) select(role, liveCoding, true);
+    return template;
+  });
+}
+
 export function getEffectiveRolePolicy(
   catalog: readonly CatalogModel[],
   templateId: string,
   overrides: Partial<Record<RoleId, string>> = {},
+  templates: readonly TeamTemplate[] = DEFAULT_TEAM_TEMPLATES,
 ): RolePolicy {
-  const template = DEFAULT_TEAM_TEMPLATES.find(({ id }) => id === templateId);
+  const template = templates.find(({ id }) => id === templateId);
   if (!template) throw new Error(`Unknown team template: ${templateId}`);
 
   for (const role of Object.keys(overrides)) {
@@ -105,9 +210,8 @@ export function getEffectiveRolePolicy(
   }
 
   const models = new Map(catalog.map((entry) => [entry.id, entry]));
-  const roles = roleIdSchema.exclude(["firstMate"]).options;
   const policy = {} as RolePolicy;
-  for (const role of roles) {
+  for (const role of teamRoles) {
     const modelId = overrides[role] ?? template.roles[role];
     const entry = models.get(modelId);
     if (!entry) throw new Error(`Model unavailable for ${role}: ${modelId}`);

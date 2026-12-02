@@ -5,7 +5,7 @@ import { expect, it, vi } from "vitest";
 import plugin, { createBbRuntimeProbe, createHarnessService, readBbThreadContext, rpcContract } from "../server";
 import { runHarnessCli } from "../src/cli";
 import { DEFAULT_GUARD_CONFIG } from "../src/guard";
-import { DEFAULT_MODELS } from "../src/engine";
+import { DEFAULT_MODELS, DEFAULT_TEAM_TEMPLATES } from "../src/engine";
 import { createHarnessStore, HARNESS_CHANGED_CHANNEL, KV_VALUE_LIMIT, type KvLike } from "../src/server/storage";
 
 vi.mock("node:child_process", async (importOriginal) => {
@@ -740,8 +740,8 @@ it("registers 29 RPCs and one CLI with the SDK, honors defaults and broadcasts m
   }
 });
 
-function cliFixture() {
-  const { service } = setup({ listPlugins: async () => [], listProviderModels: async () => [mockModel] });
+function cliFixture(discovered = [mockModel]) {
+  const { service } = setup({ listPlugins: async () => [], listProviderModels: async () => discovered });
   const files = new Map([
     ["/workspace/plan.yml", plan],
     ["/workspace/invalid.yml", plan.replace("src/core.ts", "'src/*'")],
@@ -870,6 +870,47 @@ it("clears closed attention in text and JSON", async () => {
   expect(result.exitCode).toBe(0);
   expect(JSON.parse(result.stdout!)).toMatchObject({ removed: 0, summary: { total: 1, open: 1 } });
   expect((await service.attention_list(null)).items).toEqual([item]);
+});
+
+it("serves live templates and consistent effective policies to CLI and team RPCs", async () => {
+  const ids = [
+    "claude-code/claude-sonnet-5-5", "claude-code/claude-sonnet-5-1",
+    "claude-code/claude-opus-5-5", "codex/gpt-6.2-sol",
+    "codex/gpt-6-astra", "codex/gpt-6-luna",
+    "acp-antigravity/gemini-4-neon", "acp-antigravity/gemini-4-hydrogen",
+  ];
+  const discovered = ids.map((id) => {
+    const [provider, model] = id.split("/");
+    return { id, provider, model, label: model };
+  });
+  const { run, service } = cliFixture(discovered);
+  const result = await run(["templates"], true);
+  expect(result.exitCode).toBe(0);
+  const team = await service.team_get(null);
+  expect(JSON.parse(result.stdout!)).toMatchObject({
+    activeTemplateId: "balanced",
+    templates: [expect.objectContaining({ roles: {
+      coordinator: ids[0], integrator: ids[3], reviewer: ids[7], worker: ids[0], triager: ids[5], arbiter: ids[2],
+    } }), ...team.templates.slice(1)],
+  });
+  expect(JSON.parse(result.stdout!).templates).toEqual(team.templates);
+  expect(team.models).toContainEqual(DEFAULT_MODELS[0]);
+  expect(team.effectivePolicy.worker.id).toBe(ids[0]);
+  for (const template of team.templates) {
+    for (const modelId of Object.values(template.roles)) expect(ids).toContain(modelId);
+  }
+  expect(await service.team_apply_template({ templateId: "quality" })).toMatchObject({
+    effectivePolicy: { worker: { id: ids[2] }, reviewer: { id: ids[6] } },
+  });
+  expect(await service.team_set_override({ role: "worker", modelId: ids[1] })).toMatchObject({
+    effectivePolicy: { worker: { id: ids[1] }, reviewer: { id: ids[6] } },
+  });
+  expect(await service.team_set_override({ role: "worker", modelId: null })).toMatchObject({
+    effectivePolicy: { worker: { id: ids[2] } },
+  });
+  const offline = await cliFixture([]).run(["templates"], true);
+  expect(offline.exitCode).toBe(0);
+  expect(JSON.parse(offline.stdout!).templates).toEqual(DEFAULT_TEAM_TEMPLATES);
 });
 
 it.each([
@@ -1149,8 +1190,8 @@ it("assigns and prepares live coding models from distinct labs with only live ov
 
   const excludeProviders = ["claude"];
   const reviewers = [
-    { modelId: "acp-antigravity/gemini-4-neon", lab: "google" },
     { modelId: "codex/gpt-6.2-sol", lab: "openai" },
+    { modelId: "acp-antigravity/gemini-4-neon", lab: "google" },
   ];
   const assignment = { author, reviewers };
   const assigned = await service.plan_assign({ content: plan.replace("tier: T1", "tier: T3"), excludeProviders });

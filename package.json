@@ -1,6 +1,6 @@
 {
   "name": "bb-plugin-harness-workflow",
-  "version": "0.3.5",
+  "version": "0.3.6",
   "description": "Keep multi-agent BB teams from drifting, looping forever, or burning the wrong quota: Context Watchdog, 3-round CHURN breaker, Unified Dispatch (bb harness dispatch), Compliance Auditor, 6 Guard Rule Packs, Attention & Decisions inbox with 1-click reply, and 15 curated MIT skills (EN/PT).",
   "license": "MIT",
   "type": "module",
