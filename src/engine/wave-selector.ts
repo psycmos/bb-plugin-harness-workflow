@@ -352,6 +352,12 @@ export function assignWave(
   const effectiveReviewerOverride = reviewerOverrideExcluded ? undefined : roleOverrides.reviewer;
   const authors = preferredFirst(ranked, effectiveWorkerOverride);
   const reviewers = preferredFirst(ranked, effectiveReviewerOverride);
+  const maxTier = tierSchema.options.reduce((highest, tier) =>
+    selected.tasks.some((task) => task.tier === tier) ? tier : highest,
+  );
+  const spread = selected.tasks.length >= 2 && effectiveWorkerOverride === undefined;
+  const assignedLabs = new Map<string, number>();
+  const assignedProviders = new Map<string, number>();
   const assignments = selected.tasks.map((task): TaskAssignment => {
     const { id: taskId, title, tier, domain, ownedPaths, verifyCmd } = task;
     const candidates = authors.filter(({ model, usage }) => model.tiers.includes(tier) && isQuotaEligible(usage, tier));
@@ -367,8 +373,32 @@ export function assignWave(
       author, review: reviewerModels(reviewers, tier, [author.model.lab]),
     }));
     // Prefer coverage before score, while retaining an eligible explicit worker choice.
-    const { author, review } = eligible.find(({ author }) => author.model.id === effectiveWorkerOverride)
-      ?? eligible.reduce((best, entry) => entry.review.length > best.review.length ? entry : best);
+    const best = eligible.reduce((best, entry) => entry.review.length > best.review.length ? entry : best);
+    let choice = eligible.find(({ author }) => author.model.id === effectiveWorkerOverride) ?? best;
+    if (spread) {
+      const covered = eligible.filter(({ review }) => review.length === best.review.length);
+      const withHeadroom = covered.map((entry) => ({
+        entry,
+        headroom: reviewerModels(reviewers, maxTier, [...assignedLabs.keys(), entry.author.model.lab]).length,
+      }));
+      const bestHeadroom = Math.max(...withHeadroom.map(({ headroom }) => headroom));
+      const eligibleWithHeadroom = withHeadroom.filter(({ headroom }) => headroom === bestHeadroom)
+        .map(({ entry }) => entry);
+      const topScore = eligibleWithHeadroom[0].author.score;
+      // The input is already sorted by descending score and then model ID.
+      choice = eligibleWithHeadroom.filter(({ author }) => topScore - author.score <= 2.5)
+        .sort((a, b) => {
+          const providerLoad = ({ provider }: CatalogModel) => assignedProviders.get(provider) ?? 0;
+          const labLoad = ({ lab }: CatalogModel) => assignedLabs.get(labKey(lab)) ?? 0;
+          return providerLoad(a.author.model) - providerLoad(b.author.model) ||
+            labLoad(a.author.model) - labLoad(b.author.model);
+        })[0];
+      const { provider, lab } = choice.author.model;
+      assignedProviders.set(provider, (assignedProviders.get(provider) ?? 0) + 1);
+      const canonical = labKey(lab);
+      assignedLabs.set(canonical, (assignedLabs.get(canonical) ?? 0) + 1);
+    }
+    const { author, review } = choice;
     const warnings = reviewWarnings(tier, review.length);
     if (roleOverrides.worker && author.model.id !== roleOverrides.worker) {
       warnings.push(
@@ -393,9 +423,6 @@ export function assignWave(
     };
   });
 
-  const maxTier = tierSchema.options.reduce((highest, tier) =>
-    selected.tasks.some((task) => task.tier === tier) ? tier : highest,
-  );
   const authorLabs = [...new Set(assignments.map(({ author }) => author.lab))].sort();
   const lotReviewers = reviewerModels(reviewers, maxTier, authorLabs);
   const lotReviewWarnings = reviewWarnings(maxTier, lotReviewers.length);

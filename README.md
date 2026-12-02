@@ -23,7 +23,7 @@ BB's plugin APIs provide the optional integration points. The engine, rules and 
 - `bb harness` CLI for planning, triage, templates, guard checks and diagnostics.
 - Portable engine for validating wave contracts and assigning authors and independent reviewers.
 - Six command guard rule packs with advisory defaults and explicit opt-in to enforce mode.
-- **Context Watchdog** with configurable token and percentage thresholds, handover briefings and a live view in Capacity & Guard.
+- **Context Watchdog** with live thread usage, configurable thresholds, handover briefings and a live view in Capacity & Guard.
 - **Unified Dispatch** previews worker assignments and creates visible BB threads with `--execute`.
 - **Compliance Auditor** records dispatches and exceptions and tracks pending independent reviews.
 - **Attention & Decisions inbox** (`bb harness attention`) for findings and decisions that need a person, with a read-only mirror of `crew` items that need you.
@@ -78,9 +78,11 @@ bb harness compliance status
 bb harness compliance review "$receipt_id" --unit format --verdict PASS --lab "$reviewer_lab"
 ```
 
-The first command prepares and stores a receipt. Review its assignments, prompts and warnings before executing. Add `--exclude-provider a,b` to dispatch or plan assignment to omit a comma-separated list of providers. The flag can be repeated. A suspended dispatch requires `--approved-by-owner` after owner approval. A justified `--override-context-limit` is recorded in the audit when it overrides a context block.
+The first command prepares and stores a receipt. Review its assignments, prompts and warnings before executing. The Watchdog reads live usage for the current or specified `--thread` when either context metric is omitted. Explicit metrics take precedence, and observed snapshots are saved for `watchdog status`.
 
-For `operationKind: "rework"`, dispatch checks retained receipts for the same task and matches the unit ID or overlapping `ownedPaths`. The fourth round is blocked by default with exit code 2 and a decision in the Attention inbox. Set the limit in Capacity & Guard or with `bb harness watchdog config --max-rework-rounds N` (1–10). Use `--override-rework-limit "<reason>"` for an audited exception.
+Parallel wave assignments spread comparably scored workers across eligible providers and labs while reserving independent lot reviewers. An eligible worker override pins the worker. Three consecutive unexecuted receipts for the same task after its last execution raise a dry-bypass suspicion in Compliance and Attention. Add `--exclude-provider a,b` to dispatch or plan assignment to omit a comma-separated list of providers. The flag can be repeated. A suspended dispatch requires `--approved-by-owner` after owner approval. A justified `--override-context-limit` is recorded in the audit when it overrides a context block.
+
+For `operationKind: "rework"`, dispatch checks retained receipts for the same task and matches the unit ID or overlapping `ownedPaths`. The fourth round is blocked by default with exit code 2 and a decision in the Attention inbox. Set the limit in Capacity & Guard or with `bb harness watchdog config --max-rework-rounds N` (1–10). For an exception, ask the owner to resolve the rework decision with option `c`, then retry with `--override-rework-limit "<reason>" --approval-id <id> --execute`. With no ID, dispatch looks up the matching decision. Execution consumes the approval and records its ID in the receipt. The gate checks the saved Attention decision. Access to resolve Attention items is governed by BB.
 
 ## Installation
 
