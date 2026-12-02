@@ -1,5 +1,6 @@
 import { describe, expect, it } from "vitest";
 import {
+  auditDryBypassStreak,
   auditPendingReviews,
   auditUntrackedChild,
   countPriorReworkRounds,
@@ -164,6 +165,18 @@ const receiptInput = {
   units: [{ ...reviewUnit, reviewerModelIds: [...reviewUnit.reviewerModelIds], injectedSkills: [...reviewUnit.injectedSkills] }],
 } as const;
 
+it("counts normalized dry receipts after the last execution for the same task", () => {
+  const receipt = DispatchReceiptSchema.parse(receiptInput);
+  const dry = { ...receipt, executed: false, taskKey: " demo-42 " };
+  const receipts = [dry, dry, receipt, dry, { ...receipt, taskKey: "other" }, dry];
+  expect(auditDryBypassStreak(receipts, "demo-42")).toBeNull();
+  expect(auditDryBypassStreak([...receipts, dry], " DEMO-42 ", 3, UPDATED)).toMatchObject({
+    timestamp: UPDATED, severity: "high", kind: "dry-bypass-suspect", dedupeKey: "dry-bypass-suspect:demo-42",
+    detail: { en: expect.stringContaining("--execute"), pt: expect.stringContaining("--execute") },
+  });
+  expect(auditDryBypassStreak([...receipts, dry], "  ")).toBeNull();
+});
+
 describe("rework budget", () => {
   const args = {
     taskKey: " TASK-42 ", operationKind: "rework" as const,
@@ -192,7 +205,7 @@ describe("rework budget", () => {
     expect(countPriorReworkRounds(receipts, { taskKey: args.taskKey, unitId: "r4", ownedPaths: args.units[0].ownedPaths }))
       .toEqual({ priorRounds: 4, matchedReceiptIds: ["receipt-1", "receipt-2", "receipt-3", "receipt-id"] });
     expect(countPriorReworkRounds([sameId], { taskKey: null, unitId: "r4", ownedPaths: [] }).priorRounds).toBe(0);
-    expect(sameId).toMatchObject({ overrideReworkReason: null, units: [{ ownedPaths: [] }] });
+    expect(sameId).toMatchObject({ overrideReworkReason: null, overrideApprovalId: null, units: [{ ownedPaths: [] }] });
   });
 
   it("blocks the fourth round after three renamed rounds and supports an audited exception", () => {

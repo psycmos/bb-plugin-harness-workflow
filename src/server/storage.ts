@@ -131,6 +131,12 @@ export function createHarnessStore(kv: KvLike, onChanged?: (topic: string) => vo
     setDispatchReceipts(receipts: DispatchReceipt[]) {
       return write("harness:dispatch:receipts", "dispatch", history(receipts, DispatchReceiptSchema, 100));
     },
+    async isReworkApprovalConsumed(id: string) {
+      return (await kv.get(`harness:dispatch:consumed-approval:${id}`)) === true;
+    },
+    markReworkApprovalConsumed(id: string) {
+      return kv.set(`harness:dispatch:consumed-approval:${id}`, true);
+    },
     async getComplianceFindings() {
       return history(await kv.get("harness:compliance:findings"), ComplianceFindingSchema);
     },

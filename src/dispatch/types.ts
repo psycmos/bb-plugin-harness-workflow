@@ -91,6 +91,7 @@ export const DispatchManifestSchema = z.object({
   excludeProviders: z.array(z.string()).default([]),
   approvedByOwner: z.boolean().default(false),
   overrideContextLimit: z.string().trim().max(240).nullable().optional(),
+  approvalId: z.string().trim().min(1).max(120).optional(),
   overrideReworkLimit: z.string().trim().max(240).nullable().optional(),
   units: z.array(DispatchUnitInputSchema).min(1).max(16),
 }).superRefine((manifest, ctx) => {

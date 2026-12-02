@@ -21,8 +21,8 @@ export const WatchdogConfigSchema = z.object({
 
 const contextUsage = {
   threadId: z.string().min(1).max(120),
-  usedTokens: z.number().int().nonnegative(),
-  modelContextWindow: z.number().int().positive(),
+  usedTokens: z.number().nonnegative(),
+  modelContextWindow: z.number().positive(),
   percent: z.number().min(0).max(100),
 };
 

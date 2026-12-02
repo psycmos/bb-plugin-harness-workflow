@@ -143,6 +143,35 @@ export function markReceiptUnitReviewed(
 
 const UNKNOWN_OBSERVATION_TIME = "1970-01-01T00:00:00.000Z";
 
+export function auditDryBypassStreak(
+  receipts: readonly DispatchReceipt[],
+  taskKey: string | null | undefined,
+  threshold = 3,
+  timestamp = UNKNOWN_OBSERVATION_TIME,
+): ComplianceFinding | null {
+  const normalizedTaskKey = taskKey?.trim().toLowerCase();
+  if (!normalizedTaskKey) return null;
+
+  let count = 0;
+  let latest: DispatchReceipt | undefined;
+  for (const receipt of receipts) {
+    if (receipt.taskKey?.trim().toLowerCase() !== normalizedTaskKey) continue;
+    count = receipt.executed ? 0 : count + 1;
+    latest = receipt;
+  }
+  if (!latest || latest.executed || count < threshold) return null;
+  return finding({
+    kind: "dry-bypass-suspect", severity: "high", timestamp,
+    threadId: null, taskKey: normalizedTaskKey, receiptId: latest.id,
+    dedupeKey: `dry-bypass-suspect:${normalizedTaskKey}`,
+    title: { en: "Possible dry-run dispatch bypass", pt: "Possível contorno do despacho por simulação" },
+    detail: {
+      en: `${count} consecutive dry-run receipts for ${normalizedTaskKey}. Repeated dispatches without --execute can bypass execution and rework auditing if threads are spawned manually.`,
+      pt: `${count} recibos consecutivos de simulação para ${normalizedTaskKey}. Despachos repetidos sem --execute podem contornar a execução e a auditoria de rework se as threads forem lançadas manualmente.`,
+    },
+  });
+}
+
 /** When the caller has no observation time, uses the Unix epoch to represent an unknown timestamp. */
 export function auditUntrackedChild(
   child: { threadId: string; title?: string; parentThreadId?: string },

@@ -207,6 +207,32 @@ const strong = modelFixture("gamma", 10, 8);
 const sampleModels = [cheap, middle, strong];
 
 describe("wave assignments", () => {
+  const parallel = {
+    ...exampleWave(...["one", "two", "three"].map((id) =>
+      exampleTask({ id, tier: "T2", ownedPaths: [`src/${id}.ts`] }))),
+    maxParallelSlots: 3,
+  };
+  const comparable = ["alpha", "beta", "gamma"].map((lab) => ({
+    ...modelFixture(lab, 8, 3), provider: `provider-${lab}`,
+  }));
+
+  it("balances comparable parallel authors while reserving a clean reviewer lab", () => {
+    const result = assignWave(parallel, { models: comparable });
+    expect(result.assignments.map(({ author }) => author.lab)).toEqual(["alpha", "beta", "alpha"]);
+    expect(result.lotReview).toMatchObject({ warnings: [], reviewers: [{ lab: "gamma" }] });
+    const twoLabs = assignWave(parallel, { models: comparable.slice(0, 2) });
+    expect(twoLabs.lotReview).toMatchObject({ warnings: [], authorLabs: ["alpha"], reviewers: [{ lab: "beta" }] });
+  });
+
+  it("honours worker overrides, exclusions and the score band when spreading", () => {
+    const options = { models: comparable, roleOverrides: { worker: comparable[2].id } };
+    expect(assignWave(parallel, options).lotReview.authorLabs).toEqual(["gamma"]);
+    expect(assignWave(parallel, { ...options, excludeProviders: ["provider-gamma"] }).lotReview)
+      .toMatchObject({ warnings: [], authorLabs: ["alpha"], reviewers: [{ lab: "beta" }] });
+    expect(assignWave(parallel, { models: [comparable[0], cheap, { ...comparable[1], qualityScore: 1 }] })
+      .lotReview.authorLabs).toEqual(["alpha"]);
+  });
+
   it.each([
     ["economy", cheap.id], ["balanced", middle.id], ["quality", strong.id],
   ] as const)("weights author quality and quota for %s", (profile, modelId) => {

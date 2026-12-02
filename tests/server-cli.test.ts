@@ -2,7 +2,7 @@ import { execFile } from "node:child_process";
 import { readFile } from "node:fs/promises";
 import { createFakePluginHost } from "@get-bb/plugin-sdk/testing";
 import { expect, it, vi } from "vitest";
-import plugin, { createBbRuntimeProbe, createHarnessService, rpcContract } from "../server";
+import plugin, { createBbRuntimeProbe, createHarnessService, readBbThreadContext, rpcContract } from "../server";
 import { runHarnessCli } from "../src/cli";
 import { DEFAULT_GUARD_CONFIG } from "../src/guard";
 import { DEFAULT_MODELS } from "../src/engine";
@@ -1307,9 +1307,97 @@ it("blocks dispatch against the latest context, audits overrides and preserves s
   for (const file of promptFiles) await expect(readFile(file)).rejects.toMatchObject({ code: "ENOENT" });
 });
 
+it("reads live BB context without a shell and rejects unsafe IDs and invalid usage", async () => {
+  const exec = vi.mocked(execFile).mockClear();
+  const threadId = "thread-live";
+  for (const id of ["", "-option", "padding ", "embedded space", "bad\x7fid", "a".repeat(121)]) {
+    expect(await readBbThreadContext(id)).toBeNull();
+  }
+  expect(exec).not.toHaveBeenCalled();
+  const responses = [
+    ['{"usage":{"usedTokens":0,"modelContextWindow":1000}}', { usedTokens: 0, modelContextWindow: 1000 }],
+    ['{"usedTokens":2.5,"modelContextWindow":1000}', { usedTokens: 2.5, modelContextWindow: 1000 }],
+    ['{"usage":{"usedTokens":"1","modelContextWindow":1000}}', null],
+    ['{"usedTokens":-1,"modelContextWindow":1000}', null],
+    ['{"usedTokens":1,"modelContextWindow":0}', null],
+    ['{"usedTokens":1e309,"modelContextWindow":1000}', null],
+    ["invalid JSON", null],
+  ] as const;
+  for (const [body, expected] of responses) {
+    exec.mockImplementationOnce((_bin, argv, options, callback) => {
+      expect(argv).toEqual(["thread", "context", threadId, "--json"]);
+      expect(options).toEqual({ timeout: 10_000 });
+      callback?.(null, body, "");
+      return {} as ReturnType<typeof execFile>;
+    });
+    expect(await readBbThreadContext(threadId)).toEqual(expected);
+  }
+  expect(exec).toHaveBeenCalledTimes(responses.length);
+});
+
+it("tracks live and explicit context with explicit metrics taking precedence", async () => {
+  const threadId = "thread-live";
+  const readThreadContext = vi.fn(async () => ({ usedTokens: 330_000, modelContextWindow: 500_000 }));
+  const service = createHarnessService({ store: createHarnessStore(memoryKv()), readThreadContext });
+  expect(await service.dispatch_prepare({ manifest: dispatchManifest, threadId })).toMatchObject({
+    ready: false, blockedBy: "context-budget",
+  });
+  expect(await service.watchdog_get(null)).toMatchObject({ summary: { trackedThreads: 1 } });
+  expect(await service.watchdog_check({ threadId, usedTokens: 20 })).toMatchObject({
+    usedTokens: 20, modelContextWindow: 500_000,
+  });
+  readThreadContext.mockRejectedValueOnce(new Error("unavailable"));
+  expect(await service.watchdog_check({ threadId })).toMatchObject({ usedTokens: 20 });
+  await service.watchdog_check({ threadId: "thread-explicit", usedTokens: 123, modelContextWindow: 1000 });
+  await service.dispatch_prepare({ manifest: dispatchManifest, threadId: "thread-dispatch", usedTokens: 1, modelContextWindow: 1000 });
+  expect(readThreadContext).toHaveBeenCalledTimes(3);
+  expect(await service.watchdog_get(null)).toMatchObject({ summary: { trackedThreads: 3 } });
+});
+
+it("deduplicates a dry dispatch streak in compliance and Attention", async () => {
+  const { service } = setup();
+  for (let i = 1; i <= 4; i++) {
+    const request = {
+      manifest: { ...dispatchManifest, units: [{ ...dispatchManifest.units[0], prompt: `Update report section ${i}` }] },
+    };
+    if (i === 3) await service.dispatch_execute({ ...request, dryRun: true });
+    else await service.dispatch_prepare(request);
+    expect((await service.compliance_status(null)).summary.driftFindings).toBe(i < 3 ? 0 : 1);
+  }
+  expect((await service.compliance_status(null)).findings).toEqual([
+    expect.objectContaining({ kind: "dry-bypass-suspect", severity: "high" }),
+  ]);
+  expect((await service.attention_list(null)).items).toEqual([
+    expect.objectContaining({ kind: "finding", occurrences: 2 }),
+  ]);
+});
+
+it("keeps a real CLI execution out of a streak of two dry dispatches", async () => {
+  const spawnThread = vi.fn(async () => JSON.stringify({ id: "thread-worker" }));
+  const service = createHarnessService({ store: createHarnessStore(memoryKv()), spawnThread });
+  const request = (i: number) => ({
+    manifest: {
+      ...dispatchManifest, units: [{ ...dispatchManifest.units[0], prompt: `Update report section ${i}` }],
+    },
+  });
+  expect(await service.dispatch_prepare(request(1))).toMatchObject({ ready: true });
+  expect(await service.dispatch_execute({ ...request(2), dryRun: true })).toMatchObject({
+    prepared: { ready: true }, executed: false,
+  });
+  expect(await runHarnessCli(["dispatch", "manifest.json", "--execute"], {
+    service, fs: { readFile: async () => JSON.stringify(request(3).manifest) },
+  })).toMatchObject({ exitCode: 0 });
+  expect(spawnThread).toHaveBeenCalledOnce();
+  expect(await service.compliance_status(null)).toMatchObject({
+    receipts: [{ executed: false }, { executed: false }, { executed: true }], findings: [],
+  });
+  expect((await service.attention_list(null)).items).toEqual([]);
+});
+
 it("blocks the fourth renamed rework round in the CLI and audits a justified override", async () => {
   const spawnThread = vi.fn(async () => JSON.stringify({ id: "thread-rework-worker" }));
-  const service = createHarnessService({ store: createHarnessStore(memoryKv()), spawnThread });
+  const store = createHarnessStore(memoryKv());
+  const service = createHarnessService({ store, spawnThread, tellThread: async () => {} });
   const threadId = "thread-lead-01";
   const manifest = (id: string, operationKind: "rework" | "review" | "cleanup" | "new-wave" = "rework") => ({
     ...dispatchManifest, taskKey: "TASK-42", operationKind,
@@ -1348,7 +1436,22 @@ it("blocks the fourth renamed rework round in the CLI and audits a justified ove
       exceededUnits: [{ unitId: "r4", priorRounds: 3, matchedReceiptIds: receipts.map(({ id }) => id) }],
     },
   });
-  const release = await cli([...execute, "--override-rework-limit", " Finish the verified fix. TOKEN=demo-secret ", "--json"]);
+  const override = [...execute, "--override-rework-limit", " Finish the verified fix. TOKEN=demo-secret "];
+  const initialCard = (await service.attention_list(null)).items[0];
+  expect(await cli(override)).toMatchObject({ exitCode: 2, stdout: expect.stringContaining(initialCard.id) });
+  for (const selectedOption of ["a", "b"]) {
+    const card = (await service.attention_list(null)).items.find(({ status }) => status === "open")!;
+    await service.attention_resolve({ id: card.id, status: "resolved", selectedOption });
+    expect(await cli([...override, "--approval-id", card.id])).toMatchObject({ exitCode: 2 });
+    expect((await service.attention_list(null)).items).toContainEqual(expect.objectContaining({
+      status: "open", dedupeKey: card.dedupeKey,
+    }));
+  }
+  const approval = (await service.attention_list(null)).items.find(({ status }) => status === "open")!;
+  await service.attention_resolve({ id: approval.id, status: "resolved", selectedOption: "c" });
+  expect(await cli(["dispatch", "manifest.json", ...override.slice(3), "--approval-id", approval.id]))
+    .toMatchObject({ exitCode: 0 });
+  const release = await cli([...override, "--approval-id", approval.id, "--json"]);
   expect(release.exitCode).toBe(0);
   const output = rpcContract.dispatch_execute.output.parse(JSON.parse(release.stdout!));
   expect(output).toMatchObject({
@@ -1361,13 +1464,121 @@ it("blocks the fourth renamed rework round in the CLI and audits a justified ove
   expect(status.findings).toContainEqual(expect.objectContaining({
     kind: "rework-override", severity: "high", detail: { en: expect.stringContaining("TOKEN=***"), pt: expect.stringContaining("TOKEN=***") },
   }));
-  expect(status.receipts.at(-1)).toMatchObject({ executed: true, overrideReworkReason: "Finish the verified fix. TOKEN=***" });
+  expect(status.receipts.at(-1)).toMatchObject({ executed: true, overrideReworkReason: "Finish the verified fix. TOKEN=***", overrideApprovalId: approval.id });
+  expect(await cli([...override, "--approval-id", approval.id], manifest("r5"))).toMatchObject({ exitCode: 2 });
+  expect(spawnThread).toHaveBeenCalledTimes(4);
   const inbox = await service.attention_list(null);
+  expect(inbox.items).toContainEqual(expect.objectContaining({
+    kind: "decision", status: "open", dedupeKey: "rework-churn:TASK-42:r5",
+  }));
   expect(inbox.items).toContainEqual(expect.objectContaining({ kind: "finding", severity: "high", title: "Rework limit overridden" }));
   expect(JSON.stringify({ output, status, inbox })).not.toContain("demo-secret");
+  // The approval remains consumed after its executed receipt leaves retained history.
+  await store.setDispatchReceipts(receipts);
+  await service.set_locale({ locale: "pt" });
+  expect(await cli([...override, "--approval-id", approval.id], manifest("r5"))).toMatchObject({
+    exitCode: 2,
+    stdout: expect.stringContaining("Excepção de rework exige aprovação humana"),
+  });
+  expect(spawnThread).toHaveBeenCalledTimes(4);
   for (const operationKind of ["review", "cleanup", "new-wave"] as const) {
     expect(await cli(["dispatch", "manifest.json"], manifest("r5", operationKind))).toMatchObject({ exitCode: 0 });
   }
+});
+
+it("creates a fresh decision for a pre-emptive override and supports approval by dedupe key", async () => {
+  const spawnThread = vi.fn(async () => JSON.stringify({ id: "thread-worker" }));
+  const service = createHarnessService({ store: createHarnessStore(memoryKv()), spawnThread });
+  const run = (round: number, override = false) => runHarnessCli([
+    "dispatch", "manifest.json", "--execute", ...(override ? ["--override-rework-limit", "One more round"] : []),
+  ], {
+    service, projectId: "project-demo",
+    fs: { readFile: async () => JSON.stringify({
+      ...dispatchManifest, operationKind: "rework",
+      units: [{ ...dispatchManifest.units[0], id: `round-${round}` }],
+    }) },
+  });
+  for (const round of [1, 2, 3]) expect(await run(round)).toMatchObject({ exitCode: 0 });
+  const blocked = await run(4, true);
+  const { items: [item] } = await service.attention_list(null);
+  expect(item).toMatchObject({ status: "open", kind: "decision", options: expect.arrayContaining([expect.objectContaining({ key: "c" })]) });
+  expect(blocked).toMatchObject({ exitCode: 2, stdout: expect.stringContaining(item.id) });
+  await service.attention_resolve({ id: item.id, status: "resolved", selectedOption: "c" });
+  expect(await run(4, true)).toMatchObject({ exitCode: 0 });
+});
+
+it("consumes a fresh approval when an override resumes a partially executed receipt", async () => {
+  const spawnThread = vi.fn(async () => JSON.stringify({ id: "thread-worker" }));
+  const store = createHarnessStore(memoryKv());
+  const service = createHarnessService({ store, spawnThread });
+  await service.watchdog_update_config({ maxReworkRounds: 1 });
+  const request = (round: number) => ({
+    manifest: {
+      ...dispatchManifest, operationKind: "rework" as const,
+      units: dispatchManifest.units.map((unit) => ({ ...unit, id: `${unit.id}-${round}` })),
+    },
+  });
+  const resume = request(2);
+  const approve = async () => {
+    expect(await service.dispatch_prepare(resume)).toMatchObject({ ready: false, blockedBy: "rework-churn" });
+    const card = (await service.attention_list(null)).items.find(({ kind, status }) => kind === "decision" && status === "open")!;
+    await service.attention_resolve({ id: card.id, status: "resolved", selectedOption: "c" });
+    return card.id;
+  };
+  const override = (approvalId: string, input = resume) => service.dispatch_execute({
+    manifest: { ...input.manifest, approvalId, overrideReworkLimit: "Finish the verified fix" },
+  });
+
+  expect(await service.dispatch_execute(request(1))).toMatchObject({ executed: true });
+  const firstApproval = await approve();
+  spawnThread.mockResolvedValueOnce(JSON.stringify({ id: "thread-report" }))
+    .mockRejectedValueOnce(new Error("spawn failed"));
+  expect(await override(firstApproval)).toMatchObject({
+    executed: true, spawned: [{ unitId: "report-2" }], failures: [{ unitId: "format-2" }],
+  });
+  const nextApproval = await approve();
+  expect(nextApproval).not.toBe(firstApproval);
+  spawnThread.mockResolvedValueOnce(JSON.stringify({ id: "thread-format" }));
+  expect(await override(nextApproval)).toMatchObject({
+    executed: true, spawned: [{ unitId: "report-2", threadId: "thread-report" }, { unitId: "format-2", threadId: "thread-format" }],
+  });
+  expect(spawnThread).toHaveBeenCalledTimes(5);
+  const { receipts } = await service.dispatch_list(null);
+  expect.soft(receipts.at(-1)).toMatchObject({ overrideApprovalId: nextApproval });
+  // Receipt rotation must not make the resumed approval reusable.
+  await store.setDispatchReceipts(receipts.slice(0, -1));
+  expect(await override(nextApproval, request(3))).toMatchObject({
+    executed: false, prepared: { ready: false, blockedBy: "rework-churn" },
+  });
+  expect(spawnThread).toHaveBeenCalledTimes(5);
+});
+
+it("limits explicit approvals for untracked rework to the exact decision key", async () => {
+  const spawnThread = vi.fn(async () => JSON.stringify({ id: "thread-worker" }));
+  const service = createHarnessService({ store: createHarnessStore(memoryKv()), spawnThread });
+  await service.watchdog_update_config({ maxReworkRounds: 1 });
+  const request = (id: string, prompt: string) => ({
+    manifest: {
+      request: "Inspect documentation", mode: "readonly-artifact" as const, operationKind: "rework" as const,
+      units: [{ id, title: id, kind: "readonly" as const, prompt }],
+    },
+  });
+  for (const id of ["audit-a", "audit-b"]) {
+    expect(await service.dispatch_execute(request(id, "Inspect original documentation"))).toMatchObject({ executed: true });
+  }
+  const firstScope = request("audit-a", "Inspect revised documentation");
+  expect(await service.dispatch_prepare(firstScope)).toMatchObject({ ready: false, blockedBy: "rework-churn" });
+  const { items: [card] } = await service.attention_list(null);
+  expect(card).toMatchObject({ dedupeKey: "rework-churn:untracked:audit-a", taskKey: null });
+  await service.attention_resolve({ id: card.id, status: "resolved", selectedOption: "c" });
+  const override = ({ manifest }: ReturnType<typeof request>) => service.dispatch_execute({
+    manifest: { ...manifest, approvalId: card.id, overrideReworkLimit: "Inspect the revision" },
+  });
+  expect(await override(request("audit-b", "Inspect revised documentation"))).toMatchObject({
+    executed: false, prepared: { ready: false, blockedBy: "rework-churn" },
+  });
+  expect(spawnThread).toHaveBeenCalledTimes(2);
+  expect(await override(firstScope)).toMatchObject({ executed: true });
 });
 
 it("uses the stored Watchdog rework limit and serializes concurrent execution attempts", async () => {
@@ -1421,8 +1632,10 @@ it("supports new CLI groups, repeatable exclusions, block exit codes and safe di
     .toMatchObject({ exitCode: 0, stdout: expect.stringContaining("warn") });
   expect(await cli("dispatch", "manifest.json", "--used-tokens", "150000", "--window", "500000", "--execute"))
     .toMatchObject({ exitCode: 2, stdout: expect.stringContaining("context-budget") });
-  expect(await cli("dispatch", "manifest.json"))
+  expect(await cli("dispatch", "manifest.json", "--thread", "thread-unknown"))
     .toMatchObject({ exitCode: 2, stdout: expect.stringContaining("requires known context") });
+  expect(await cli("dispatch", "manifest.json"))
+    .toMatchObject({ exitCode: 2, stdout: expect.stringContaining("Context usage reached the soft limit") });
   const knownContext = ["--used-tokens", "1000", "--window", "500000"];
   expect(await cli("dispatch", "manifest.json", ...knownContext, "--exclude-provider", "claude"))
     .toMatchObject({ exitCode: 0, stdout: expect.stringContaining("Prepared") });
@@ -1483,12 +1696,22 @@ it("round-trips all 11 new RPC outputs through the SDK JSON boundary", async () 
     };
     await call("watchdog_get", null);
     await call("watchdog_update_config", { maxTrackedThreads: 2 });
+    const exec = vi.mocked(execFile);
+    const mockContext = () => exec.mockImplementationOnce((_bin, argv, options, callback) => {
+      expect(argv).toEqual(["thread", "context", threadId, "--json"]);
+      expect(options).toEqual({ timeout: 10_000 });
+      callback?.(null, JSON.stringify({ usage: { usedTokens: 100, modelContextWindow: 500_000 } }), "");
+      return {} as ReturnType<typeof execFile>;
+    });
+    mockContext();
+    expect(await call("watchdog_check", { threadId })).toMatchObject({ usedTokens: 100 });
+    expect(await call("watchdog_get", null)).toMatchObject({ summary: { trackedThreads: 1 } });
     await call("watchdog_report_context", { threadId, usedTokens: 180_000, modelContextWindow: 500_000 });
-    await call("watchdog_check", { threadId });
+    mockContext();
     const prepared = rpcContract.dispatch_prepare.output.parse(await call("dispatch_prepare", dispatch));
     expect(prepared.ready).toBe(true);
     if (!prepared.ready) throw new Error("Expected a ready dispatch");
-    const exec = vi.mocked(execFile);
+    mockContext();
     exec.mockImplementationOnce((_bin, _argv, options, callback) => {
       expect(options).toEqual({ timeout: 30_000 });
       callback?.(null, JSON.stringify({ id: "thread-report" }), "");

@@ -9,7 +9,7 @@ import { defineRpcContract, type BbPluginApi } from "@get-bb/plugin-sdk";
 import { z } from "zod";
 import { YAMLParseError } from "yaml";
 import { harnessCliCommands, MAX_PLAN_SIZE, runHarnessCli } from "./src/cli";
-import { getMessages } from "./src/i18n";
+import { getMessages, reworkApprovalRequired } from "./src/i18n";
 import { localizeIntegrationDetail } from "./src/i18n/pt";
 import { probeOptionalIntegrations, type BbRuntimeProbe, type DiscoveredProviderModel } from "./src/adapters";
 import {
@@ -40,7 +40,7 @@ import {
   type ThreadContextSnapshot, type WatchdogEvaluation,
 } from "./src/watchdog";
 import {
-  auditPendingReviews, auditUntrackedChild, ComplianceFindingSchema, ComplianceSummarySchema, DispatchReceiptSchema,
+  auditDryBypassStreak, auditPendingReviews, auditUntrackedChild, ComplianceFindingSchema, ComplianceSummarySchema, DispatchReceiptSchema,
   evaluateReworkBudget, ReworkBudgetDecisionSchema,
   markReceiptUnitReviewed, ReceiptUnitReviewSchema, summarizeCompliance, upsertComplianceFinding,
   type ComplianceFindingInput, type DispatchReceipt,
@@ -620,6 +620,39 @@ function resolvePluginDir() {
   return fileURLToPath(entryDir.pathname.endsWith("/dist/") ? new URL("..", entryDir) : entryDir);
 }
 
+const liveContextSchema = z.object({
+  usedTokens: snapshotFields.usedTokens,
+  modelContextWindow: snapshotFields.modelContextWindow,
+});
+type LiveThreadContext = z.infer<typeof liveContextSchema>;
+
+export async function readBbThreadContext(threadId: string): Promise<LiveThreadContext | null> {
+  if (!threadId || threadId.length > 120 || threadId.startsWith("-") || /[\x00-\x1f\x7f-\x9f\s]/.test(threadId)) return null;
+  try {
+    const stdout = await new Promise<string>((resolveOutput, reject) => {
+      execFile(resolveBbCli(), ["thread", "context", threadId, "--json"], { timeout: 10_000 }, (error, output) => {
+        if (error) reject(error);
+        else resolveOutput(output);
+      });
+    });
+    const output: unknown = JSON.parse(stdout);
+    const nested = z.object({ usage: liveContextSchema }).safeParse(output);
+    return nested.success ? nested.data.usage : liveContextSchema.safeParse(output).data ?? null;
+  } catch {
+    return null;
+  }
+}
+
+function attentionDedupeKey(key: string) {
+  if (key.length <= 120 && sanitizeAttentionText(key, 120) === key) return key;
+  const prefix = key.startsWith("rework-churn:") ? "rework-churn" : "harness";
+  return `${prefix}:${createHash("sha256").update(key).digest("hex")}`;
+}
+
+function reworkChurnKey(taskKey: string | null, decision: z.infer<typeof ReworkBudgetDecisionSchema>) {
+  return `rework-churn:${taskKey ?? "untracked"}:${decision.exceededUnits.map(({ unitId }) => unitId).join(",")}`;
+}
+
 function spawnBbThread(argv: string[]): Promise<string> {
   return new Promise((resolveOutput, reject) => {
     execFile(resolveBbCli(), argv, { timeout: 30_000 }, (error, stdout) => {
@@ -641,6 +674,7 @@ function tellBbThread(threadId: string, message: string): Promise<void> {
 export function createHarnessService({
   store, probe = { listPlugins: async () => [] }, defaultLocale = "en",
   spawnThread = spawnBbThread, tellThread = tellBbThread, pluginDir = resolvePluginDir(),
+  readThreadContext = async () => null,
 }: {
   store: ReturnType<typeof createHarnessStore>;
   probe?: BbRuntimeProbe;
@@ -648,6 +682,7 @@ export function createHarnessService({
   spawnThread?: (argv: string[]) => Promise<string | { stdout: string }>;
   tellThread?: (threadId: string, message: string) => Promise<void>;
   pluginDir?: string;
+  readThreadContext?: (threadId: string) => Promise<LiveThreadContext | null>;
 }) {
   // Queue read-modify-write operations shared by CLI and RPC. A failed write
   // must not prevent subsequent operations from running.
@@ -722,24 +757,36 @@ export function createHarnessService({
     return { config, snapshots, summary: summarizeWatchdog(snapshots, config) };
   }
 
-  async function contextSnapshot(input: z.infer<typeof contextMetrics>, allowIncomplete = false) {
+  async function contextSnapshot(input: z.infer<typeof contextMetrics>, config: z.infer<typeof WatchdogConfigSchema>, allowIncomplete = false) {
     const snapshots = input.threadId ? await store.getWatchdogSnapshots() : [];
     const previous = snapshots.find(({ threadId }) => threadId === input.threadId);
-    const usedTokens = input.usedTokens ?? previous?.usedTokens;
-    const modelContextWindow = input.modelContextWindow ?? previous?.modelContextWindow;
+    let live: LiveThreadContext | null = null;
+    if (input.threadId && (input.usedTokens === undefined || input.modelContextWindow === undefined)) {
+      try {
+        live = liveContextSchema.safeParse(await readThreadContext(input.threadId)).data ?? null;
+      } catch {
+        // Keep the last known context when the live probe is unavailable.
+      }
+    }
+    const usedTokens = input.usedTokens ?? live?.usedTokens ?? previous?.usedTokens;
+    const modelContextWindow = input.modelContextWindow ?? live?.modelContextWindow ?? previous?.modelContextWindow;
     if (usedTokens === undefined || modelContextWindow === undefined) {
       if (!allowIncomplete && (input.usedTokens !== undefined || input.modelContextWindow !== undefined)) {
         throw new Error("Context checks require both usedTokens and modelContextWindow.");
       }
       return null;
     }
-    return ThreadContextSnapshotSchema.parse({
+    const snapshot = ThreadContextSnapshotSchema.parse({
       ...previous,
       threadId: input.threadId ?? "current-context",
       usedTokens, modelContextWindow,
       activeChildren: input.activeChildren ?? previous?.activeChildren,
       updatedAt: new Date().toISOString(),
     });
+    if (input.threadId && (live || input.usedTokens !== undefined || input.modelContextWindow !== undefined)) {
+      await store.setWatchdogSnapshots(upsertContextSnapshot(snapshots, snapshot, config.maxTrackedThreads));
+    }
+    return snapshot;
   }
 
   // Called within mutate so the finding and inbox upserts share the service's write queue.
@@ -756,8 +803,7 @@ export function createHarnessService({
     await store.setComplianceFindings(findings);
     const locale = await store.getLocale(defaultLocale);
     const options = optionsByLocale?.[locale];
-    const dedupeKey = attentionKey.length <= 120 ? attentionKey
-      : `harness:${createHash("sha256").update(attentionKey).digest("hex")}`;
+    const dedupeKey = attentionDedupeKey(attentionKey);
     const { item, items } = upsertAttentionItem(await store.getAttentionItems(), {
       kind,
       severity: input.severity,
@@ -769,8 +815,9 @@ export function createHarnessService({
       options,
       replyThreadId,
     });
-    await store.setAttentionItems(item.kind === kind && !options ? items
-      : items.map((entry) => entry.id === item.id ? { ...entry, kind, options: options ? [...options] : entry.options } : entry));
+    const updated = { ...item, kind, options: options ? [...options] : item.options };
+    await store.setAttentionItems(items.map((entry) => entry.id === item.id ? updated : entry), item.id);
+    return updated;
   }
 
   async function recordContextFinding(
@@ -800,8 +847,10 @@ export function createHarnessService({
   ) {
     const overridden = decision.action === "overridden";
     const kind = overridden ? "rework-override" : "rework-churn";
-    const unitIds = decision.exceededUnits.map(({ unitId }) => unitId);
-    const dedupeKey = `${kind}:${taskKey ?? "untracked"}:${unitIds.join(",")}${overridden && receiptId ? `:${receiptId}` : ""}`;
+    const churnKey = reworkChurnKey(taskKey, decision);
+    const dedupeKey = overridden
+      ? churnKey.replace(/^rework-churn:/, "rework-override:") + (receiptId ? `:${receiptId}` : "")
+      : churnKey;
     const detail = overridden ? {
       en: `${decision.reason.en}\nOverride reason: ${decision.overrideReason}`,
       pt: `${decision.reason.pt}\nJustificação da excepção: ${decision.overrideReason}`,
@@ -809,7 +858,7 @@ export function createHarnessService({
     const title = overridden
       ? { en: "Rework limit overridden", pt: "Excepção ao limite de rework" }
       : { en: "Rework limit reached", pt: "Limite de rework atingido" };
-    await recordFinding({
+    return recordFinding({
       kind, timestamp, threadId, taskKey, receiptId, severity: "high", dedupeKey, title, detail,
     }, dedupeKey, overridden ? {} : {
       kind: "decision",
@@ -840,16 +889,15 @@ export function createHarnessService({
       throw new Error("Dispatch receipt exceeds the storage limit.");
     }
     const receipts = (await store.getDispatchReceipts()).filter(({ id }) => id !== receipt.id);
-    await store.setDispatchReceipts([...receipts, validated]);
+    return store.setDispatchReceipts([...receipts, validated]);
   }
 
-  async function prepare(input: RpcInput<"dispatch_prepare">) {
+  async function prepare(input: RpcInput<"dispatch_prepare">, { auditDryStreak = true } = {}) {
     const { manifest, pluginDir: skillsDir, ...metrics } = dispatchInput.parse(input);
     const [{ assignmentModels: models, capacity }, team] = await Promise.all([runtime(), store.getTeam()]);
     return mutate(async () => {
-      const [config, snapshot, receipts] = await Promise.all([
-        store.getWatchdogConfig(), contextSnapshot(metrics, true), store.getDispatchReceipts(),
-      ]);
+      const [config, receipts] = await Promise.all([store.getWatchdogConfig(), store.getDispatchReceipts()]);
+      const snapshot = await contextSnapshot(metrics, config, true);
       const evaluation = snapshot && evaluateContextBudget(snapshot, config, {
         operationKind: manifest.operationKind, overrideReason: manifest.overrideContextLimit,
       });
@@ -868,11 +916,11 @@ export function createHarnessService({
           action: strict ? (overrideReason ? "overridden" : "block") : "warn",
           level: "ok",
           reason: strict && !overrideReason ? {
-            en: "The strict Watchdog policy requires known context. Use --thread with a saved snapshot, --used-tokens and --window, or --override-context-limit.",
-            pt: "A política strict do Watchdog exige contexto conhecido. Usa --thread com um snapshot guardado, --used-tokens e --window, ou --override-context-limit.",
+            en: "The strict Watchdog policy requires known context. Use --thread to look up context, --used-tokens and --window, or --override-context-limit.",
+            pt: "A política strict do Watchdog exige contexto conhecido. Usa --thread para consultar o contexto, --used-tokens e --window, ou --override-context-limit.",
           } : {
-            en: "Dispatch context is unknown. Supply --thread with a saved snapshot or both --used-tokens and --window.",
-            pt: "O contexto do despacho é desconhecido. Usa --thread com um snapshot guardado ou indica --used-tokens e --window.",
+            en: "Dispatch context is unknown. Supply --thread to look up context or both --used-tokens and --window.",
+            pt: "O contexto do despacho é desconhecido. Usa --thread para consultar o contexto ou indica --used-tokens e --window.",
           },
         };
       }
@@ -897,10 +945,48 @@ export function createHarnessService({
           ...contextDecision, threadId: metrics.threadId ?? "current-context", overrideReason,
         }, contextDecision.reason, { timestamp, taskKey, receiptId });
       }
-      if (prepared.reworkDecision?.action === "block" || prepared.reworkDecision?.action === "overridden") {
-        await recordReworkFinding(prepared.reworkDecision, {
-          timestamp, taskKey, receiptId, threadId: metrics.threadId ?? null,
+      let overrideApprovalId: string | null = null;
+      const decision = prepared.reworkDecision;
+      const findingContext = { timestamp, taskKey, receiptId, threadId: metrics.threadId ?? null };
+      if (decision?.action === "overridden") {
+        const key = attentionDedupeKey(reworkChurnKey(taskKey, decision));
+        const items = await store.getAttentionItems();
+        const inboxTaskKey = taskKey === null ? null : sanitizeAttentionText(taskKey, 40);
+        const candidates = items.filter((item) => {
+          if (item.kind !== "decision" || item.taskKey !== inboxTaskKey) return false;
+          const matchesKey = item.dedupeKey === key;
+          if (manifest.approvalId === undefined) return matchesKey;
+          return item.id === manifest.approvalId &&
+            (matchesKey || (taskKey !== null && item.dedupeKey?.startsWith("rework-churn:")));
         });
+        for (const item of candidates.reverse()) {
+          if (item.status === "resolved" && item.selectedOption === "c" &&
+              !receipts.some((receipt) => receipt.executed && receipt.overrideApprovalId === item.id) &&
+              !await store.isReworkApprovalConsumed(item.id)) {
+            overrideApprovalId = item.id;
+            break;
+          }
+        }
+        if (overrideApprovalId === null) {
+          const blockDecision = evaluateReworkBudget({
+            taskKey, operationKind: manifest.operationKind, units: manifest.units,
+          }, receipts, config.maxReworkRounds);
+          const item = await recordReworkFinding(blockDecision, { ...findingContext, receiptId: null });
+          const reason = reworkApprovalRequired(item.id);
+          const locale = await store.getLocale(defaultLocale);
+          return {
+            prepared: {
+              ready: false as const, blockedBy: "rework-churn" as const, reason: reason[locale],
+              reworkDecision: { ...blockDecision, reason }, contextDecision: prepared.contextDecision,
+              triage: null, validation: null, excludedProviders: prepared.excludedProviders,
+              warnings: [reason[locale]],
+            },
+            receipt: null, overrideApprovalId: null,
+          };
+        }
+        await recordReworkFinding(decision, findingContext);
+      } else if (decision?.action === "block") {
+        await recordReworkFinding(decision, findingContext);
       }
       if (!prepared.ready) {
         if (prepared.blockedBy === "triage-approval") {
@@ -916,7 +1002,7 @@ export function createHarnessService({
             },
           }, dedupeKey, { kind: "blocker" });
         }
-        return { prepared, receipt: null };
+        return { prepared, receipt: null, overrideApprovalId: null };
       }
 
       const previous = receipts.find(({ id }) => id === receiptId);
@@ -925,6 +1011,7 @@ export function createHarnessService({
         mode: prepared.mode, operationKind: prepared.operationKind, taskKey, profile: prepared.profile,
         excludedProviders: prepared.excludedProviders, executed: previous?.executed ?? false,
         overrideContextReason: overrideReason ?? previous?.overrideContextReason ?? null,
+        overrideApprovalId: previous?.executed ? previous.overrideApprovalId : overrideApprovalId,
         overrideReworkReason: prepared.reworkDecision?.overrideReason ?? previous?.overrideReworkReason ?? null,
         units: prepared.units.map((unit, index) => previous ? {
           ...previous.units[index], ownedPaths: unit.ownedPaths,
@@ -943,16 +1030,23 @@ export function createHarnessService({
       if (Buffer.byteLength(JSON.stringify([receipt])) + progressBytes > KV_VALUE_LIMIT) {
         throw new Error("Dispatch receipt exceeds the storage limit.");
       }
-      await saveReceipt(receipt);
-      return { prepared, receipt };
+      const saved = await saveReceipt(receipt);
+      if (auditDryStreak && !receipt.executed) {
+        const finding = auditDryBypassStreak(saved, taskKey, undefined, timestamp);
+        if (finding) await recordFinding(finding, finding.dedupeKey);
+      }
+      return { prepared, receipt, overrideApprovalId };
     });
   }
 
-  async function spawnPrepared(prepared: PrepareDispatchReady, initialReceipt: DispatchReceipt) {
+  async function spawnPrepared(
+    prepared: PrepareDispatchReady, initialReceipt: DispatchReceipt, overrideApprovalId: string | null,
+  ) {
     const spawned: z.infer<typeof spawnedUnitSchema>[] = [];
     const failures: z.infer<typeof spawnFailureSchema>[] = [];
     const previousFindings = await store.getComplianceFindings();
     let receipt = initialReceipt;
+    let approvalToConsume = overrideApprovalId;
     let promptDir: string | undefined;
 
     async function reportUntrackedSpawn(dedupeKey: string, unitId: string, threadId: string | null) {
@@ -1011,8 +1105,13 @@ export function createHarnessService({
           try {
             receipt = await mutate(async () => {
               const latest = (await store.getDispatchReceipts()).find(({ id }) => id === receipt.id) ?? receipt;
+              // Keep consumption after the bounded receipt history rotates.
+              if (approvalToConsume !== null) {
+                await store.markReworkApprovalConsumed(approvalToConsume);
+                approvalToConsume = null;
+              }
               const updated = {
-                ...latest, executed: true,
+                ...latest, executed: true, overrideApprovalId: overrideApprovalId ?? receipt.overrideApprovalId,
                 units: latest.units.map((entry) => entry.id === unit.id ? { ...entry, spawnedThreadId: confirmedId } : entry),
               };
               await saveReceipt(updated);
@@ -1182,7 +1281,10 @@ export function createHarnessService({
     },
     async watchdog_check(input: RpcInput<"watchdog_check">) {
       const request = rpcContract.watchdog_check.input.parse(input);
-      const [config, snapshot] = await Promise.all([store.getWatchdogConfig(), contextSnapshot(request)]);
+      const [config, snapshot] = await mutate(async () => {
+        const config = await store.getWatchdogConfig();
+        return [config, await contextSnapshot(request, config)] as const;
+      });
       return evaluateContextBudget(snapshot ?? {
         threadId: request.threadId ?? "current-context", usedTokens: 0, modelContextWindow: 1,
         activeChildren: request.activeChildren, updatedAt: new Date().toISOString(),
@@ -1194,9 +1296,9 @@ export function createHarnessService({
     async dispatch_execute(input: RpcInput<"dispatch_execute">): Promise<z.output<typeof rpcContract.dispatch_execute.output>> {
       const { dryRun, ...request } = rpcContract.dispatch_execute.input.parse(input);
       return executeDispatch(async () => {
-        const { prepared, receipt } = await prepare(request);
+        const { prepared, receipt, overrideApprovalId } = await prepare(request, { auditDryStreak: dryRun === true });
         if (!prepared.ready || !receipt || dryRun === true) return { prepared, executed: false, spawned: [] };
-        return spawnPrepared(prepared, receipt);
+        return spawnPrepared(prepared, receipt, overrideApprovalId);
       });
     },
     async dispatch_list(_input: null) {
@@ -1357,6 +1459,7 @@ export default async function plugin(bb: BbPluginApi) {
   const pluginDir = resolvePluginDir();
   const { checkGuard, diagnostics, ...handlers } = createHarnessService({
     store, pluginDir, probe: createBbRuntimeProbe(bb), defaultLocale: localeSchema.safeParse(defaultLocale).data,
+    readThreadContext: readBbThreadContext,
   });
   bb.rpc.register(rpcContract, handlers);
   const service = { ...handlers, checkGuard, diagnostics };

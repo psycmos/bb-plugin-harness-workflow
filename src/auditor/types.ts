@@ -36,13 +36,14 @@ export const DispatchReceiptSchema = z.object({
   excludedProviders: z.array(z.string()),
   executed: z.boolean(),
   overrideContextReason: z.string().nullable(),
+  overrideApprovalId: z.string().nullable().default(null),
   overrideReworkReason: z.string().trim().max(240).nullable().default(null),
   units: z.array(DispatchReceiptUnitSchema),
 });
 
 export const ComplianceFindingKindSchema = z.enum([
   "context-soft", "context-hard", "context-override", "untracked-spawn", "missing-blind-review", "guard-bypass",
-  "triage-approval", "rework-churn", "rework-override",
+  "triage-approval", "rework-churn", "rework-override", "dry-bypass-suspect",
 ]);
 
 const localizedText = z.object({ en: z.string(), pt: z.string() });
