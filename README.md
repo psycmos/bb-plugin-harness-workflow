@@ -22,6 +22,7 @@ BB's plugin APIs provide the optional integration points. The engine, rules and 
 - Sidebar with four tabs — Overview (with the Attention & Decisions inbox), Team & Templates, Shadow Decider, and Capacity & Guard.
 - `bb harness` CLI for planning, triage, templates, guard checks and diagnostics.
 - Portable engine for validating wave contracts and assigning authors and independent reviewers.
+- Team templates resolve to live coding models by lab, class, family, native provider and release recency. When no live coding models are known, the bundled templates remain unchanged. Equal assignment scores favour native providers and then newer releases.
 - Six command guard rule packs with advisory defaults and explicit opt-in to enforce mode.
 - **Context Watchdog** with live thread usage, configurable thresholds, handover briefings and a live view in Capacity & Guard.
 - **Unified Dispatch** previews worker assignments and creates visible BB threads with `--execute`.

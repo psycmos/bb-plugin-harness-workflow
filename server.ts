@@ -21,7 +21,7 @@ import {
 import {
   assignWave, catalogModelSchema, DEFAULT_MODELS, DEFAULT_ROLE_GUIDE, DEFAULT_TEAM_TEMPLATES,
   getEffectiveRolePolicy, localeSchema, mergeDynamicModels, parsePlanContract, planContractSchema,
-  profileIdSchema, roleGuideEntrySchema, summarizeTriageTelemetry, teamTemplateSchema,
+  profileIdSchema, resolveTeamTemplates, roleGuideEntrySchema, summarizeTriageTelemetry, teamTemplateSchema,
   triageRecordSchema, triageRequest, triageVariantSchema, validatePlanContract,
   taskAssignmentSchema, tierSchema, validationResultSchema, waveAssignmentResultSchema,
 } from "./src/engine";
@@ -708,7 +708,7 @@ export function createHarnessService({
     const liveModels = catalog.filter(({ id }) => liveIds.has(id));
     const liveCodingModels = liveModels.filter(({ tiers }) => tiers.length > 0);
     return {
-      ...state, catalog, liveModels,
+      ...state, catalog, liveModels, liveCodingModels,
       assignmentModels: liveCodingModels.length > 0 ? liveCodingModels : catalog,
     };
   }
@@ -728,10 +728,14 @@ export function createHarnessService({
     ));
   }
 
-  function teamState(team: HarnessTeam, models: typeof DEFAULT_MODELS) {
+  function teamState(team: HarnessTeam, catalog: typeof DEFAULT_MODELS, liveCodingModels: typeof DEFAULT_MODELS) {
+    const templates = resolveTeamTemplates(catalog, liveCodingModels);
     return {
-      ...team,
-      effectivePolicy: getEffectiveRolePolicy(models, team.activeTemplateId, availableOverrides(team, models)),
+      templates,
+      state: {
+        ...team,
+        effectivePolicy: getEffectiveRolePolicy(catalog, team.activeTemplateId, availableOverrides(team, catalog), templates),
+      },
     };
   }
 
@@ -1176,32 +1180,32 @@ export function createHarnessService({
       return mutate(async () => ({ locale: await store.setLocale(locale) }));
     },
     async team_get(_input: null) {
-      const [{ catalog }, team] = await Promise.all([runtime(), store.getTeam()]);
+      const [{ catalog, liveCodingModels }, team] = await Promise.all([runtime(), store.getTeam()]);
+      const { state, templates } = teamState(team, catalog, liveCodingModels);
       return {
-        ...teamState(team, catalog), models: catalog,
-        templates: [...DEFAULT_TEAM_TEMPLATES], roleGuide: [...DEFAULT_ROLE_GUIDE],
+        ...state, models: catalog, templates, roleGuide: [...DEFAULT_ROLE_GUIDE],
       };
     },
     async team_apply_template(input: RpcInput<"team_apply_template">) {
       const { templateId, clearOverrides } = rpcContract.team_apply_template.input.parse(input);
       if (!DEFAULT_TEAM_TEMPLATES.some(({ id }) => id === templateId)) throw new Error(`Unknown team template: ${templateId}`);
-      const { catalog } = await runtime();
+      const { catalog, liveCodingModels } = await runtime();
       return mutate(async () => {
         const { roleOverrides } = await store.getTeam();
         const team = await store.setTeam({ activeTemplateId: templateId, roleOverrides: clearOverrides ? {} : roleOverrides });
-        return teamState(team, catalog);
+        return teamState(team, catalog, liveCodingModels).state;
       });
     },
     async team_set_override(input: RpcInput<"team_set_override">) {
       const { role, modelId } = rpcContract.team_set_override.input.parse(input);
-      const { catalog } = await runtime();
+      const { catalog, liveCodingModels } = await runtime();
       if (modelId !== null && !catalog.some(({ id }) => id === modelId)) throw new Error(`Unknown model: ${modelId}`);
       return mutate(async () => {
         const team = await store.getTeam();
         const roleOverrides = { ...team.roleOverrides };
         if (modelId === null) delete roleOverrides[role];
         else roleOverrides[role] = modelId;
-        return teamState(await store.setTeam({ ...team, roleOverrides }), catalog);
+        return teamState(await store.setTeam({ ...team, roleOverrides }), catalog, liveCodingModels).state;
       });
     },
     async decisor_triage(input: RpcInput<"decisor_triage">) {

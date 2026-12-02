@@ -2,6 +2,7 @@ import { parse } from "yaml";
 import { z } from "zod";
 import { resolveLabAlias } from "../lab-aliases";
 import { DEFAULT_MODELS } from "./catalog-data";
+import { compareModelVersions, isNativeProviderForLab } from "./model-catalog";
 import {
   planContractSchema, roleIdSchema, tierSchema,
   type CatalogModel, type PlanContract, type ProfileId, type ReasoningLevel, type RoleId,
@@ -251,6 +252,11 @@ function scoreModels(
     return { model, usage, score: model.qualityScore * weights.quality - model.quotaBurn * weights.quota - throttle };
   }).sort((a, b) => {
     if (a.score !== b.score) return b.score - a.score;
+    const nativePreference = Number(isNativeProviderForLab(b.model.provider, b.model.lab)) -
+      Number(isNativeProviderForLab(a.model.provider, a.model.lab));
+    if (nativePreference) return nativePreference;
+    const recency = compareModelVersions(b.model.model, a.model.model);
+    if (recency) return recency;
     if (a.model.id < b.model.id) return -1;
     return Number(a.model.id > b.model.id);
   });
@@ -385,7 +391,7 @@ export function assignWave(
       const eligibleWithHeadroom = withHeadroom.filter(({ headroom }) => headroom === bestHeadroom)
         .map(({ entry }) => entry);
       const topScore = eligibleWithHeadroom[0].author.score;
-      // The input is already sorted by descending score and then model ID.
+      // Stable sorting preserves score, native provider and recency order on equal load.
       choice = eligibleWithHeadroom.filter(({ author }) => topScore - author.score <= 2.5)
         .sort((a, b) => {
           const providerLoad = ({ provider }: CatalogModel) => assignedProviders.get(provider) ?? 0;

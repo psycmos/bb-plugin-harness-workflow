@@ -1,7 +1,7 @@
 import { describe, expect, it } from "vitest";
 import { readdirSync } from "node:fs";
 import {
-  DEFAULT_MODELS, DEFAULT_ROLE_GUIDE, DEFAULT_TEAM_TEMPLATES, assignWave,
+  DEFAULT_MODELS, DEFAULT_ROLE_GUIDE, DEFAULT_TEAM_TEMPLATES, assignWave, compareModelVersions, parseModelVersion, resolveTeamTemplates,
   getEffectiveRolePolicy, matchesExcludedProvider, mergeDynamicModels, parsePlanContract, validatePlanContract,
   summarizeTriageTelemetry, triageRecordSchema, triageRequest,
   catalogModelSchema, roleGuideEntrySchema, teamTemplateSchema, waveAssignmentResultSchema,
@@ -45,6 +45,70 @@ describe("plan contracts", () => {
 });
 
 describe("model catalog", () => {
+  it("compares primary release tuples without treating dates or parameter counts as versions", () => {
+    const cases: [string, number[]][] = [
+      ["claude-sonnet-5-5", [5, 5]], ["claude-opus-4-6", [4, 6]],
+      ["gpt-6.2-sol", [6, 2]], ["gpt-6-astra", [6]], ["gpt-5.4-mini", [5, 4]],
+      ["gpt-5.6", [5, 6]], ["gemini-4-neon", [4]], ["gemini-3.1-pro-preview", [3, 1]],
+      ["zai-coding-plan/glm-5.4", [5, 4]], ["deepseek-ai/deepseek-v4.1-flash", [4, 1]],
+      ["qwen3-30b", [3]], ["qwen3.5-120b", [3, 5]], ["coder-30b-120b-1t-375B-8k", []],
+      ["claude-sonnet-5-5-20250514", [5, 5]], ["coder-2025-05-14", []],
+      ["lab2025/gemini-pro-orchestrator", []], ["deepseek-v4.1:120b", [4, 1]],
+    ];
+    for (const [model, version] of cases) expect(parseModelVersion(model), model).toEqual(version);
+    for (const ordered of [
+      ["gpt-6.2-sol", "gpt-6.1-sol", "gpt-6-astra", "gpt-5.6", "gpt-5.4"],
+      ["claude-sonnet-5-5", "claude-fable-5-1", "claude-opus-4-6"],
+      ["gemini-4-neon", "gemini-3.1-pro", "gemini-3-pro", "gemini-pro-orchestrator"],
+    ]) {
+      for (let i = 1; i < ordered.length; i++) {
+        expect(compareModelVersions(ordered[i - 1], ordered[i])).toBeGreaterThan(0);
+        expect(compareModelVersions(ordered[i], ordered[i - 1])).toBeLessThan(0);
+      }
+    }
+    expect(compareModelVersions("gpt-6.2-sol", "gpt-6.2-astra")).toBe(0);
+    expect(compareModelVersions("model-6.10", "model-6.2")).toBeGreaterThan(0);
+  });
+
+  it("resolves every template slot against live coding models instead of offline defaults", () => {
+    const ids = [
+      "claude-code/claude-sonnet-5-5", "claude-code/claude-opus-5-5", "claude-code/claude-fable-5-1",
+      "acp-antigravity/claude-sonnet-5-5", "codex/gpt-6.2-sol", "codex/gpt-6-astra",
+      "codex/gpt-6-luna", "codex/gpt-5.6-luna", "acp-antigravity/gemini-4-neon",
+      "acp-antigravity/gemini-4-hydrogen", "acp-antigravity/gemini-pro-orchestrator",
+      "zai-coding-plan/glm-5.4", "zai-coding-plan/glm-5.3",
+      "claude-code/claude-fable-7-1", "acp-antigravity/claude-sonnet-6-1",
+    ];
+    const catalog = mergeDynamicModels(DEFAULT_MODELS, ids);
+    const templates = resolveTeamTemplates(catalog);
+    expect(templates.map(({ roles }) => roles)).toEqual([
+      { coordinator: ids[0], integrator: ids[4], reviewer: ids[9], worker: ids[0], triager: ids[6], arbiter: ids[1] },
+      { coordinator: ids[4], integrator: ids[1], reviewer: ids[8], worker: ids[1], triager: ids[0], arbiter: ids[4] },
+      { coordinator: ids[0], integrator: ids[4], reviewer: ids[9], worker: ids[11], triager: ids[6], arbiter: ids[0] },
+      { coordinator: ids[9], integrator: ids[0], reviewer: ids[9], worker: ids[6], triager: ids[6], arbiter: ids[0] },
+    ]);
+    expect(resolveTeamTemplates([...catalog].reverse())).toEqual(templates);
+    expect(getEffectiveRolePolicy(catalog, "balanced", {}, templates).triager.id).toBe(ids[6]);
+
+    const offline = resolveTeamTemplates(catalog, []);
+    expect(offline).toEqual(DEFAULT_TEAM_TEMPLATES);
+    expect(offline[0].roles).not.toBe(DEFAULT_TEAM_TEMPLATES[0].roles);
+    expect(resolveTeamTemplates(catalog, [DEFAULT_MODELS[0]])[0].roles.worker).toBe(DEFAULT_MODELS[0].id);
+  });
+
+  it("prefers the closest class in the same lab before considering other labs", () => {
+    const catalog = mergeDynamicModels(DEFAULT_MODELS, [
+      "codex/gpt-6.2-sol", "codex/gpt-6.1", "gemini-cli/gemini-4-hydrogen",
+      "claude-code/claude-sonnet-5-5", "claude-code/claude-haiku-5-1",
+      "sample/unfamiliar-pro", "nvidia/whisper-large-v3",
+    ]);
+    const [balanced] = resolveTeamTemplates(catalog);
+    expect(balanced.roles.triager).toBe("codex/gpt-6.1");
+    expect(balanced.roles.arbiter).toBe("claude-code/claude-sonnet-5-5");
+    expect(balanced.roles.reviewer).toBe("gemini-cli/gemini-4-hydrogen");
+    expect(resolveTeamTemplates(catalog, catalog.slice(-2))).toEqual(DEFAULT_TEAM_TEMPLATES);
+  });
+
   it("provides a complete bilingual guide and four resolvable templates", () => {
     expect(DEFAULT_TEAM_TEMPLATES.map(({ id }) => id)).toEqual([
       "balanced", "quality", "economy", "solo-fast",
@@ -215,6 +279,18 @@ describe("wave assignments", () => {
   const comparable = ["alpha", "beta", "gamma"].map((lab) => ({
     ...modelFixture(lab, 8, 3), provider: `provider-${lab}`,
   }));
+
+  it.each([
+    ["codex/gpt-6.2-sol", "codex/gpt-6-astra", "codex/gpt-6.1-sol"],
+    ["codex/gpt-6.2-astra", "codex/gpt-6-astra", "codex/gpt-6.1-sol"],
+    ["zai-coding-plan/glm-5.4", "zai-coding-plan/glm-5.3"],
+    ["claude-code/claude-sonnet-5-5", "claude-code/claude-fable-5-1"],
+    ["claude-code/claude-sonnet-5-5", "acp-antigravity/claude-sonnet-6-1"],
+  ])("breaks equal assignment scores in favour of %s", (winner, ...alternatives) => {
+    const models = mergeDynamicModels([], [...alternatives, winner]);
+    const result = assignWave(exampleWave(exampleTask()), { models });
+    expect(result.assignments[0].author.modelId).toBe(winner);
+  });
 
   it("balances comparable parallel authors while reserving a clean reviewer lab", () => {
     const result = assignWave(parallel, { models: comparable });
