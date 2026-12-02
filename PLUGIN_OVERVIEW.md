@@ -13,7 +13,7 @@ Stop long-running multi-agent BB sessions from drifting, looping forever, or bur
 - **DRY-bypass audit:** Three consecutive dry receipts for one task raise a deduplicated alert about possible execution outside the dispatcher.
 - **Attention & Decisions inbox with 1-Click Reply:** Side findings, CHURN escalations, and blockers surface as structured cards with Recommended options and a read-only mirror of `crew`. Clicking **Resolve** (or running `bb harness attention resolve`) automatically sends your answer back to the waiting thread (`--reply-thread` / `--reply-self`).
 - **6-Pack Command Guard (`Advisory` to `Enforce`):** Protects filesystem, Git history, secrets, databases, runtime plugins, and harness discipline (raw `bb thread spawn`, sync `bb thread wait`, ad-hoc integrator sends) with sanitized audit previews.
-- **15 curated MIT skills & full UI:** Portable workflow skills from intake and planning to TDD, cross-lab review, risky changes, retrospective, and `side-findings`, backed by a 4-tab sidebar panel, 31 typed RPC methods, and `bb harness` CLI.
+- **15 curated MIT skills & full UI:** Portable workflow skills from intake and planning to TDD, cross-lab review, risky changes, retrospective, and `side-findings`, backed by a 4-tab sidebar panel, 32 typed RPC methods, and `bb harness` CLI.
 
 ## 30-second Quickstart
 

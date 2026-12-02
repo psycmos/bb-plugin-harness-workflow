@@ -22,7 +22,7 @@ export interface HarnessCliDeps {
     "guard_get" | "guard_update_config" | "checkGuard" | "diagnostics" |
     "attention_list" | "attention_add" | "attention_resolve" | "attention_clear_resolved" |
     "watchdog_get" | "watchdog_update_config" | "watchdog_check" |
-    "dispatch_prepare" | "dispatch_execute" | "compliance_status" | "compliance_record_review" | "compliance_archive_receipt">;
+    "dispatch_prepare" | "dispatch_execute" | "compliance_status" | "compliance_record_review" | "compliance_archive_receipt" | "compliance_close_receipt">;
   fs?: {
     readFile?(path: string, encoding: "utf8"): Promise<string>;
     readdir?(path: string): Promise<string[]>;
@@ -418,17 +418,10 @@ export async function runHarnessCli(
         ].join("\n"));
       }
       case "compliance close": {
-        const status = await service.compliance_status(null);
-        if (!status.receipts.some(({ id }) => id === args[0])) return fail("Dispatch receipt was not found.");
-        const pending = status.pendingReviews.filter(({ receiptId }) => receiptId === args[0]);
-        if (pending.length > 0) {
-          return fail(`Receipt ${args[0]} still has ${pending.length} pending blind review(s). Record them with bb harness compliance review.`);
-        }
-        if (values["no-archive"]) {
-          return reply({ receiptId: args[0], archivedThreadIds: [], skippedThreadIds: [], archiveWarnings: [] },
-            `Closed ${args[0]} without archiving threads.`);
-        }
-        const result = await service.compliance_archive_receipt({ receiptId: args[0] });
+        const result = await service.compliance_close_receipt({
+          receiptId: args[0], archiveCompleted: values["no-archive"] ? false : undefined,
+        });
+        if (values["no-archive"]) return reply(result, `Closed ${args[0]} without archiving threads.`);
         return reply(result, [
           `Closed ${result.receiptId}: archived ${result.archivedThreadIds.length} thread(s), skipped ${result.skippedThreadIds.length}.`,
           ...result.archiveWarnings,

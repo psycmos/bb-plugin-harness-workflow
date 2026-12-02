@@ -45,7 +45,7 @@ import {
 import {
   auditDryBypassStreak, auditPendingReviews, auditUntrackedChild, ComplianceFindingSchema, ComplianceSummarySchema, DispatchReceiptSchema,
   evaluateReworkBudget, ReworkBudgetDecisionSchema,
-  markReceiptUnitReviewed, ReceiptUnitReviewSchema, summarizeCompliance, upsertComplianceFinding,
+  markReceiptUnitReviewed, ReceiptUnitReviewSchema, reviewerThreadIdsOf, summarizeCompliance, upsertComplianceFinding,
   type ComplianceFindingInput, type DispatchReceipt,
 } from "./src/auditor";
 
@@ -321,6 +321,10 @@ export const rpcContract = defineRpcContract({
   compliance_archive_receipt: {
     input: archiveReceiptInput,
     output: archiveOutcome.extend({ receiptId: z.string(), skippedThreadIds: strings }),
+  },
+  compliance_close_receipt: {
+    input: archiveReceiptInput.extend({ archiveCompleted: z.boolean().optional() }),
+    output: archiveOutcome.extend({ receiptId: z.string(), closed: z.literal(true), skippedThreadIds: strings }),
   },
   compliance_status: {
     input: z.null(),
@@ -1103,7 +1107,7 @@ export function createHarnessService({
           reviewerModelIds: unit.reviewers.map(({ modelId }) => modelId),
           workspaceMode: unit.workspace.mode, workspaceTarget: unit.workspace.target,
           injectedSkills: unit.skills.skillNames, requiresBlindReview: unit.requiresBlindReview,
-          spawnedThreadId: null, reviewCompleted: false, reviewVerdict: null, reviewerLab: null, reviewerThreadId: null,
+          spawnedThreadId: null, reviewCompleted: false, reviewVerdict: null, reviewerLab: null, reviewerThreadId: null, reviewerThreadIds: [],
           ownedPaths: unit.ownedPaths,
         }),
       };
@@ -1272,6 +1276,13 @@ export function createHarnessService({
       if (promptDir !== undefined) await rm(promptDir, { recursive: true, force: true });
     }
     return result();
+  }
+
+  function receiptThreadIds(receipt: DispatchReceipt): (string | null)[] {
+    return [
+      ...receipt.units.flatMap((unit) => [unit.spawnedThreadId, ...reviewerThreadIdsOf(unit)]),
+      receipt.coordinatorThreadId,
+    ];
   }
 
   async function archiveThreads(receipt: DispatchReceipt, ids: readonly (string | null)[], skipArchived = false) {
@@ -1530,10 +1541,11 @@ export function createHarnessService({
           // The review has finished whatever the verdict, so its reviewer thread is done.
           ids.push(review.reviewerThreadId ?? unit.reviewerThreadId);
           if (review.verdict === "PASS") {
-            ids.push(unit.spawnedThreadId);
+            // Also retry reviewer threads whose archive failed in an earlier round of this unit.
+            ids.push(unit.spawnedThreadId, ...reviewerThreadIdsOf(unit));
             if (units.every((entry) => !entry.requiresBlindReview || entry.reviewCompleted)) {
               ids.push(...units.filter((entry) => !entry.requiresBlindReview).map((entry) => entry.spawnedThreadId));
-              ids.push(...units.map((entry) => entry.reviewerThreadId), coordinatorThreadId);
+              ids.push(...units.flatMap((entry) => reviewerThreadIdsOf(entry)), coordinatorThreadId);
             }
           } else if (review.archiveSuperseded !== false) {
             // REWORK/CHURN: this round's build thread is superseded by the next rework round.
@@ -1552,11 +1564,27 @@ export function createHarnessService({
       return executeDispatch(async () => {
         const receipt = (await store.getDispatchReceipts()).find(({ id }) => id === receiptId);
         if (!receipt) throw new Error("Dispatch receipt was not found.");
-        const { archivedThreadIds, skippedThreadIds, archiveWarnings } = await archiveThreads(receipt, [
-          ...receipt.units.flatMap(({ spawnedThreadId, reviewerThreadId }) => [spawnedThreadId, reviewerThreadId]),
-          receipt.coordinatorThreadId,
-        ]);
+        const { archivedThreadIds, skippedThreadIds, archiveWarnings } =
+          await archiveThreads(receipt, receiptThreadIds(receipt), true);
         return { receiptId, archivedThreadIds, skippedThreadIds, archiveWarnings };
+      });
+    },
+    async compliance_close_receipt(input: RpcInput<"compliance_close_receipt">) {
+      const { receiptId, archiveCompleted } = rpcContract.compliance_close_receipt.input.parse(input);
+      // Same queue as compliance_record_review: the pending check and the archive cannot be split by a REWORK.
+      return executeDispatch(async () => {
+        const receipt = (await store.getDispatchReceipts()).find(({ id }) => id === receiptId);
+        if (!receipt) throw new Error("Dispatch receipt was not found.");
+        const pending = auditPendingReviews([receipt]);
+        if (pending.length > 0) {
+          throw new Error(`Receipt ${receiptId} still has ${pending.length} pending blind review(s). Record them with bb harness compliance review.`);
+        }
+        if (archiveCompleted === false) {
+          return { receiptId, closed: true as const, archivedThreadIds: [], skippedThreadIds: [], archiveWarnings: [] };
+        }
+        const { archivedThreadIds, skippedThreadIds, archiveWarnings } =
+          await archiveThreads(receipt, receiptThreadIds(receipt), true);
+        return { receiptId, closed: true as const, archivedThreadIds, skippedThreadIds, archiveWarnings };
       });
     },
     async compliance_status(_input: null) {

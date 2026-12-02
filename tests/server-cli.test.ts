@@ -715,7 +715,7 @@ it("returns an empty Crew mirror when the SDK is unbound, listing fails or Crew 
   }
 });
 
-it("registers 31 RPCs and one CLI with the SDK, honors defaults and broadcasts mutations", async () => {
+it("registers 32 RPCs and one CLI with the SDK, honors defaults and broadcasts mutations", async () => {
   const { bb, harness } = createFakePluginHost({ settings: { defaultLocale: "pt", defaultGuardMode: "enforce" } });
   const registerCli = vi.spyOn(bb.cli, "register");
   const onDispose = vi.spyOn(bb, "onDispose");
@@ -726,7 +726,7 @@ it("registers 31 RPCs and one CLI with the SDK, honors defaults and broadcasts m
       commands: expect.arrayContaining([expect.objectContaining({ name: "attention", usage: expect.stringContaining("bb harness attention clear") })]),
     }));
     expect(harness.registrations.rpcMethods).toEqual(Object.keys(rpcContract));
-    expect(harness.registrations.rpcMethods).toHaveLength(31);
+    expect(harness.registrations.rpcMethods).toHaveLength(32);
     expect(harness.registrations.settingsDescriptors).toEqual({
       defaultLocale: { type: "string", label: "Default language (en or pt)", default: "en" },
     });
@@ -2096,6 +2096,101 @@ it("closes receipts without pending reviews and refuses while reviews are pendin
   const closed = await close(receiptId);
   expect(closed.exitCode).toBe(0);
   expect(JSON.parse(closed.stdout!).archivedThreadIds).toEqual(["thread-report", "thread-format", "thread-notes", "thread-coordinator"]);
+});
+
+it("closes through one serialized RPC so a queued REWORK cannot slip past the pending-review check", async () => {
+  const { service, receiptId, review, archiveThread } = await archiveFixture();
+  const [{ units }] = (await service.dispatch_list(null)).receipts;
+  const lab = units[1].authorLab === "openai" ? "anthropic" : "openai";
+  await review(0, "--no-archive");
+  await review(1, "--no-archive");
+  let release!: () => void;
+  archiveThread.mockImplementationOnce(() => new Promise<void>((resolve) => { release = resolve; }));
+  // 1) blocks the dispatch queue, 2) a REWORK queues behind it, 3) close queues behind the REWORK.
+  const blocker = service.compliance_archive_receipt({ receiptId });
+  await vi.waitFor(() => expect(archiveThread).toHaveBeenCalledTimes(1));
+  const rework = service.compliance_record_review({
+    receiptId, unitId: units[1].id, verdict: "REWORK", reviewerLab: lab, archiveCompleted: false,
+  });
+  const closing = runHarnessCli(["compliance", "close", receiptId, "--json"], { service });
+  release();
+  await blocker;
+  await rework;
+  const closed = await closing;
+  expect(closed.exitCode).toBe(1);
+  expect(closed.stderr).toContain("pending blind review");
+  expect(archiveThread).toHaveBeenCalledTimes(4);
+});
+
+it("compliance_close_receipt refuses pending reviews atomically and honours archiveCompleted=false", async () => {
+  const { service, receiptId, review, archiveThread } = await archiveFixture();
+  await expect(service.compliance_close_receipt({ receiptId })).rejects.toThrow(/pending blind review/);
+  await expect(service.compliance_close_receipt({ receiptId: "absent" })).rejects.toThrow("not found");
+  expect(archiveThread).not.toHaveBeenCalled();
+  await review(0, "--no-archive");
+  await review(1, "--no-archive");
+  await expect(service.compliance_close_receipt({ receiptId, archiveCompleted: false })).resolves.toEqual({
+    receiptId, closed: true, archivedThreadIds: [], skippedThreadIds: [], archiveWarnings: [],
+  });
+  expect(archiveThread).not.toHaveBeenCalled();
+  await expect(service.compliance_close_receipt({ receiptId })).resolves.toMatchObject({
+    closed: true, archivedThreadIds: ["thread-report", "thread-format", "thread-notes", "thread-coordinator"],
+  });
+});
+
+async function reviewerRetryFixture() {
+  const fixture = await archiveFixture();
+  const { service, store, receiptId, archiveThread } = fixture;
+  const [{ units }] = await store.getDispatchReceipts();
+  const lab = (index: number) => units[index].authorLab === "openai" ? "anthropic" : "openai";
+  archiveThread.mockImplementation(async (id: string) => { if (id === "thread-rev-a") throw new Error("boom /secret"); });
+  const rework = await service.compliance_record_review({
+    receiptId, unitId: units[0].id, verdict: "REWORK", reviewerLab: lab(0), reviewerThreadId: "thread-rev-a",
+  });
+  expect(rework.archivedThreadIds).toEqual(["thread-report"]);
+  expect(rework.archiveWarnings).toHaveLength(1);
+  expect(rework.receipt.archivedThreadIds).not.toContain("thread-rev-a");
+  return { ...fixture, units, lab };
+}
+
+it("keeps every observed reviewer thread on the unit and retries a failed one on the next PASS", async () => {
+  const { service, receiptId, units, lab, archiveThread } = await reviewerRetryFixture();
+  archiveThread.mockReset();
+  archiveThread.mockResolvedValue(undefined);
+  const pass = await service.compliance_record_review({
+    receiptId, unitId: units[0].id, verdict: "PASS", reviewerLab: lab(0), reviewerThreadId: "thread-rev-b",
+  });
+  expect(pass.receipt.units[0]).toMatchObject({
+    reviewerThreadId: "thread-rev-b", reviewerThreadIds: ["thread-rev-a", "thread-rev-b"],
+  });
+  expect(pass.archivedThreadIds).toEqual(["thread-rev-b", "thread-rev-a"]);
+  expect(pass.receipt.archivedThreadIds).toEqual(expect.arrayContaining(["thread-rev-a", "thread-rev-b"]));
+});
+
+it.each(["archive", "close"] as const)("recovers a reviewer thread that failed on REWORK through compliance %s", async (verb) => {
+  const { service, receiptId, units, lab, review, archiveThread } = await reviewerRetryFixture();
+  archiveThread.mockReset();
+  archiveThread.mockResolvedValue(undefined);
+  await service.compliance_record_review({
+    receiptId, unitId: units[0].id, verdict: "PASS", reviewerLab: lab(0), reviewerThreadId: "thread-rev-b",
+    archiveCompleted: false,
+  });
+  await review(1, "--no-archive");
+  const result = await runHarnessCli(["compliance", verb, receiptId, "--json"], { service });
+  expect(result.exitCode).toBe(0);
+  const out = JSON.parse(result.stdout!);
+  expect(out.archivedThreadIds).toContain("thread-rev-a");
+  expect(out.archivedThreadIds).toContain("thread-rev-b");
+  expect(archiveThread.mock.calls.flat()).toContain("thread-rev-a");
+});
+
+it("reads legacy receipts without reviewerThreadIds", async () => {
+  const { kv, store, service } = await archiveFixture();
+  const receipts = await store.getDispatchReceipts();
+  await kv.set("harness:dispatch:receipts", receipts.map((receipt) => ({
+    ...receipt, units: receipt.units.map(({ reviewerThreadIds: _removed, ...unit }) => unit),
+  })));
+  expect((await service.dispatch_list(null)).receipts[0].units.map((unit) => unit.reviewerThreadIds)).toEqual([[], [], [], []]);
 });
 
 it("parses only the user's own graphs from the Graph Studio listing", () => {

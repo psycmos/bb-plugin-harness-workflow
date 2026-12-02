@@ -25,6 +25,8 @@ export const DispatchReceiptUnitSchema = z.object({
   reviewVerdict: ReviewVerdictSchema.nullable().default(null),
   reviewerLab: reviewerLab.nullable().default(null),
   reviewerThreadId: z.string().nullable().default(null),
+  // Every distinct reviewer thread seen on this unit, so a failed archive is retried after later rounds.
+  reviewerThreadIds: z.array(SafeThreadIdSchema).default([]),
 });
 
 export const DispatchReceiptSchema = z.object({
