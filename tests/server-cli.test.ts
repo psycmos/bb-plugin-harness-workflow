@@ -1,5 +1,7 @@
 import { execFile } from "node:child_process";
-import { readFile } from "node:fs/promises";
+import { mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import { createFakePluginHost } from "@get-bb/plugin-sdk/testing";
 import { expect, it, vi } from "vitest";
 import plugin, {
@@ -2296,4 +2298,54 @@ it("shows the Graph Studio integration in status and doctor", async () => {
   const overview = await mk(["a"]).get_overview(null);
   expect(overview.integrations.at(-1)).toMatchObject({ id: "graph-studio", status: "connected" });
   expect(overview.alerts).toEqual([]);
+});
+
+it("syncs role overrides bidirectionally with an external rolePolicy model-catalog.json", async () => {
+  const dir = await mkdtemp(join(tmpdir(), "bb-harness-role-cat-"));
+  const catalogPath = join(dir, "model-catalog.json");
+  try {
+    await writeFile(catalogPath, JSON.stringify({
+      rolePolicy: {
+        version: 1,
+        coordenador: { template: "claude-code/claude-opus-5-5", override: null },
+        integrador: { template: "codex/gpt-6.2-astra", override: null },
+        revisor: { template: null, override: null },
+        peixe: { template: null, override: null },
+        triador: { template: "claude-code/claude-sonnet-5-5", override: null },
+        arbitro: { template: "claude-code/claude-sonnet-5-5", override: null },
+      },
+    }, null, 2), "utf8");
+    const discovered = [
+      { id: "acp-opencode-zai/zai-coding-plan/glm-5.4", provider: "acp-opencode-zai", model: "zai-coding-plan/glm-5.4" },
+      { id: "claude-code/claude-fable-5-2", provider: "claude-code", model: "claude-fable-5-2" },
+    ];
+    const svc = createHarnessService({
+      store: createHarnessStore(memoryKv()),
+      probe: { listPlugins: async () => [], listProviderModels: async () => discovered },
+      roleCatalogPath: catalogPath,
+    });
+
+    await svc.team_set_override({ role: "coordinator", modelId: "acp-opencode-zai/zai-coding-plan/glm-5.4" });
+    const afterWrite = JSON.parse(await readFile(catalogPath, "utf8")) as {
+      rolePolicy: Record<string, { override: { modelo: string; origem: string; task: string | null } | null }>;
+    };
+    expect(afterWrite.rolePolicy.coordenador.override).toMatchObject({
+      modelo: "acp-opencode-zai/zai-coding-plan/glm-5.4", origem: "dono", task: null,
+    });
+
+    // External update (e.g. Crew Equipas panel) is read back immediately by Harness.
+    afterWrite.rolePolicy.coordenador.override = { modelo: "claude-code/claude-fable-5-2", origem: "dono", task: null };
+    await writeFile(catalogPath, JSON.stringify(afterWrite, null, 2), "utf8");
+    const team = await svc.team_get(null);
+    expect(team.roleOverrides.coordinator).toBe("claude-code/claude-fable-5-2");
+
+    // Resetting clears the override in model-catalog.json too.
+    await svc.team_set_override({ role: "coordinator", modelId: null });
+    const afterReset = JSON.parse(await readFile(catalogPath, "utf8")) as {
+      rolePolicy: Record<string, { override: unknown }>;
+    };
+    expect(afterReset.rolePolicy.coordenador.override).toBeNull();
+  } finally {
+    await rm(dir, { recursive: true, force: true });
+  }
 });

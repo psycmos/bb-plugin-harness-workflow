@@ -1,8 +1,8 @@
-import { createHash } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
 import { execFile } from "node:child_process";
 import { existsSync } from "node:fs";
-import { mkdtemp, rm, writeFile } from "node:fs/promises";
-import { tmpdir } from "node:os";
+import { mkdtemp, readFile, rename, rm, unlink, writeFile } from "node:fs/promises";
+import { homedir, tmpdir } from "node:os";
 import { dirname, isAbsolute, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { defineRpcContract, type BbPluginApi } from "@get-bb/plugin-sdk";
@@ -747,11 +747,27 @@ export function cacheGraphStudioReader(read: GraphStudioGraphsReader, ttlMs = 30
   };
 }
 
+const ROLE_TO_CATALOG_PAPEL: Readonly<Record<string, string>> = {
+  coordinator: "coordenador",
+  integrator: "integrador",
+  reviewer: "revisor",
+  worker: "peixe",
+  triager: "triador",
+  arbiter: "arbitro",
+};
+
+function todayLisbonIso(): string {
+  return new Intl.DateTimeFormat("en-CA", {
+    timeZone: "Europe/Lisbon", year: "numeric", month: "2-digit", day: "2-digit",
+  }).format(new Date());
+}
+
 export function createHarnessService({
   store, probe = { listPlugins: async () => [] }, defaultLocale = "en",
   spawnThread = spawnBbThread, tellThread = tellBbThread, pluginDir = resolvePluginDir(),
   readThreadContext = async () => null, archiveThread = async () => undefined,
   listGraphStudioGraphs = async () => null,
+  roleCatalogPath = null,
 }: {
   store: ReturnType<typeof createHarnessStore>;
   probe?: BbRuntimeProbe;
@@ -762,7 +778,66 @@ export function createHarnessService({
   tellThread?: (threadId: string, message: string) => Promise<void>;
   pluginDir?: string;
   readThreadContext?: (threadId: string) => Promise<LiveThreadContext | null>;
+  roleCatalogPath?: string | null;
 }) {
+  async function readTeamSynced() {
+    const team = await store.getTeam();
+    if (!roleCatalogPath || !existsSync(roleCatalogPath)) return team;
+    try {
+      const parsed = JSON.parse(await readFile(roleCatalogPath, "utf8")) as {
+        rolePolicy?: Record<string, { override?: { modelo?: unknown } | null }>;
+      };
+      if (!parsed.rolePolicy || typeof parsed.rolePolicy !== "object") return team;
+      const roleOverrides = { ...team.roleOverrides };
+      for (const [role, papel] of Object.entries(ROLE_TO_CATALOG_PAPEL)) {
+        const policy = parsed.rolePolicy[papel];
+        if (!policy || typeof policy !== "object") continue;
+        const modelo = policy.override && typeof policy.override === "object" && typeof policy.override.modelo === "string"
+          ? policy.override.modelo.trim()
+          : null;
+        if (modelo) roleOverrides[role as keyof typeof roleOverrides] = modelo;
+        else delete roleOverrides[role as keyof typeof roleOverrides];
+      }
+      return { ...team, roleOverrides };
+    } catch {
+      return team;
+    }
+  }
+
+  async function syncRoleOverridesToCatalog(patch: Partial<Record<string, string | null>>) {
+    if (!roleCatalogPath || !existsSync(roleCatalogPath)) return;
+    try {
+      const parsed = JSON.parse(await readFile(roleCatalogPath, "utf8")) as {
+        rolePolicy?: Record<string, { template?: string | null; override?: unknown }>;
+      };
+      if (!parsed.rolePolicy || typeof parsed.rolePolicy !== "object") return;
+      const hoje = todayLisbonIso();
+      let changed = false;
+      for (const [role, modelId] of Object.entries(patch)) {
+        const papel = ROLE_TO_CATALOG_PAPEL[role];
+        if (!papel) continue;
+        const policy = parsed.rolePolicy[papel];
+        if (!policy || typeof policy !== "object") continue;
+        if (modelId === null || modelId === undefined || modelId === policy.template) {
+          policy.override = null;
+        } else {
+          policy.override = { modelo: modelId, origem: "dono", desde: hoje, task: null };
+        }
+        changed = true;
+      }
+      if (!changed) return;
+      const tmp = `${roleCatalogPath}.${randomUUID()}.tmp`;
+      await writeFile(tmp, JSON.stringify(parsed, null, 2) + "\n", "utf8");
+      try {
+        await rename(tmp, roleCatalogPath);
+      } catch (err) {
+        await unlink(tmp).catch(() => undefined);
+        throw err;
+      }
+    } catch {
+      // Best-effort sync: never break harness storage if the external catalog file is unavailable.
+    }
+  }
   // Queue read-modify-write operations shared by CLI and RPC. A failed write
   // must not prevent subsequent operations from running.
   let pending: Promise<unknown> = Promise.resolve();
@@ -977,7 +1052,7 @@ export function createHarnessService({
 
   async function prepare(input: RpcInput<"dispatch_prepare">, { auditDryStreak = true } = {}) {
     const { manifest, pluginDir: skillsDir, ...metrics } = dispatchInput.parse(input);
-    const [{ assignmentModels: models, capacity, catalog, liveCodingModels }, team] = await Promise.all([runtime(), store.getTeam()]);
+    const [{ assignmentModels: models, capacity, catalog, liveCodingModels }, team] = await Promise.all([runtime(), readTeamSynced()]);
     return mutate(async () => {
       const [config, receipts] = await Promise.all([store.getWatchdogConfig(), store.getDispatchReceipts()]);
       const snapshot = await contextSnapshot(metrics, config, true);
@@ -1353,7 +1428,7 @@ export function createHarnessService({
   const handlers = {
     async get_overview(_input: null) {
       const [{ mode, integrations: runtimeIntegrations, capacity, catalog, crewAttention }, locale, team, config, events, records, attentionItems, watchdog, receipts, findings] =
-        await Promise.all([runtime(), store.getLocale(defaultLocale), store.getTeam(), store.getGuardConfig(),
+        await Promise.all([runtime(), store.getLocale(defaultLocale), readTeamSynced(), store.getGuardConfig(),
           store.getGuardAudit(), store.getTriageRecords(), store.getAttentionItems(), watchdogStateForStore(),
           store.getDispatchReceipts(), store.getComplianceFindings()]);
       const { alertTitles, vetoReasons: vetoLabels } = getMessages(locale).overview;
@@ -1396,7 +1471,7 @@ export function createHarnessService({
       return mutate(async () => ({ locale: await store.setLocale(locale) }));
     },
     async team_get(_input: null) {
-      const [{ catalog, liveCodingModels }, team] = await Promise.all([runtime(), store.getTeam()]);
+      const [{ catalog, liveCodingModels }, team] = await Promise.all([runtime(), readTeamSynced()]);
       const { state, templates } = teamState(team, catalog, liveCodingModels);
       return {
         ...state, models: catalog, templates, roleGuide: [...DEFAULT_ROLE_GUIDE],
@@ -1407,8 +1482,12 @@ export function createHarnessService({
       if (!DEFAULT_TEAM_TEMPLATES.some(({ id }) => id === templateId)) throw new Error(`Unknown team template: ${templateId}`);
       const { catalog, liveCodingModels } = await runtime();
       return mutate(async () => {
-        const { roleOverrides } = await store.getTeam();
-        const team = await store.setTeam({ activeTemplateId: templateId, roleOverrides: clearOverrides ? {} : roleOverrides });
+        const { roleOverrides } = await readTeamSynced();
+        const nextOverrides = clearOverrides ? {} : roleOverrides;
+        const team = await store.setTeam({ activeTemplateId: templateId, roleOverrides: nextOverrides });
+        if (clearOverrides) {
+          await syncRoleOverridesToCatalog(Object.fromEntries(Object.keys(ROLE_TO_CATALOG_PAPEL).map((r) => [r, null])));
+        }
         return teamState(team, catalog, liveCodingModels).state;
       });
     },
@@ -1417,10 +1496,11 @@ export function createHarnessService({
       const { catalog, liveCodingModels } = await runtime();
       if (modelId !== null && !catalog.some(({ id }) => id === modelId)) throw new Error(`Unknown model: ${modelId}`);
       return mutate(async () => {
-        const team = await store.getTeam();
+        const team = await readTeamSynced();
         const roleOverrides = { ...team.roleOverrides };
         if (modelId === null) delete roleOverrides[role];
         else roleOverrides[role] = modelId;
+        await syncRoleOverridesToCatalog({ [role]: modelId });
         return teamState(await store.setTeam({ ...team, roleOverrides }), catalog, liveCodingModels).state;
       });
     },
@@ -1454,7 +1534,7 @@ export function createHarnessService({
       try {
         const { content, wave, profile, excludeProviders } = rpcContract.plan_assign.input.parse(input);
         const plan = parsePlanInput(content);
-        const [{ assignmentModels: models, capacity }, team] = await Promise.all([runtime(), store.getTeam()]);
+        const [{ assignmentModels: models, capacity }, team] = await Promise.all([runtime(), readTeamSynced()]);
         const result = assignWave(plan, {
           wave, profile, excludeProviders, models, poolUsage: capacity.usageMap, roleOverrides: availableOverrides(team, models),
         });
@@ -1728,10 +1808,13 @@ export default async function plugin(bb: BbPluginApi) {
     if (active) bb.realtime.publish(HARNESS_CHANGED_CHANNEL, { topic });
   });
   const pluginDir = resolvePluginDir();
+  const roleCatalogPath = process.env.BB_ROLE_CATALOG_PATH
+    ?? (process.env.VITEST ? null : join(homedir(), ".agents", "locais", "fluxo", "model-catalog.json"));
   const { checkGuard, diagnostics, ...handlers } = createHarnessService({
     store, pluginDir, probe: createBbRuntimeProbe(bb), defaultLocale: localeSchema.safeParse(defaultLocale).data,
     readThreadContext: readBbThreadContext, archiveThread: archiveBbThread,
     listGraphStudioGraphs: cacheGraphStudioReader(readBbGraphStudioGraphs),
+    roleCatalogPath,
   });
   bb.rpc.register(rpcContract, handlers);
   const service = { ...handlers, checkGuard, diagnostics };
