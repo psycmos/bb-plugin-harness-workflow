@@ -77,7 +77,7 @@ Use `bb harness watchdog status`, `bb harness watchdog config` e `bb harness wat
 
 Com `--execute`, as unidades de código usam por omissão worktrees separadas. As unidades de leitura ou de artefactos usam espaços pessoais. Cada unidade pode indicar um espaço existente. O plugin escreve o prompt num ficheiro temporário e regista cada ID confirmado pelo BB. Uma falha parcial devolve os IDs confirmados e os erros por unidade. Repetir o mesmo despacho enquanto o recibo estiver disponível retoma as unidades sem ID confirmado. Um timeout ou uma resposta inválida pode deixar uma thread sem ID confirmado. Consulte a lista de threads do BB antes de repetir a unidade.
 
-`bb harness compliance status` mostra recibos, excepções de contexto, threads filhas sinalizadas ao auditor e revisões cegas pendentes. Registe um veredicto com `bb harness compliance review`. Só um `PASS` de outro laboratório conclui a revisão. `REWORK` e `CHURN` mantêm-na pendente. Cada excepção de contexto aplicada pelo despacho gera um achado e um item na caixa de atenção. O armazenamento local conserva até 100 recibos e 200 achados dentro do limite por valor do KV.
+`bb harness compliance status` mostra recibos, excepções de contexto, threads filhas sinalizadas ao auditor e revisões cegas pendentes. Registe um veredicto com `bb harness compliance review`. Só um `PASS` de outro laboratório conclui a revisão. `REWORK` e `CHURN` mantêm-na pendente, mas arquivam a thread do revisor (`--reviewer-thread`) e a thread de build substituída, salvo `--keep-superseded` ou `--no-archive`. Cada excepção de contexto aplicada pelo despacho gera um achado e um item na caixa de atenção. O armazenamento local conserva até 100 recibos e 200 achados dentro do limite por valor do KV.
 
 ## Guarda de Comandos
 

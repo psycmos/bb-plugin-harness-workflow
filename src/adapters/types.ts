@@ -24,14 +24,17 @@ export interface BbRuntimeProbe {
   listProviderModels?: () => Promise<DiscoveredProviderModel[]>;
 }
 
-export type OptionalIntegrationId = "crew" | "firstmate-crew" | "account-pool-balanced";
+export type OptionalIntegrationId = "crew" | "firstmate-crew" | "account-pool-balanced" | "graph-studio";
+
+/** Reads the IDs of the user's own graphs; `null` when Graph Studio is not available. */
+export type GraphStudioGraphsReader = () => Promise<string[] | null>;
 
 export interface IntegrationHealth {
   id: OptionalIntegrationId;
   detectedPluginId?: string | null;
   installed: boolean;
   running: boolean;
-  status: "connected" | "not_installed" | "disabled" | "unavailable";
+  status: "connected" | "not_installed" | "disabled" | "unavailable" | "optional";
   version: string | null;
   detail: string;
   summary?: Record<string, unknown>;

@@ -20,6 +20,7 @@ import {
 const INTEGRATION_LABEL = {
   crew: "Crew",
   "firstmate-crew": "FirstMate Crew",
+  "graph-studio": "Graph Studio",
 };
 const SEVERITY_ORDER: Record<Severity, number> = { critical: 0, high: 1, medium: 2, info: 3 };
 const SOURCE_LABEL: Record<HarnessAlert["source"], { en: string; pt: string }> = {
@@ -43,6 +44,7 @@ export function OverviewTab() {
     not_installed: m.common.notInstalled,
     disabled: m.common.disabled,
     unavailable: m.common.unavailable,
+    optional: t("Optional", "Opcional"),
   };
   const statusTone = (status: IntegrationHealth["status"]) =>
     status === "connected" ? "bg-primary/15 text-primary" : "bg-muted text-muted-foreground";

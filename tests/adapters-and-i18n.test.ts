@@ -1,6 +1,7 @@
 import { describe, expect, it, vi } from "vitest";
 import { probeOptionalIntegrations } from "../src/adapters/index";
 import { en, getMessages, pt, resolveLocale } from "../src/i18n/index";
+import { localizeIntegrationDetail } from "../src/i18n/pt";
 
 describe("optional integrations", () => {
   it("runs standalone with no optional plugins", async () => {
@@ -13,12 +14,48 @@ describe("optional integrations", () => {
       { id: "crew", status: "not_installed", installed: false, running: false },
       { id: "firstmate-crew", status: "not_installed", installed: false, running: false },
       { id: "account-pool-balanced", status: "not_installed", installed: false, running: false },
+      { id: "graph-studio", status: "optional", installed: false, running: false },
     ]);
     expect(result.capacity).toEqual({
       source: "standalone", available: false, pools: [], usageMap: {},
     });
     expect(result.models).toEqual([]);
     expect(result.errors).toEqual([]);
+  });
+});
+
+describe("graph-studio integration", () => {
+  const graphStudio = (result: Awaited<ReturnType<typeof probeOptionalIntegrations>>) =>
+    result.integrations.find(({ id }) => id === "graph-studio");
+
+  it.each([
+    [["alpha", "beta"], "2 custom graphs available"],
+    [["alpha"], "1 custom graph available"],
+    [[], "Graph Studio available"],
+  ])("reports connected for %j without enabling enhanced mode", async (graphs, detail) => {
+    const result = await probeOptionalIntegrations({ listPlugins: async () => [] }, { listGraphStudioGraphs: async () => graphs });
+    expect(graphStudio(result)).toMatchObject({ status: "connected", installed: true, running: true, detail });
+    expect(result.mode).toBe("standalone");
+    expect(result.errors).toEqual([]);
+  });
+
+  it.each([null, "boom"])("is optional, never fatal, when the reader returns or throws %j", async (outcome) => {
+    const listGraphStudioGraphs = async () => { if (outcome) throw new Error(outcome); return null; };
+    const result = await probeOptionalIntegrations({ listPlugins: async () => [] }, { listGraphStudioGraphs });
+    expect(graphStudio(result)).toMatchObject({ status: "optional", installed: false, running: false });
+    expect(result.errors).toEqual([]);
+  });
+
+  it("is still reported when installed plugins cannot be listed", async () => {
+    const result = await probeOptionalIntegrations({ listPlugins: async () => { throw new Error("no"); } }, { listGraphStudioGraphs: async () => ["a"] });
+    expect(graphStudio(result)).toMatchObject({ status: "connected" });
+  });
+
+  it("localizes the details", () => {
+    expect(localizeIntegrationDetail("2 custom graphs available", "pt")).toBe("2 grafos próprios disponíveis");
+    expect(localizeIntegrationDetail("1 custom graph available", "pt")).toBe("1 grafo próprio disponível");
+    expect(localizeIntegrationDetail("Graph Studio available", "pt")).toBe("O Graph Studio está disponível.");
+    expect(localizeIntegrationDetail("2 custom graphs available", "en")).toBe("2 custom graphs available");
   });
 });
 
@@ -90,7 +127,7 @@ describe("enhanced mode", () => {
 
     expect(result.mode).toBe("enhanced");
     expect(result.integrations.map(({ status }) => status)).toEqual([
-      "connected", "connected", "connected",
+      "connected", "connected", "connected", "optional",
     ]);
     expect(result.integrations[1].version).toBe("1.2.3");
     expect(rpc).toHaveBeenCalledExactlyOnceWith("account-pool-balanced", "status", null);
@@ -179,7 +216,7 @@ describe("probe failures", () => {
 
       expect(result.mode).toBe("enhanced");
       expect(result.integrations.map(({ status }) => status)).toEqual([
-        "connected", "disabled", "unavailable",
+        "connected", "disabled", "unavailable", "optional",
       ]);
       expect(result.integrations[2]).toMatchObject({ installed: true, running: true });
       expect(result.capacity).toMatchObject({ source: "standalone", available: false });
@@ -219,7 +256,7 @@ describe("probe failures", () => {
 
     expect(result.mode).toBe("standalone");
     expect(result.integrations.map(({ status }) => status)).toEqual([
-      "unavailable", "unavailable", "unavailable",
+      "unavailable", "unavailable", "unavailable", "optional",
     ]);
     expect(result.models).toEqual([model]);
     expect(result.errors).toEqual([expect.stringContaining("installed plugins")]);
@@ -233,7 +270,7 @@ describe("probe failures", () => {
 
     expect(result.mode).toBe("enhanced");
     expect(result.integrations.map(({ status }) => status)).toEqual([
-      "not_installed", "connected", "not_installed",
+      "not_installed", "connected", "not_installed", "optional",
     ]);
     expect(result.models).toEqual([]);
     expect(result.errors).toEqual([expect.stringContaining("provider models")]);

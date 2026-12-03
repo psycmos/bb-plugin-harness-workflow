@@ -11,7 +11,9 @@ import { YAMLParseError } from "yaml";
 import { harnessCliCommands, MAX_PLAN_SIZE, runHarnessCli } from "./src/cli";
 import { getMessages, reworkApprovalRequired } from "./src/i18n";
 import { localizeIntegrationDetail } from "./src/i18n/pt";
-import { probeOptionalIntegrations, type BbRuntimeProbe, type DiscoveredProviderModel } from "./src/adapters";
+import {
+  probeOptionalIntegrations, type BbRuntimeProbe, type DiscoveredProviderModel, type GraphStudioGraphsReader,
+} from "./src/adapters";
 import {
   AttentionItemSchema, AttentionKindSchema, AttentionOptionSchema, AttentionSeveritySchema,
   AttentionStatusSchema, AttentionSummarySchema, CrewAttentionItemSchema, resolveAttentionItem, summarizeAttention,
@@ -43,7 +45,7 @@ import {
 import {
   auditDryBypassStreak, auditPendingReviews, auditUntrackedChild, ComplianceFindingSchema, ComplianceSummarySchema, DispatchReceiptSchema,
   evaluateReworkBudget, ReworkBudgetDecisionSchema,
-  markReceiptUnitReviewed, ReceiptUnitReviewSchema, summarizeCompliance, upsertComplianceFinding,
+  markReceiptUnitReviewed, ReceiptUnitReviewSchema, reviewerThreadIdsOf, summarizeCompliance, upsertComplianceFinding,
   type ComplianceFindingInput, type DispatchReceipt,
 } from "./src/auditor";
 
@@ -53,11 +55,11 @@ import {
 } from "./src/dispatch";
 
 const integrationSchema = z.object({
-  id: z.enum(["crew", "firstmate-crew", "account-pool-balanced"]),
+  id: z.enum(["crew", "firstmate-crew", "account-pool-balanced", "graph-studio"]),
   detectedPluginId: z.string().nullable().optional(),
   installed: z.boolean(),
   running: z.boolean(),
-  status: z.enum(["connected", "not_installed", "disabled", "unavailable"]),
+  status: z.enum(["connected", "not_installed", "disabled", "unavailable", "optional"]),
   version: z.string().nullable(),
   detail: z.string(),
   summary: z.record(z.string(), z.unknown()).optional(),
@@ -198,7 +200,7 @@ const preparedDispatchSchema = z.discriminatedUnion("ready", [
 const complianceState = z.object({ receipts: z.array(DispatchReceiptSchema), summary: ComplianceSummarySchema });
 const archiveOutcome = z.object({ archivedThreadIds: strings, archiveWarnings: strings });
 const archiveReceiptInput = z.object({ receiptId: z.string().trim().min(1) });
-const recordReviewInput = ReceiptUnitReviewSchema.extend({ archiveCompleted: z.boolean().optional() });
+const recordReviewInput = ReceiptUnitReviewSchema;
 const spawnResultSchema = z.object({ id: snapshotFields.threadId.regex(/^[A-Za-z0-9][A-Za-z0-9._-]*$/) });
 function parseSpawnedThreadId(response: string | { stdout: string }) {
   return spawnResultSchema.parse(JSON.parse(typeof response === "string" ? response : response.stdout)).id;
@@ -319,6 +321,10 @@ export const rpcContract = defineRpcContract({
   compliance_archive_receipt: {
     input: archiveReceiptInput,
     output: archiveOutcome.extend({ receiptId: z.string(), skippedThreadIds: strings }),
+  },
+  compliance_close_receipt: {
+    input: archiveReceiptInput.extend({ archiveCompleted: z.boolean().optional() }),
+    output: archiveOutcome.extend({ receiptId: z.string(), closed: z.literal(true), skippedThreadIds: strings }),
   },
   compliance_status: {
     input: z.null(),
@@ -698,16 +704,61 @@ export async function archiveBbThread(threadId: string): Promise<void> {
   });
 }
 
+const GRAPH_ID_PATTERN = /^[A-Za-z0-9][A-Za-z0-9._-]*$/;
+
+/** Extracts graph IDs listed under "Your graphs"; other sections (patterns, shared flows) are ignored. */
+export function parseGraphStudioGraphs(stdout: string): string[] {
+  const ids: string[] = [];
+  let inYourGraphs = false;
+  for (const line of stdout.split(/\r?\n/)) {
+    if (!/^\s/.test(line) && line.trim() !== "") {
+      inYourGraphs = /^your graphs\b/i.test(line.trim());
+      continue;
+    }
+    if (!inYourGraphs) continue;
+    const id = line.trim().split(/\s+/)[0];
+    if (id && GRAPH_ID_PATTERN.test(id) && id.length <= 120 && ids.length < 200) ids.push(id);
+  }
+  return ids;
+}
+
+/** `null` when Graph Studio is not installed or the CLI is unavailable; `[]` when it has no graphs of its own. */
+export async function readBbGraphStudioGraphs(): Promise<string[] | null> {
+  try {
+    const stdout = await new Promise<string>((resolveOutput, reject) => {
+      execFile(resolveBbCli(), ["graph-studio", "graphs"], { timeout: 10_000 }, (error, output) => {
+        if (error) reject(error);
+        else resolveOutput(output);
+      });
+    });
+    return parseGraphStudioGraphs(stdout);
+  } catch {
+    return null;
+  }
+}
+
+/** Overview refreshes can be frequent; share one CLI call between them for a short time. */
+export function cacheGraphStudioReader(read: GraphStudioGraphsReader, ttlMs = 30_000): GraphStudioGraphsReader {
+  let cached: { expiresAt: number; result: Promise<string[] | null> } | undefined;
+  return () => {
+    const now = Date.now();
+    if (!cached || now >= cached.expiresAt) cached = { expiresAt: now + ttlMs, result: read().catch(() => null) };
+    return cached.result;
+  };
+}
+
 export function createHarnessService({
   store, probe = { listPlugins: async () => [] }, defaultLocale = "en",
   spawnThread = spawnBbThread, tellThread = tellBbThread, pluginDir = resolvePluginDir(),
   readThreadContext = async () => null, archiveThread = async () => undefined,
+  listGraphStudioGraphs = async () => null,
 }: {
   store: ReturnType<typeof createHarnessStore>;
   probe?: BbRuntimeProbe;
   defaultLocale?: z.infer<typeof localeSchema>;
   spawnThread?: (argv: string[]) => Promise<string | { stdout: string }>;
   archiveThread?: (threadId: string) => Promise<void>;
+  listGraphStudioGraphs?: GraphStudioGraphsReader;
   tellThread?: (threadId: string, message: string) => Promise<void>;
   pluginDir?: string;
   readThreadContext?: (threadId: string) => Promise<LiveThreadContext | null>;
@@ -730,7 +781,7 @@ export function createHarnessService({
   }
 
   async function runtime() {
-    const state = await probeOptionalIntegrations(probe);
+    const state = await probeOptionalIntegrations(probe, { listGraphStudioGraphs });
     const catalog = mergeDynamicModels(DEFAULT_MODELS, state.models);
     const liveIds = new Set(state.models.map(({ id }) => id));
     const liveModels = catalog.filter(({ id }) => liveIds.has(id));
@@ -1056,12 +1107,12 @@ export function createHarnessService({
           reviewerModelIds: unit.reviewers.map(({ modelId }) => modelId),
           workspaceMode: unit.workspace.mode, workspaceTarget: unit.workspace.target,
           injectedSkills: unit.skills.skillNames, requiresBlindReview: unit.requiresBlindReview,
-          spawnedThreadId: null, reviewCompleted: false, reviewVerdict: null, reviewerLab: null,
+          spawnedThreadId: null, reviewCompleted: false, reviewVerdict: null, reviewerLab: null, reviewerThreadId: null, reviewerThreadIds: [],
           ownedPaths: unit.ownedPaths,
         }),
       };
       // A unit can gain an ASCII thread ID and a JSON-escaped reviewer lab.
-      const progressBytes = receipt.units.length * (120 + 6 * 120) +
+      const progressBytes = receipt.units.length * (240 + 6 * 120) +
         (manifest.coordinator?.enabled && !receipt.coordinatorThreadId ? 120 : 0);
       if (Buffer.byteLength(JSON.stringify([receipt])) + progressBytes > KV_VALUE_LIMIT) {
         throw new Error("Dispatch receipt exceeds the storage limit.");
@@ -1225,6 +1276,13 @@ export function createHarnessService({
       if (promptDir !== undefined) await rm(promptDir, { recursive: true, force: true });
     }
     return result();
+  }
+
+  function receiptThreadIds(receipt: DispatchReceipt): (string | null)[] {
+    return [
+      ...receipt.units.flatMap((unit) => [unit.spawnedThreadId, ...reviewerThreadIdsOf(unit)]),
+      receipt.coordinatorThreadId,
+    ];
   }
 
   async function archiveThreads(receipt: DispatchReceipt, ids: readonly (string | null)[], skipArchived = false) {
@@ -1469,21 +1527,33 @@ export function createHarnessService({
       return { receipts, summary };
     },
     async dispatch_mark_reviewed(input: RpcInput<"dispatch_mark_reviewed">) {
-      const { receipt, summary } = await recordReview(ReceiptUnitReviewSchema.parse(input));
-      return { receipt, summary };
+      const review = ReceiptUnitReviewSchema.parse(input);
+      // Same queue as compliance_record_review/close so a REWORK cannot land between a close's check and archive.
+      return executeDispatch(async () => {
+        const { receipt, summary } = await recordReview(review);
+        return { receipt, summary };
+      });
     },
     async compliance_record_review(input: RpcInput<"compliance_record_review">) {
       const review = recordReviewInput.parse(input);
       return executeDispatch(async () => {
         const result = await recordReview(review);
         const ids: (string | null)[] = [];
-        if (review.verdict === "PASS" && review.archiveCompleted !== false) {
-          const { units, coordinatorThreadId } = result.receipt;
+        if (review.archiveCompleted !== false) {
+          const { units } = result.receipt;
           const unit = units.find(({ id }) => id === review.unitId)!;
-          ids.push(unit.spawnedThreadId);
-          if (units.every((entry) => !entry.requiresBlindReview || entry.reviewCompleted)) {
-            ids.push(...units.filter((entry) => !entry.requiresBlindReview).map((entry) => entry.spawnedThreadId));
-            ids.push(coordinatorThreadId);
+          // The review has finished whatever the verdict, so its reviewer thread is done.
+          ids.push(review.reviewerThreadId ?? unit.reviewerThreadId);
+          if (review.verdict === "PASS") {
+            // Also retry reviewer threads whose archive failed in an earlier round of this unit.
+            ids.push(unit.spawnedThreadId, ...reviewerThreadIdsOf(unit));
+            if (units.every((entry) => !entry.requiresBlindReview || entry.reviewCompleted)) {
+              // Every receipt thread, so builds whose archive failed on an earlier PASS are retried too.
+              ids.push(...receiptThreadIds(result.receipt));
+            }
+          } else if (review.archiveSuperseded !== false) {
+            // REWORK/CHURN: this round's build thread is superseded by the next rework round.
+            ids.push(unit.spawnedThreadId);
           }
         }
         const { archivedThreadIds, archiveWarnings, savedReceipt } = await archiveThreads(result.receipt, ids, true);
@@ -1498,10 +1568,27 @@ export function createHarnessService({
       return executeDispatch(async () => {
         const receipt = (await store.getDispatchReceipts()).find(({ id }) => id === receiptId);
         if (!receipt) throw new Error("Dispatch receipt was not found.");
-        const { archivedThreadIds, skippedThreadIds, archiveWarnings } = await archiveThreads(receipt, [
-          ...receipt.units.map(({ spawnedThreadId }) => spawnedThreadId), receipt.coordinatorThreadId,
-        ]);
+        const { archivedThreadIds, skippedThreadIds, archiveWarnings } =
+          await archiveThreads(receipt, receiptThreadIds(receipt), true);
         return { receiptId, archivedThreadIds, skippedThreadIds, archiveWarnings };
+      });
+    },
+    async compliance_close_receipt(input: RpcInput<"compliance_close_receipt">) {
+      const { receiptId, archiveCompleted } = rpcContract.compliance_close_receipt.input.parse(input);
+      // Same queue as compliance_record_review: the pending check and the archive cannot be split by a REWORK.
+      return executeDispatch(async () => {
+        const receipt = (await store.getDispatchReceipts()).find(({ id }) => id === receiptId);
+        if (!receipt) throw new Error("Dispatch receipt was not found.");
+        const pending = auditPendingReviews([receipt]);
+        if (pending.length > 0) {
+          throw new Error(`Receipt ${receiptId} still has ${pending.length} pending blind review(s). Record them with bb harness compliance review.`);
+        }
+        if (archiveCompleted === false) {
+          return { receiptId, closed: true as const, archivedThreadIds: [], skippedThreadIds: [], archiveWarnings: [] };
+        }
+        const { archivedThreadIds, skippedThreadIds, archiveWarnings } =
+          await archiveThreads(receipt, receiptThreadIds(receipt), true);
+        return { receiptId, closed: true as const, archivedThreadIds, skippedThreadIds, archiveWarnings };
       });
     },
     async compliance_status(_input: null) {
@@ -1623,7 +1710,7 @@ export function createHarnessService({
 
   async function diagnostics() {
     const [{ mode, integrations, models, errors }, config] = await Promise.all([
-      probeOptionalIntegrations(probe), store.getGuardConfig(),
+      probeOptionalIntegrations(probe, { listGraphStudioGraphs }), store.getGuardConfig(),
     ]);
     return { mode, integrations, discoveredModels: models, guardMode: config.mode, errors };
   }
@@ -1644,6 +1731,7 @@ export default async function plugin(bb: BbPluginApi) {
   const { checkGuard, diagnostics, ...handlers } = createHarnessService({
     store, pluginDir, probe: createBbRuntimeProbe(bb), defaultLocale: localeSchema.safeParse(defaultLocale).data,
     readThreadContext: readBbThreadContext, archiveThread: archiveBbThread,
+    listGraphStudioGraphs: cacheGraphStudioReader(readBbGraphStudioGraphs),
   });
   bb.rpc.register(rpcContract, handlers);
   const service = { ...handlers, checkGuard, diagnostics };

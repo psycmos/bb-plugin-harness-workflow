@@ -1,4 +1,5 @@
 import { z } from "zod";
+import { SafeThreadIdSchema } from "../attention/types.js";
 import { ContextOperationKindSchema } from "../watchdog/types.js";
 
 const requiredText = z.string().min(1);
@@ -23,6 +24,9 @@ export const DispatchReceiptUnitSchema = z.object({
   reviewCompleted: z.boolean().default(false),
   reviewVerdict: ReviewVerdictSchema.nullable().default(null),
   reviewerLab: reviewerLab.nullable().default(null),
+  reviewerThreadId: z.string().nullable().default(null),
+  // Every distinct reviewer thread seen on this unit, so a failed archive is retried after later rounds.
+  reviewerThreadIds: z.array(SafeThreadIdSchema).default([]),
 });
 
 export const DispatchReceiptSchema = z.object({
@@ -90,6 +94,9 @@ export const ReceiptUnitReviewSchema = z.object({
   unitId: requiredText,
   verdict: ReviewVerdictSchema,
   reviewerLab,
+  reviewerThreadId: SafeThreadIdSchema.nullish(),
+  archiveCompleted: z.boolean().optional(),
+  archiveSuperseded: z.boolean().optional(),
 });
 
 export type DispatchReceiptUnit = z.infer<typeof DispatchReceiptUnitSchema>;

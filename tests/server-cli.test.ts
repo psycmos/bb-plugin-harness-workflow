@@ -2,7 +2,10 @@ import { execFile } from "node:child_process";
 import { readFile } from "node:fs/promises";
 import { createFakePluginHost } from "@get-bb/plugin-sdk/testing";
 import { expect, it, vi } from "vitest";
-import plugin, { archiveBbThread, createBbRuntimeProbe, createHarnessService, readBbThreadContext, rpcContract } from "../server";
+import plugin, {
+  archiveBbThread, cacheGraphStudioReader, createBbRuntimeProbe, createHarnessService, parseGraphStudioGraphs,
+  readBbGraphStudioGraphs, readBbThreadContext, rpcContract,
+} from "../server";
 import { runHarnessCli } from "../src/cli";
 import { DEFAULT_GUARD_CONFIG } from "../src/guard";
 import { DEFAULT_MODELS, DEFAULT_TEAM_TEMPLATES } from "../src/engine";
@@ -712,7 +715,7 @@ it("returns an empty Crew mirror when the SDK is unbound, listing fails or Crew 
   }
 });
 
-it("registers 31 RPCs and one CLI with the SDK, honors defaults and broadcasts mutations", async () => {
+it("registers 32 RPCs and one CLI with the SDK, honors defaults and broadcasts mutations", async () => {
   const { bb, harness } = createFakePluginHost({ settings: { defaultLocale: "pt", defaultGuardMode: "enforce" } });
   const registerCli = vi.spyOn(bb.cli, "register");
   const onDispose = vi.spyOn(bb, "onDispose");
@@ -723,7 +726,7 @@ it("registers 31 RPCs and one CLI with the SDK, honors defaults and broadcasts m
       commands: expect.arrayContaining([expect.objectContaining({ name: "attention", usage: expect.stringContaining("bb harness attention clear") })]),
     }));
     expect(harness.registrations.rpcMethods).toEqual(Object.keys(rpcContract));
-    expect(harness.registrations.rpcMethods).toHaveLength(31);
+    expect(harness.registrations.rpcMethods).toHaveLength(32);
     expect(harness.registrations.settingsDescriptors).toEqual({
       defaultLocale: { type: "string", label: "Default language (en or pt)", default: "en" },
     });
@@ -1969,7 +1972,7 @@ it("skips archiving with --no-archive and preserves PASS despite sanitized failu
   const last = await review(1);
   expect(last.exitCode).toBe(0);
   expect(JSON.parse(last.stdout!)).toMatchObject({
-    archivedThreadIds: ["thread-notes", "thread-coordinator"], archiveWarnings: [expect.any(String)],
+    archivedThreadIds: ["thread-report", "thread-notes", "thread-coordinator"], archiveWarnings: [expect.any(String)],
   });
   expect(last.stdout).not.toContain("/private/host/path");
   expect(last.stdout).not.toContain("secret details");
@@ -2004,18 +2007,276 @@ it.each(["", "-option", "padding ", "embedded space", "bad\x7fid", "a".repeat(12
   },
 );
 
-it("does not archive on REWORK and retries only outstanding automatic archive work", async () => {
+it("archives the superseded build thread on REWORK, keeps the review open and retries only outstanding work", async () => {
   const { service, store, receiptId, review, archiveThread } = await archiveFixture();
   const [receipt] = await store.getDispatchReceipts();
   const [unit] = receipt.units;
   const reviewerLab = unit.authorLab === "openai" ? "anthropic" : "openai";
   await expect(service.compliance_record_review({ receiptId, unitId: unit.id, reviewerLab, verdict: "REWORK" }))
-    .resolves.toMatchObject({ archivedThreadIds: [], receipts: [{ units: [{ reviewVerdict: "REWORK" }, ...receipt.units.slice(1)] }] });
-  expect(archiveThread).not.toHaveBeenCalled();
+    .resolves.toMatchObject({
+      archivedThreadIds: ["thread-report"],
+      receipts: [{ archivedThreadIds: ["thread-report"], units: [{ reviewVerdict: "REWORK", reviewCompleted: false }, ...receipt.units.slice(1)] }],
+    });
+  expect(archiveThread.mock.calls.flat()).toEqual(["thread-report"]);
   await review(0);
   await review(1);
   archiveThread.mockClear();
   const repeated = await review(1);
   expect(JSON.parse(repeated.stdout!).archivedThreadIds).toEqual([]);
   expect(archiveThread).not.toHaveBeenCalled();
+});
+
+it.each([
+  ["REWORK", ["thread-rev", "thread-report"]],
+  ["CHURN", ["thread-rev", "thread-report"]],
+] as const)("records %s with a reviewer thread, never duplicating archived IDs", async (verdict, expected) => {
+  const { service, store, receiptId, archiveThread } = await archiveFixture();
+  const [{ units: [unit] }] = await store.getDispatchReceipts();
+  const reviewerLab = unit.authorLab === "openai" ? "anthropic" : "openai";
+  const input = { receiptId, unitId: unit.id, reviewerLab, verdict, reviewerThreadId: "thread-rev" };
+  const first = await service.compliance_record_review(input);
+  expect(first.archivedThreadIds).toEqual(expected);
+  expect(first.receipt.units[0]).toMatchObject({ reviewerThreadId: "thread-rev", reviewCompleted: false });
+  expect(first.receipt.archivedThreadIds).toEqual(expected);
+  const again = await service.compliance_record_review(input);
+  expect(again.archivedThreadIds).toEqual([]);
+  expect(again.receipt.archivedThreadIds).toEqual(expected);
+  expect(archiveThread).toHaveBeenCalledTimes(2);
+});
+
+it("honours --keep-superseded and --no-archive on REWORK, still archiving only the reviewer thread when kept", async () => {
+  const { store, receiptId, archiveThread } = await archiveFixture();
+  const [{ units: [unit] }] = await store.getDispatchReceipts();
+  const lab = unit.authorLab === "openai" ? "anthropic" : "openai";
+  const service = createHarnessService({ store, archiveThread });
+  const run = (...flags: string[]) => runHarnessCli([
+    "compliance", "review", receiptId, "--unit", unit.id, "--verdict", "REWORK", "--lab", lab,
+    "--reviewer-thread", "thread-rev", "--json", ...flags,
+  ], { service });
+  expect(JSON.parse((await run("--no-archive")).stdout!)).toMatchObject({ archivedThreadIds: [] });
+  expect(archiveThread).not.toHaveBeenCalled();
+  expect(JSON.parse((await run("--keep-superseded")).stdout!)).toMatchObject({ archivedThreadIds: ["thread-rev"] });
+  expect(archiveThread.mock.calls.flat()).toEqual(["thread-rev"]);
+  expect((await store.getDispatchReceipts())[0].units[0].reviewerThreadId).toBe("thread-rev");
+});
+
+it("rejects unsafe reviewer thread IDs and keeps PASS reviewer archiving after the last review", async () => {
+  const { service, receiptId, review, archiveThread } = await archiveFixture();
+  const lab = (await service.dispatch_list(null)).receipts[0].units[0].authorLab === "openai" ? "anthropic" : "openai";
+  await expect(service.compliance_record_review({
+    receiptId, unitId: "report", verdict: "PASS", reviewerLab: lab, reviewerThreadId: "-bad",
+  })).rejects.toThrow();
+  expect(archiveThread).not.toHaveBeenCalled();
+  await review(0, "--reviewer-thread", "thread-rev-a");
+  const last = JSON.parse((await review(1, "--reviewer-thread", "thread-rev-b")).stdout!);
+  expect(last.archivedThreadIds).toEqual(["thread-rev-b", "thread-format", "thread-notes", "thread-coordinator"]);
+});
+
+it("reads legacy receipts without reviewerThreadId", async () => {
+  const { kv, store, service } = await archiveFixture();
+  const receipts = await store.getDispatchReceipts();
+  await kv.set("harness:dispatch:receipts", receipts.map((receipt) => ({
+    ...receipt, units: receipt.units.map(({ reviewerThreadId: _removed, ...unit }) => unit),
+  })));
+  expect((await service.dispatch_list(null)).receipts[0].units.map((unit) => unit.reviewerThreadId)).toEqual([null, null, null, null]);
+});
+
+it("closes receipts without pending reviews and refuses while reviews are pending", async () => {
+  const { service, receiptId, review, archiveThread } = await archiveFixture();
+  const close = (id: string, ...flags: string[]) => runHarnessCli(["compliance", "close", id, "--json", ...flags], { service });
+  const refused = await close(receiptId);
+  expect(refused.exitCode).toBe(1);
+  expect(refused.stderr).toContain("pending blind review");
+  expect(archiveThread).not.toHaveBeenCalled();
+  expect((await close("absent")).exitCode).toBe(1);
+  await review(0, "--no-archive");
+  await review(1, "--no-archive");
+  expect(JSON.parse((await close(receiptId, "--no-archive")).stdout!)).toMatchObject({ archivedThreadIds: [] });
+  expect(archiveThread).not.toHaveBeenCalled();
+  const closed = await close(receiptId);
+  expect(closed.exitCode).toBe(0);
+  expect(JSON.parse(closed.stdout!).archivedThreadIds).toEqual(["thread-report", "thread-format", "thread-notes", "thread-coordinator"]);
+});
+
+it("closes through one serialized RPC so a queued REWORK cannot slip past the pending-review check", async () => {
+  const { service, receiptId, review, archiveThread } = await archiveFixture();
+  const [{ units }] = (await service.dispatch_list(null)).receipts;
+  const lab = units[1].authorLab === "openai" ? "anthropic" : "openai";
+  await review(0, "--no-archive");
+  await review(1, "--no-archive");
+  let release!: () => void;
+  archiveThread.mockImplementationOnce(() => new Promise<void>((resolve) => { release = resolve; }));
+  // 1) blocks the dispatch queue, 2) a REWORK queues behind it, 3) close queues behind the REWORK.
+  const blocker = service.compliance_archive_receipt({ receiptId });
+  await vi.waitFor(() => expect(archiveThread).toHaveBeenCalledTimes(1));
+  const rework = service.compliance_record_review({
+    receiptId, unitId: units[1].id, verdict: "REWORK", reviewerLab: lab, archiveCompleted: false,
+  });
+  const closing = runHarnessCli(["compliance", "close", receiptId, "--json"], { service });
+  release();
+  await blocker;
+  await rework;
+  const closed = await closing;
+  expect(closed.exitCode).toBe(1);
+  expect(closed.stderr).toContain("pending blind review");
+  expect(archiveThread).toHaveBeenCalledTimes(4);
+});
+
+it("serializes dispatch_mark_reviewed behind an in-flight close so a REWORK cannot land mid-archive", async () => {
+  const { service, store, receiptId, review, archiveThread } = await archiveFixture();
+  const [{ units }] = (await service.dispatch_list(null)).receipts;
+  const lab = units[1].authorLab === "openai" ? "anthropic" : "openai";
+  await review(0, "--no-archive");
+  await review(1, "--no-archive");
+  let release!: () => void;
+  archiveThread.mockImplementationOnce(() => new Promise<void>((resolve) => { release = resolve; }));
+  // close passed its pending check and is archiving; a REWORK must queue behind it, not interleave.
+  const closing = service.compliance_close_receipt({ receiptId });
+  await vi.waitFor(() => expect(archiveThread).toHaveBeenCalledTimes(1));
+  const rework = service.dispatch_mark_reviewed({
+    receiptId, unitId: units[1].id, verdict: "REWORK", reviewerLab: lab,
+  });
+  await new Promise((resolve) => setTimeout(resolve, 20));
+  const midFlight = (await store.getDispatchReceipts())[0].units[1];
+  expect(midFlight.reviewCompleted).toBe(true);
+  release();
+  await expect(closing).resolves.toMatchObject({ closed: true });
+  const { receipt } = await rework;
+  expect(receipt.units[1]).toMatchObject({ reviewVerdict: "REWORK", reviewCompleted: false });
+  expect(archiveThread).toHaveBeenCalledTimes(4);
+});
+
+it("retries earlier builds whose archive failed when the last mandatory PASS lands", async () => {
+  const { service, receiptId, review, archiveThread } = await archiveFixture();
+  archiveThread.mockRejectedValueOnce(new Error("boom"));
+  const first = JSON.parse((await review(0)).stdout!);
+  expect(first.archivedThreadIds).toEqual([]);
+  expect(first.archiveWarnings).toHaveLength(1);
+  archiveThread.mockClear();
+  const last = JSON.parse((await review(1)).stdout!);
+  expect(last.archivedThreadIds).toEqual(["thread-format", "thread-report", "thread-notes", "thread-coordinator"]);
+  expect(last.archiveWarnings).toEqual([]);
+  expect((await service.dispatch_list(null)).receipts.find(({ id }) => id === receiptId)!.archivedThreadIds)
+    .toEqual(expect.arrayContaining(["thread-report", "thread-format", "thread-notes", "thread-coordinator"]));
+});
+
+it("compliance_close_receipt refuses pending reviews atomically and honours archiveCompleted=false", async () => {
+  const { service, receiptId, review, archiveThread } = await archiveFixture();
+  await expect(service.compliance_close_receipt({ receiptId })).rejects.toThrow(/pending blind review/);
+  await expect(service.compliance_close_receipt({ receiptId: "absent" })).rejects.toThrow("not found");
+  expect(archiveThread).not.toHaveBeenCalled();
+  await review(0, "--no-archive");
+  await review(1, "--no-archive");
+  await expect(service.compliance_close_receipt({ receiptId, archiveCompleted: false })).resolves.toEqual({
+    receiptId, closed: true, archivedThreadIds: [], skippedThreadIds: [], archiveWarnings: [],
+  });
+  expect(archiveThread).not.toHaveBeenCalled();
+  await expect(service.compliance_close_receipt({ receiptId })).resolves.toMatchObject({
+    closed: true, archivedThreadIds: ["thread-report", "thread-format", "thread-notes", "thread-coordinator"],
+  });
+});
+
+async function reviewerRetryFixture() {
+  const fixture = await archiveFixture();
+  const { service, store, receiptId, archiveThread } = fixture;
+  const [{ units }] = await store.getDispatchReceipts();
+  const lab = (index: number) => units[index].authorLab === "openai" ? "anthropic" : "openai";
+  archiveThread.mockImplementation(async (id: string) => { if (id === "thread-rev-a") throw new Error("boom /secret"); });
+  const rework = await service.compliance_record_review({
+    receiptId, unitId: units[0].id, verdict: "REWORK", reviewerLab: lab(0), reviewerThreadId: "thread-rev-a",
+  });
+  expect(rework.archivedThreadIds).toEqual(["thread-report"]);
+  expect(rework.archiveWarnings).toHaveLength(1);
+  expect(rework.receipt.archivedThreadIds).not.toContain("thread-rev-a");
+  return { ...fixture, units, lab };
+}
+
+it("keeps every observed reviewer thread on the unit and retries a failed one on the next PASS", async () => {
+  const { service, receiptId, units, lab, archiveThread } = await reviewerRetryFixture();
+  archiveThread.mockReset();
+  archiveThread.mockResolvedValue(undefined);
+  const pass = await service.compliance_record_review({
+    receiptId, unitId: units[0].id, verdict: "PASS", reviewerLab: lab(0), reviewerThreadId: "thread-rev-b",
+  });
+  expect(pass.receipt.units[0]).toMatchObject({
+    reviewerThreadId: "thread-rev-b", reviewerThreadIds: ["thread-rev-a", "thread-rev-b"],
+  });
+  expect(pass.archivedThreadIds).toEqual(["thread-rev-b", "thread-rev-a"]);
+  expect(pass.receipt.archivedThreadIds).toEqual(expect.arrayContaining(["thread-rev-a", "thread-rev-b"]));
+});
+
+it.each(["archive", "close"] as const)("recovers a reviewer thread that failed on REWORK through compliance %s", async (verb) => {
+  const { service, receiptId, units, lab, review, archiveThread } = await reviewerRetryFixture();
+  archiveThread.mockReset();
+  archiveThread.mockResolvedValue(undefined);
+  await service.compliance_record_review({
+    receiptId, unitId: units[0].id, verdict: "PASS", reviewerLab: lab(0), reviewerThreadId: "thread-rev-b",
+    archiveCompleted: false,
+  });
+  await review(1, "--no-archive");
+  const result = await runHarnessCli(["compliance", verb, receiptId, "--json"], { service });
+  expect(result.exitCode).toBe(0);
+  const out = JSON.parse(result.stdout!);
+  expect(out.archivedThreadIds).toContain("thread-rev-a");
+  expect(out.archivedThreadIds).toContain("thread-rev-b");
+  expect(archiveThread.mock.calls.flat()).toContain("thread-rev-a");
+});
+
+it("reads legacy receipts without reviewerThreadIds", async () => {
+  const { kv, store, service } = await archiveFixture();
+  const receipts = await store.getDispatchReceipts();
+  await kv.set("harness:dispatch:receipts", receipts.map((receipt) => ({
+    ...receipt, units: receipt.units.map(({ reviewerThreadIds: _removed, ...unit }) => unit),
+  })));
+  expect((await service.dispatch_list(null)).receipts[0].units.map((unit) => unit.reviewerThreadIds)).toEqual([[], [], [], []]);
+});
+
+it("parses only the user's own graphs from the Graph Studio listing", () => {
+  const listing = [
+    "Your graphs", "  alpha-flow        15 nodes  Alpha flow", "  beta.2  3 nodes", "  (none)", "",
+    "Patterns — established flows", "  routing   4 nodes  Routing", "",
+  ].join("\n");
+  expect(parseGraphStudioGraphs(listing)).toEqual(["alpha-flow", "beta.2"]);
+  expect(parseGraphStudioGraphs("Patterns — established flows\n  routing  4 nodes\n")).toEqual([]);
+  expect(parseGraphStudioGraphs("")).toEqual([]);
+  expect(parseGraphStudioGraphs("Your graphs\n  -bad  1 node\n  ok  1 node")).toEqual(["ok"]);
+});
+
+it("reads Graph Studio graphs with execFile and no shell, returning null when unavailable", async () => {
+  const exec = vi.mocked(execFile);
+  exec.mockClear();
+  exec.mockImplementationOnce(((_file: string, _args: readonly string[], _options: unknown, callback: (error: Error | null, stdout: string) => void) => {
+    callback(null, "Your graphs\n  one  2 nodes\n");
+  }) as never);
+  await expect(readBbGraphStudioGraphs()).resolves.toEqual(["one"]);
+  expect(exec.mock.calls[0][1]).toEqual(["graph-studio", "graphs"]);
+  expect(exec.mock.calls[0][2]).toMatchObject({ timeout: 10_000 });
+  expect(exec.mock.calls[0][2]).not.toHaveProperty("shell");
+  exec.mockImplementationOnce(((_file: string, _args: readonly string[], _options: unknown, callback: (error: Error | null, stdout: string) => void) => {
+    callback(new Error("unknown command"), "");
+  }) as never);
+  await expect(readBbGraphStudioGraphs()).resolves.toBeNull();
+});
+
+it("shares one Graph Studio read inside the cache window", async () => {
+  const read = vi.fn(async () => ["a"]);
+  const cached = cacheGraphStudioReader(read, 60_000);
+  await Promise.all([cached(), cached()]);
+  expect(read).toHaveBeenCalledOnce();
+  const failing = cacheGraphStudioReader(async () => { throw new Error("x"); });
+  await expect(failing()).resolves.toBeNull();
+});
+
+it("shows the Graph Studio integration in status and doctor", async () => {
+  const mk = (graphs: string[] | null) => createHarnessService({
+    store: createHarnessStore(memoryKv()), listGraphStudioGraphs: async () => graphs,
+  });
+  expect((await mk(["a", "b"]).diagnostics()).integrations.at(-1))
+    .toMatchObject({ id: "graph-studio", status: "connected", detail: "2 custom graphs available" });
+  const status = await runHarnessCli(["status"], { service: mk(["a", "b"]) });
+  expect(status.stdout).toContain("graph-studio: connected — 2 custom graphs available");
+  expect((await runHarnessCli(["status"], { service: mk(null) })).stdout).toContain("graph-studio: optional");
+  const overview = await mk(["a"]).get_overview(null);
+  expect(overview.integrations.at(-1)).toMatchObject({ id: "graph-studio", status: "connected" });
+  expect(overview.alerts).toEqual([]);
 });

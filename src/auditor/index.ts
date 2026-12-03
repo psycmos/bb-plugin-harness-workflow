@@ -1,3 +1,4 @@
+import { SafeThreadIdSchema } from "../attention/types.js";
 import { canonicalLab } from "../lab-aliases.js";
 import { pathInfo, pathsOverlap } from "../engine/wave-selector.js";
 import { sanitizeAuditPreview } from "../guard/rules.js";
@@ -119,11 +120,20 @@ export function auditPendingReviews(receipts: readonly DispatchReceipt[]): Compl
   return pending;
 }
 
+function isSafeThreadId(id: string | null | undefined): id is string {
+  return typeof id === "string" && SafeThreadIdSchema.safeParse(id).success;
+}
+
+/** Every distinct reviewer thread on a unit, oldest first, including the legacy single `reviewerThreadId`. */
+export function reviewerThreadIdsOf(unit: DispatchReceiptUnit, extra?: string | null): string[] {
+  return [...new Set([unit.reviewerThreadId, ...unit.reviewerThreadIds, extra].filter(isSafeThreadId))];
+}
+
 export function markReceiptUnitReviewed(
   receipts: readonly DispatchReceipt[],
   input: ReceiptUnitReview,
 ): DispatchReceipt[] {
-  const { receiptId, unitId, verdict, reviewerLab } = ReceiptUnitReviewSchema.parse(input);
+  const { receiptId, unitId, verdict, reviewerLab, reviewerThreadId } = ReceiptUnitReviewSchema.parse(input);
   const receiptIndex = receipts.findIndex((receipt) => receipt.id === receiptId);
   if (receiptIndex === -1) throw new Error(`Dispatch receipt ${receiptId} was not found.`);
   const receipt = receipts[receiptIndex];
@@ -135,7 +145,11 @@ export function markReceiptUnitReviewed(
   }
 
   const units = [...receipt.units];
-  units[unitIndex] = { ...unit, reviewCompleted: verdict === "PASS", reviewVerdict: verdict, reviewerLab };
+  units[unitIndex] = {
+    ...unit, reviewCompleted: verdict === "PASS", reviewVerdict: verdict, reviewerLab,
+    reviewerThreadId: reviewerThreadId ?? unit.reviewerThreadId,
+    reviewerThreadIds: reviewerThreadIdsOf(unit, reviewerThreadId),
+  };
   const updated = [...receipts];
   updated[receiptIndex] = { ...receipt, units };
   return updated;

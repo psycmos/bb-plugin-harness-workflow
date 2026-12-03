@@ -103,7 +103,7 @@ describe("portable distribution", () => {
       category: "tasks-and-workflows",
       secondaryCategories: ["agents-and-providers", "code-and-reviews", "security"],
     });
-    expect(pkg.version).toBe("0.3.7");
+    expect(pkg.version).toBe("0.3.8");
     expect(lock.version).toBe(pkg.version);
     expect(lock.packages[""].version).toBe(pkg.version);
     expect(pkg.description).toContain("15 curated MIT skills");
@@ -123,7 +123,7 @@ describe("portable distribution", () => {
       id: "harness-workflow", displayName: pkg.bb.name, description: pkg.bb.description,
       icon: { url: "./assets/icon.svg" }, tags: ["workflow", "multi-agent", "guardrails", "tdd", "cross-review"],
       author: { name: "BB Harness Workflow Contributors" },
-      source: { git: { url: pkg.repository.url, range: "^0.3.7" } },
+      source: { git: { url: pkg.repository.url, range: "^0.3.8" } },
       category: "tasks-and-workflows",
       secondaryCategories: ["agents-and-providers", "code-and-reviews", "security"],
       screenshots: screenshotFiles.map((name) => screenshotBase + name),
@@ -152,9 +152,9 @@ describe("portable distribution", () => {
     }
   });
 
-  it("documents the Attention inbox, 31 RPC methods and 15 skills in the crawler overview", async () => {
+  it("documents the Attention inbox, 32 RPC methods and 15 skills in the crawler overview", async () => {
     const overview = await read("PLUGIN_OVERVIEW.md");
-    expect(overview).toContain("31 typed RPC methods");
+    expect(overview).toContain("32 typed RPC methods");
     expect(overview).toContain("--coordinator");
     expect(overview).toContain("bb harness compliance review");
     expect(overview).toContain("bb harness compliance archive");
