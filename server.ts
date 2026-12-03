@@ -460,7 +460,7 @@ const providerRowSchema = z.object({
 });
 const projectRowSchema = z.object({ id: z.string().min(1) });
 const crewRowSchema = z.object({
-  name: z.string().min(1), summary: z.string().catch(""),
+  name: z.string().min(1), status: z.string().optional(), summary: z.string().catch(""),
   escalated: z.array(z.unknown()).catch([]), members: z.array(z.unknown()).catch([]),
 });
 const escalatedRowSchema = z.object({
@@ -473,7 +473,7 @@ const crewMemberRowSchema = z.object({
 function* crewAttentionFromOverview(projectId: string, overview: unknown): Iterable<CrewAttentionItem> {
   for (const row of rows(overview, "crews")) {
     const { data: crew } = crewRowSchema.safeParse(row);
-    if (!crew) continue;
+    if (!crew || crew.status === "stopped") continue;
     for (const entry of crew.escalated) {
       const { data: item } = escalatedRowSchema.safeParse(entry);
       if (!item) continue;
@@ -502,7 +502,7 @@ function normalizeModels(entries: unknown[], providerId?: string) {
     const { data } = modelRowSchema.safeParse(entry);
     if (!data) return [];
     const separator = data.id?.indexOf("/") ?? -1;
-    const provider = data.routeProviderId ?? providerId ?? data.providerId ?? data.provider
+    const provider = providerId ?? data.providerId ?? data.routeProviderId ?? data.provider
       ?? (separator > 0 ? data.id?.slice(0, separator) : undefined);
     const modelId = data.model ?? data.id;
     if (!provider || !modelId || !/^[^/\s]+$/.test(provider)) return [];

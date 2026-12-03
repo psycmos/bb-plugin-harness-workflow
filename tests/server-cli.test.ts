@@ -1102,6 +1102,23 @@ it("normalizes ACP models with their CLI routes and preserves nested model names
   expect(models).toHaveBeenCalledWith({ providerId: "acp-opencode-nvidia" });
 });
 
+it("keeps the BB providerId over an inner ACP routeProviderId like zai-coding-plan or ifm", async () => {
+  const models = vi.fn(async (options?: { providerId: string }) => {
+    if (options?.providerId === "acp-opencode-zai") {
+      return { models: [{ id: "zai-coding-plan/glm-5.4", model: "zai-coding-plan/glm-5.4", routeProviderId: "zai-coding-plan" }] };
+    }
+    if (options?.providerId === "acp-opencode-ifm") {
+      return { models: [{ id: "ifm/IFM/K2-Horizon-375B-A23B", model: "ifm/IFM/K2-Horizon-375B-A23B", routeProviderId: "ifm" }] };
+    }
+    return { providers: [{ id: "acp-opencode-zai", available: true }, { id: "acp-opencode-ifm", available: true }] };
+  });
+  const bb = { sdk: { providers: { models } } } as unknown as Parameters<typeof plugin>[0];
+  await expect(createBbRuntimeProbe(bb).listProviderModels?.()).resolves.toEqual([
+    { id: "acp-opencode-zai/zai-coding-plan/glm-5.4", provider: "acp-opencode-zai", model: "zai-coding-plan/glm-5.4" },
+    { id: "acp-opencode-ifm/ifm/IFM/K2-Horizon-375B-A23B", provider: "acp-opencode-ifm", model: "ifm/IFM/K2-Horizon-375B-A23B" },
+  ]);
+});
+
 it("deduplicates exact IDs and equivalent ACP routes across discovery sources", async () => {
   const provider = "acp-example-vendor";
   const bb = { sdk: { providers: { models: async () => ({
