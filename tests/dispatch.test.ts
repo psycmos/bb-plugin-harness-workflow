@@ -9,6 +9,7 @@ import {
   DispatchUnitKindSchema,
   DispatchWorkspaceModeSchema,
   buildSpawnArgv,
+  computeDispatchIdempotencyKey,
   computeDispatchReceiptHash,
   prepareDispatch,
   resolveUnitSkills,
@@ -219,6 +220,118 @@ describe("computeDispatchReceiptHash", () => {
     expect(h1).toMatch(/^[a-f0-9]{64}$/);
     expect(h1).toBe(h2);
     expect(h1).not.toBe(h3);
+  });
+});
+
+describe("computeDispatchIdempotencyKey", () => {
+  const unitA = {
+    id: "unit-a",
+    title: "Parser",
+    kind: "code" as const,
+    tier: "T2" as const,
+    domain: "backend",
+    ownedPaths: ["src/b.ts", "src/a.ts"],
+    verifyCmd: "npm test",
+    prompt: "Implement parser",
+  };
+  const unitB = {
+    id: "unit-b",
+    title: "Formatter",
+    kind: "code" as const,
+    tier: "T2" as const,
+    domain: "backend",
+    ownedPaths: ["src/format.ts"],
+    verifyCmd: "npm test",
+    prompt: "Implement formatter",
+  };
+
+  it("is invariant to provider exclusions, profile, parent/coordinator and unit or path order", () => {
+    const manifest1 = DispatchManifestSchema.parse({
+      projectId: "project-demo",
+      taskKey: "EX-100",
+      request: "Build parser and formatter",
+      mode: "draft-pr",
+      operationKind: "new-wave",
+      profile: "balanced",
+      excludeProviders: [],
+      units: [unitA, unitB],
+    });
+    const manifest2 = DispatchManifestSchema.parse({
+      projectId: "project-demo",
+      taskKey: "EX-100",
+      request: "Build parser and formatter",
+      mode: "draft-pr",
+      operationKind: "new-wave",
+      profile: "quality",
+      excludeProviders: ["openai", "codex"],
+      coordinator: { enabled: true, threadId: "thread-coord-99" },
+      overrideContextLimit: "Emergency",
+      approvalId: "att-123",
+      overrideReworkLimit: "Final try",
+      units: [
+        unitB,
+        { ...unitA, ownedPaths: ["src/a.ts", "src/b.ts"] },
+      ],
+    });
+
+    const key1 = computeDispatchIdempotencyKey(manifest1);
+    const key2 = computeDispatchIdempotencyKey(manifest2);
+    expect(key1).toMatch(/^[a-f0-9]{64}$/);
+    expect(key1).toBe(key2);
+
+    const prepared1 = prepareDispatch(manifest1, { pluginDir, models: DEFAULT_MODELS, parentThreadId: "thread-p1" });
+    const prepared2 = prepareDispatch(manifest2, { pluginDir, models: DEFAULT_MODELS, parentThreadId: "thread-p2" });
+    expect(prepared1.ready && prepared2.ready).toBe(true);
+    if (!prepared1.ready || !prepared2.ready) return;
+    expect(prepared1.receiptHash).not.toBe(prepared2.receiptHash);
+    expect(prepared1.idempotencyKey).toBe(key1);
+    expect(prepared2.idempotencyKey).toBe(key1);
+  });
+
+  it("changes when projectId, taskKey, operationKind, unitIds, or promptFile bytes change", () => {
+    const base = DispatchManifestSchema.parse({
+      projectId: "project-demo",
+      taskKey: "EX-101",
+      request: "Run from file",
+      operationKind: "new-wave",
+      units: [{ id: "u1", title: "Task", ownedPaths: ["src/x.ts"], promptFile: "prompts/u1.md" }],
+    });
+    const v1 = computeDispatchIdempotencyKey(base, {
+      promptFileContents: { "prompts/u1.md": Buffer.from("version 1 bytes", "utf8") },
+    });
+    const v1OtherPathSameBytes = computeDispatchIdempotencyKey(
+      DispatchManifestSchema.parse({
+        ...base,
+        units: [{ id: "u1", title: "Task", ownedPaths: ["src/x.ts"], promptFile: "other/dir/same.md" }],
+      }),
+      { promptFileContents: { "other/dir/same.md": Buffer.from("version 1 bytes", "utf8") } },
+    );
+    const v2SamePathDifferentBytes = computeDispatchIdempotencyKey(base, {
+      promptFileContents: { "prompts/u1.md": Buffer.from("version 2 bytes", "utf8") },
+    });
+    const diffProject = computeDispatchIdempotencyKey(DispatchManifestSchema.parse({ ...base, projectId: "project-other" }), {
+      promptFileContents: { "prompts/u1.md": Buffer.from("version 1 bytes", "utf8") },
+    });
+    const diffTask = computeDispatchIdempotencyKey(DispatchManifestSchema.parse({ ...base, taskKey: "EX-102" }), {
+      promptFileContents: { "prompts/u1.md": Buffer.from("version 1 bytes", "utf8") },
+    });
+    const diffOp = computeDispatchIdempotencyKey(DispatchManifestSchema.parse({ ...base, operationKind: "rework" }), {
+      promptFileContents: { "prompts/u1.md": Buffer.from("version 1 bytes", "utf8") },
+    });
+    const diffUnitId = computeDispatchIdempotencyKey(
+      DispatchManifestSchema.parse({
+        ...base,
+        units: [{ id: "u2", title: "Task", ownedPaths: ["src/x.ts"], promptFile: "prompts/u1.md" }],
+      }),
+      { promptFileContents: { "prompts/u1.md": Buffer.from("version 1 bytes", "utf8") } },
+    );
+
+    expect(v1).toBe(v1OtherPathSameBytes);
+    expect(v1).not.toBe(v2SamePathDifferentBytes);
+    expect(v1).not.toBe(diffProject);
+    expect(v1).not.toBe(diffTask);
+    expect(v1).not.toBe(diffOp);
+    expect(v1).not.toBe(diffUnitId);
   });
 });
 

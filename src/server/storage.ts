@@ -1,5 +1,5 @@
 import { z } from "zod";
-import { AttentionItemSchema, HISTORY_LIMIT, sanitizeAttentionItem, type AttentionItem } from "../attention";
+import { AttentionItemSchema, HISTORY_LIMIT, SafeThreadIdSchema, sanitizeAttentionItem, type AttentionItem } from "../attention";
 import { DEFAULT_TEAM_TEMPLATES, localeSchema, roleIdSchema, triageRecordSchema } from "../engine";
 import {
   DEFAULT_GUARD_CONFIG, GuardAuditEventSchema, GuardConfigSchema,
@@ -7,7 +7,7 @@ import {
 } from "../guard";
 
 import {
-  DEFAULT_WATCHDOG_CONFIG, ThreadContextSnapshotSchema, WatchdogConfigSchema,
+  ContextOperationKindSchema, DEFAULT_WATCHDOG_CONFIG, ThreadContextSnapshotSchema, WatchdogConfigSchema,
   type ThreadContextSnapshot, type WatchdogConfig,
 } from "../watchdog";
 import { ComplianceFindingSchema, DispatchReceiptSchema, type ComplianceFinding, type DispatchReceipt } from "../auditor";
@@ -57,6 +57,56 @@ const storedAttentionItemSchema = AttentionItemSchema.transform(sanitizeAttentio
 const attentionPriority = (value: unknown) =>
   Number(value !== null && typeof value === "object" && "status" in value && value.status === "open");
 
+export const DispatchIdempotencyUnitStatusSchema = z.enum(["pending", "confirmed", "uncertain"]);
+export const DispatchIdempotencyUnitSchema = z.object({
+  unitId: z.string().min(1),
+  projectId: z.string().nullable().optional(),
+  threadId: SafeThreadIdSchema.nullable().default(null),
+  status: DispatchIdempotencyUnitStatusSchema,
+  updatedAt: z.iso.datetime(),
+});
+export const DispatchIdempotencyRecordSchema = z.object({
+  idempotencyKey: z.string().regex(/^[a-f0-9]{64}$/),
+  receiptId: z.string().min(1),
+  projectId: z.string().nullable(),
+  taskKey: z.string().nullable(),
+  operationKind: ContextOperationKindSchema,
+  unitIds: z.array(z.string().min(1)).min(1),
+  coordinatorThreadId: SafeThreadIdSchema.nullable().default(null),
+  coordinatorStatus: DispatchIdempotencyUnitStatusSchema.default("pending"),
+  coordinatorUpdatedAt: z.iso.datetime().nullable().default(null),
+  units: z.record(z.string(), DispatchIdempotencyUnitSchema),
+  createdAt: z.iso.datetime(),
+  updatedAt: z.iso.datetime(),
+});
+export type DispatchIdempotencyUnit = z.infer<typeof DispatchIdempotencyUnitSchema>;
+export type DispatchIdempotencyRecord = z.infer<typeof DispatchIdempotencyRecordSchema>;
+
+export const NativeHarvestStatusSchema = z.enum(["failed", "stopped", "done", "terminal", "cancelled"]);
+export const NativeHarvestCursorSchema = z.object({
+  digest: z.string().regex(/^[a-f0-9]{64}$/),
+  next: z.number().int().min(1),
+  total: z.number().int().min(1),
+});
+export const NativeHarvestReceiptSchema = z.object({
+  version: z.literal(2),
+  via: z.literal("nativa"),
+  harvestId: z.string().min(1),
+  execId: z.string().min(1),
+  taskKey: z.string().trim().min(1).max(40),
+  replayKey: z.string().trim().min(1).max(160),
+  status: NativeHarvestStatusSchema,
+  preBundle: z.boolean(),
+  receiptId: z.string().nullable(),
+  idempotencyKey: z.string().regex(/^[a-f0-9]{64}$/).nullable(),
+  harvestedAt: z.iso.datetime(),
+  unitThreads: z.record(z.string(), SafeThreadIdSchema),
+  findings: z.array(ComplianceFindingSchema),
+  cursor: NativeHarvestCursorSchema,
+  reason: z.string().max(500).nullable(),
+});
+export type NativeHarvestReceipt = z.infer<typeof NativeHarvestReceiptSchema>;
+
 function history<T>(
   value: unknown, schema: z.ZodType<T>, limit = HISTORY_LIMIT, priority?: (value: unknown) => number,
 ): T[] {
@@ -88,6 +138,8 @@ interface StoredValues {
   "harness:watchdog:config": WatchdogConfig;
   "harness:watchdog:snapshots": ThreadContextSnapshot[];
   "harness:dispatch:receipts": DispatchReceipt[];
+  "harness:dispatch:idempotency": DispatchIdempotencyRecord[];
+  "harness:dispatch:harvests": NativeHarvestReceipt[];
   "harness:compliance:findings": ComplianceFinding[];
   "harness:attention": AttentionItem[];
   "harness:locale": z.infer<typeof localeSchema>;
@@ -130,6 +182,18 @@ export function createHarnessStore(kv: KvLike, onChanged?: (topic: string) => vo
     },
     setDispatchReceipts(receipts: DispatchReceipt[]) {
       return write("harness:dispatch:receipts", "dispatch", history(receipts, DispatchReceiptSchema, 100));
+    },
+    async getDispatchIdempotencyRecords() {
+      return history(await kv.get("harness:dispatch:idempotency"), DispatchIdempotencyRecordSchema, HISTORY_LIMIT);
+    },
+    setDispatchIdempotencyRecords(records: DispatchIdempotencyRecord[]) {
+      return write("harness:dispatch:idempotency", "dispatch", history(records, DispatchIdempotencyRecordSchema, HISTORY_LIMIT));
+    },
+    async getDispatchHarvests() {
+      return history(await kv.get("harness:dispatch:harvests"), NativeHarvestReceiptSchema, HISTORY_LIMIT);
+    },
+    setDispatchHarvests(harvests: NativeHarvestReceipt[]) {
+      return write("harness:dispatch:harvests", "dispatch", history(harvests, NativeHarvestReceiptSchema, HISTORY_LIMIT));
     },
     async isReworkApprovalConsumed(id: string) {
       return (await kv.get(`harness:dispatch:consumed-approval:${id}`)) === true;

@@ -1,12 +1,12 @@
 import { execFile } from "node:child_process";
-import { mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
+import { mkdtemp, readdir, readFile, rm, symlink, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { createFakePluginHost } from "@get-bb/plugin-sdk/testing";
 import { expect, it, vi } from "vitest";
 import plugin, {
-  archiveBbThread, cacheGraphStudioReader, createBbRuntimeProbe, createHarnessService, parseGraphStudioGraphs,
-  readBbGraphStudioGraphs, readBbThreadContext, rpcContract,
+  archiveBbThread, cacheGraphStudioReader, createBbRuntimeProbe, createBbTaskRoundStore, createHarnessService,
+  parseGraphStudioGraphs, readBbGraphStudioGraphs, readBbThreadContext, ROUND_MARKER, rpcContract,
 } from "../server";
 import { runHarnessCli } from "../src/cli";
 import { DEFAULT_GUARD_CONFIG } from "../src/guard";
@@ -717,7 +717,7 @@ it("returns an empty Crew mirror when the SDK is unbound, listing fails or Crew 
   }
 });
 
-it("registers 32 RPCs and one CLI with the SDK, honors defaults and broadcasts mutations", async () => {
+it("registers 33 RPCs and one CLI with the SDK, honors defaults and broadcasts mutations", async () => {
   const { bb, harness } = createFakePluginHost({ settings: { defaultLocale: "pt", defaultGuardMode: "enforce" } });
   const registerCli = vi.spyOn(bb.cli, "register");
   const onDispose = vi.spyOn(bb, "onDispose");
@@ -728,7 +728,7 @@ it("registers 32 RPCs and one CLI with the SDK, honors defaults and broadcasts m
       commands: expect.arrayContaining([expect.objectContaining({ name: "attention", usage: expect.stringContaining("bb harness attention clear") })]),
     }));
     expect(harness.registrations.rpcMethods).toEqual(Object.keys(rpcContract));
-    expect(harness.registrations.rpcMethods).toHaveLength(32);
+    expect(harness.registrations.rpcMethods).toHaveLength(33);
     expect(harness.registrations.settingsDescriptors).toEqual({
       defaultLocale: { type: "string", label: "Default language (en or pt)", default: "en" },
     });
@@ -1797,6 +1797,7 @@ it("round-trips dispatch, compliance and Watchdog RPC outputs through the SDK JS
       .toMatchObject({ archivedThreadIds: ["thread-report"], archiveWarnings: [] });
     await call("compliance_status", null);
     await call("compliance_audit_child", { threadId: "thread-report", parentThreadId: threadId });
+    await call("dispatch_harvest", { taskKey: "EX-42", replayKey: "evt-sdk-roundtrip", status: "done" });
     await call("compliance_clear", null);
   } finally {
     await harness.lifecycle.dispose();
@@ -2345,6 +2346,474 @@ it("syncs role overrides bidirectionally with an external rolePolicy model-catal
       rolePolicy: Record<string, { override: unknown }>;
     };
     expect(afterReset.rolePolicy.coordenador.override).toBeNull();
+  } finally {
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
+it("deduplicates two concurrent CLI dispatches and survives service restart with unitId -> threadId map", async () => {
+  const kv = memoryKv();
+  const store = createHarnessStore(kv);
+  let releaseFirst!: () => void;
+  const firstStarted = new Promise<void>((resolve) => { releaseFirst = resolve; });
+  let allowFinish!: () => void;
+  const finishGate = new Promise<void>((resolve) => { allowFinish = resolve; });
+  let calls = 0;
+  const spawnThread = vi.fn(async (argv: string[]) => {
+    calls += 1;
+    const title = argv[argv.indexOf("--title") + 1] ?? "";
+    if (calls === 1) {
+      releaseFirst();
+      await finishGate;
+    }
+    return JSON.stringify({ id: title.includes("report:") ? "thread-report" : "thread-format" });
+  });
+  const service = createHarnessService({ store, spawnThread });
+  const cli = (svc = service, extra: string[] = []) => runHarnessCli(
+    ["dispatch", "manifest.json", "--execute", "--json", ...extra],
+    {
+      service: svc,
+      projectId: "project-demo",
+      fs: { readFile: async () => JSON.stringify(dispatchManifest) },
+    },
+  );
+
+  const firstPromise = cli();
+  await firstStarted;
+  const secondPromise = cli(service, ["--exclude-provider", "openai"]);
+  allowFinish();
+  const [firstRes, secondRes] = await Promise.all([firstPromise, secondPromise]);
+
+  expect(firstRes.exitCode).toBe(0);
+  expect(secondRes.exitCode).toBe(0);
+  expect(spawnThread).toHaveBeenCalledTimes(2);
+  const firstJson = rpcContract.dispatch_execute.output.parse(JSON.parse(firstRes.stdout!));
+  const secondJson = rpcContract.dispatch_execute.output.parse(JSON.parse(secondRes.stdout!));
+  expect(firstJson).toMatchObject({
+    executed: true,
+    status: "executed",
+    duplicateDispatch: false,
+    unitThreads: { report: "thread-report", format: "thread-format" },
+  });
+  expect(secondJson).toMatchObject({
+    executed: true,
+    status: "duplicate-dispatch",
+    duplicateDispatch: true,
+    idempotencyKey: firstJson.idempotencyKey,
+    unitThreads: { report: "thread-report", format: "thread-format" },
+  });
+
+  // Simulated restart: fresh service instance reading the same KV store.
+  const restarted = createHarnessService({ store: createHarnessStore(kv), spawnThread });
+  const afterRestart = await cli(restarted);
+  expect(afterRestart.exitCode).toBe(0);
+  expect(JSON.parse(afterRestart.stdout!)).toMatchObject({
+    status: "duplicate-dispatch",
+    duplicateDispatch: true,
+    idempotencyKey: firstJson.idempotencyKey,
+    unitThreads: { report: "thread-report", format: "thread-format" },
+  });
+  expect(spawnThread).toHaveBeenCalledTimes(2);
+});
+
+it("never expires confirmed live threads after 15 min, while uncertain records expire after 15 min", async () => {
+  let currentTime = Date.parse("2026-12-04T00:00:00.000Z");
+  const now = () => currentTime;
+  const kv = memoryKv();
+  const store = createHarnessStore(kv);
+  const aliveThreads = new Set(["thread-live-1"]);
+  const spawnThread = vi.fn(async () => JSON.stringify({ id: "thread-live-1" }));
+  const service = createHarnessService({
+    store,
+    spawnThread,
+    now,
+    isThreadAlive: async (id) => aliveThreads.has(id),
+  });
+  const singleManifest = {
+    ...dispatchManifest,
+    projectId: "project-demo",
+    units: dispatchManifest.units.slice(0, 1),
+  };
+
+  // Dry-run prepare must never reserve the execution key or block execution.
+  expect(await service.dispatch_prepare({ manifest: singleManifest })).toMatchObject({ ready: true });
+  expect(await service.dispatch_execute({ manifest: singleManifest, dryRun: true })).toMatchObject({ executed: false });
+  expect(spawnThread).not.toHaveBeenCalled();
+
+  const first = await service.dispatch_execute({ manifest: singleManifest });
+  expect(first).toMatchObject({
+    executed: true,
+    status: "executed",
+    unitThreads: { report: "thread-live-1" },
+  });
+  expect(spawnThread).toHaveBeenCalledTimes(1);
+
+  // Advance clock 2 hours (> 15 min): live confirmed thread must NOT expire.
+  currentTime += 2 * 60 * 60 * 1000;
+  const replay = await service.dispatch_execute({ manifest: singleManifest });
+  expect(replay).toMatchObject({
+    executed: true,
+    status: "duplicate-dispatch",
+    duplicateDispatch: true,
+    unitThreads: { report: "thread-live-1" },
+  });
+  expect(spawnThread).toHaveBeenCalledTimes(1);
+
+  // If the confirmed thread dies, dispatch does NOT falsely return the dead thread; it spawns a replacement.
+  aliveThreads.delete("thread-live-1");
+  aliveThreads.add("thread-live-2");
+  spawnThread.mockResolvedValueOnce(JSON.stringify({ id: "thread-live-2" }));
+  const respawned = await service.dispatch_execute({ manifest: singleManifest });
+  expect(respawned).toMatchObject({
+    executed: true,
+    status: "executed",
+    duplicateDispatch: false,
+    unitThreads: { report: "thread-live-2" },
+  });
+  expect(spawnThread).toHaveBeenCalledTimes(2);
+
+  // Uncertain record blocks within 15 min and expires after 15 min.
+  const uncertainManifest = {
+    ...dispatchManifest,
+    taskKey: "EX-99",
+    projectId: "project-demo",
+    units: [{ id: "uncertain-u", title: "Uncertain", ownedPaths: ["src/u.ts"], prompt: "Do work" }],
+  };
+  const uncertainSpawn = vi.fn<(_argv: string[]) => Promise<string>>()
+    .mockResolvedValueOnce("not-valid-json")
+    .mockResolvedValueOnce(JSON.stringify({ id: "thread-recovered" }));
+  const uncertainSvc = createHarnessService({ store: createHarnessStore(memoryKv()), spawnThread: uncertainSpawn, now });
+  const failed = await uncertainSvc.dispatch_execute({ manifest: uncertainManifest });
+  expect(failed).toMatchObject({ executed: false, failures: [{ unitId: "uncertain-u", code: "untracked-spawn" }] });
+  expect(uncertainSpawn).toHaveBeenCalledTimes(1);
+
+  currentTime += 10 * 60 * 1000; // 10 min < 15 min: still blocked
+  const withinWindow = await uncertainSvc.dispatch_execute({ manifest: uncertainManifest });
+  expect(withinWindow).toMatchObject({ executed: false, failures: [{ unitId: "uncertain-u", code: "untracked-spawn" }] });
+  expect(uncertainSpawn).toHaveBeenCalledTimes(1);
+
+  currentTime += 6 * 60 * 1000; // 16 min > 15 min: uncertain record expired -> retry allowed
+  const recovered = await uncertainSvc.dispatch_execute({ manifest: uncertainManifest });
+  expect(recovered).toMatchObject({
+    executed: true,
+    status: "executed",
+    unitThreads: { "uncertain-u": "thread-recovered" },
+  });
+  expect(uncertainSpawn).toHaveBeenCalledTimes(2);
+});
+
+it("resumes partial spawns by unitId across provider change and reversed unit order, and re-dispatches when promptFile content changes", async () => {
+  const dir = await mkdtemp(join(tmpdir(), "bb-harness-idemp-"));
+  const promptFile = join(dir, "unit-prompt.md");
+  try {
+    await writeFile(promptFile, "Original prompt content v1\n", "utf8");
+    const store = createHarnessStore(memoryKv());
+    const spawnedProviders: Array<{ unit: string; provider: string }> = [];
+    let failSecond = true;
+    const spawnThread = vi.fn(async (argv: string[]) => {
+      const title = argv[argv.indexOf("--title") + 1] ?? "";
+      const provider = argv[argv.indexOf("--provider") + 1] ?? "";
+      if (title.includes("format:") && failSecond) {
+        failSecond = false;
+        throw new Error("Transient provider failure");
+      }
+      const unit = title.includes("report:") ? "report" : "format";
+      spawnedProviders.push({ unit, provider });
+      return JSON.stringify({ id: `thread-${unit}-${spawnedProviders.length}` });
+    });
+    const service = createHarnessService({ store, spawnThread });
+
+    // 1) Initial partial spawn: report succeeds, format fails.
+    const manifestV1 = {
+      taskKey: "EX-70",
+      projectId: "project-demo",
+      request: "Implement report and format",
+      units: [
+        { id: "report", title: "Report", ownedPaths: ["src/report.ts"], promptFile },
+        { id: "format", title: "Format", ownedPaths: ["src/format.ts"], prompt: "Format output" },
+      ],
+    };
+    const partial = await service.dispatch_execute({ manifest: manifestV1 });
+    expect(partial).toMatchObject({
+      executed: true,
+      status: "partial",
+      spawned: [{ unitId: "report", threadId: "thread-report-1" }],
+      unitThreads: { report: "thread-report-1" },
+      failures: [{ unitId: "format" }],
+    });
+    const initialProvider = spawnedProviders[0].provider;
+
+    // 2) Retry with DIFFERENT provider AND REVERSED unit order!
+    const reversedWithOtherProvider = {
+      ...manifestV1,
+      excludeProviders: [initialProvider],
+      units: [manifestV1.units[1], manifestV1.units[0]],
+    };
+    const resumed = await service.dispatch_execute({ manifest: reversedWithOtherProvider });
+    expect(resumed).toMatchObject({
+      executed: true,
+      status: "executed",
+      idempotencyKey: partial.idempotencyKey,
+      unitThreads: { report: "thread-report-1", format: "thread-format-2" },
+    });
+    // Only format was spawned on retry, with the switched provider, and associated by unitId (not index).
+    expect(spawnedProviders).toHaveLength(2);
+    expect(spawnedProviders[1].unit).toBe("format");
+    expect(spawnedProviders[1].provider).not.toBe(initialProvider);
+    expect(resumed.spawned).toEqual([
+      { unitId: "format", threadId: "thread-format-2" },
+      { unitId: "report", threadId: "thread-report-1" },
+    ]);
+
+    // 3) Replay after completion returns duplicate-dispatch.
+    const dup = await service.dispatch_execute({ manifest: manifestV1 });
+    expect(dup).toMatchObject({
+      status: "duplicate-dispatch",
+      duplicateDispatch: true,
+      unitThreads: { report: "thread-report-1", format: "thread-format-2" },
+    });
+    expect(spawnThread).toHaveBeenCalledTimes(3); // 1 ok + 1 fail + 1 resumed
+
+    // 4) Modifying the bytes inside the SAME promptFile path changes idempotencyKey and dispatches anew.
+    await writeFile(promptFile, "Updated prompt content v2\n", "utf8");
+    const updated = await service.dispatch_execute({ manifest: manifestV1 });
+    expect(updated).toMatchObject({
+      executed: true,
+      status: "executed",
+      duplicateDispatch: false,
+    });
+    expect(updated.idempotencyKey).not.toBe(partial.idempotencyKey);
+    expect(spawnThread).toHaveBeenCalledTimes(5);
+
+    // Symlink promptFile targeting a sensitive file must be rejected.
+    const envTarget = join(dir, ".env");
+    const envLink = join(dir, "innocent-prompt.md");
+    await writeFile(envTarget, "SECRET=1\n", "utf8");
+    await symlink(envTarget, envLink);
+    await expect(service.dispatch_execute({
+      manifest: {
+        ...manifestV1,
+        units: [{ id: "report", title: "Report", ownedPaths: ["src/report.ts"], promptFile: envLink }],
+      },
+    })).rejects.toThrow(/sensitive/i);
+  } finally {
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
+it("enforces bidirectional round budget cap 4 across graph and native paths while preserving maxReworkRounds=3", async () => {
+  const commentsByTask = new Map<string, Array<{ body: string }>>([
+    ["TASK-CROSS", [
+      { body: `${ROUND_MARKER}${JSON.stringify({ service: "project-demo", unitId: "u1", visitKey: "graph-v1", runId: "run-1", rerunGen: 0, phase: "executed", roundsUsed: 1 })}` },
+      { body: `${ROUND_MARKER}${JSON.stringify({ service: "project-demo", unitId: "u1", visitKey: "graph-v2", runId: "run-1", rerunGen: 0, phase: "executed", roundsUsed: 2 })}` },
+    ]],
+    ["TASK-NAT", []],
+  ]);
+  const taskRoundStore = {
+    async readComments(taskKey: string) {
+      return commentsByTask.get(taskKey) ?? null;
+    },
+    async addComment(taskKey: string, body: string) {
+      const list = commentsByTask.get(taskKey) ?? [];
+      list.push({ body });
+      commentsByTask.set(taskKey, list);
+    },
+  };
+
+  let spawnedCount = 0;
+  const spawnThread = vi.fn(async () => JSON.stringify({ id: `thread-cross-${++spawnedCount}` }));
+  const service = createHarnessService({
+    store: createHarnessStore(memoryKv()),
+    spawnThread,
+    tellThread: async () => {},
+    taskRoundStore,
+  });
+
+  // Default maxReworkRounds must stay 3 (1 initial + 3 reworks = 4 business visits).
+  expect((await service.watchdog_get(null)).config.maxReworkRounds).toBe(3);
+
+  // Direction 1: graph -> native (2 visits already used in graph for u1; native gets R3 and R4 only).
+  const crossManifest = (unitId: string, prompt: string, operationKind: "new-wave" | "rework" = "rework") => ({
+    taskKey: "TASK-CROSS",
+    projectId: "project-demo",
+    request: "Continue work from graph",
+    operationKind,
+    units: [{ id: unitId, title: `Unit ${unitId}`, ownedPaths: [`src/${unitId}.ts`], prompt }],
+  });
+
+  // Dry-run prepare must consume 0 visits on the Task.
+  expect(await service.dispatch_prepare({ manifest: crossManifest("u1", "Dry run check") })).toMatchObject({ ready: true });
+  expect(commentsByTask.get("TASK-CROSS")).toHaveLength(2);
+
+  // Native visit R3 (3/4) and R4 (4/4) succeed and persist onda-rounds-v1 comments.
+  expect(await service.dispatch_execute({ manifest: crossManifest("u1", "Fix R3") })).toMatchObject({ executed: true, status: "executed" });
+  expect(await service.dispatch_execute({ manifest: crossManifest("u1", "Fix R4") })).toMatchObject({ executed: true, status: "executed" });
+
+  // 5th total visit (both rework and new-wave) for u1 is blocked by rework-churn!
+  expect(await service.dispatch_execute({ manifest: crossManifest("u1", "Fix R5") })).toMatchObject({
+    executed: false,
+    status: "blocked",
+    prepared: { ready: false, blockedBy: "rework-churn" },
+  });
+  expect(await service.dispatch_execute({ manifest: crossManifest("u1", "Restart R5", "new-wave") })).toMatchObject({
+    executed: false,
+    status: "blocked",
+    prepared: { ready: false, blockedBy: "rework-churn" },
+  });
+
+  // Independent unit u2 on the same Task and service still has its own budget.
+  expect(await service.dispatch_execute({ manifest: crossManifest("u2", "Start u2", "new-wave") })).toMatchObject({
+    executed: true,
+    status: "executed",
+  });
+
+  // Owner-approved rework override remains intact even when blocked by cross-path budget.
+  const card = (await service.attention_list(null)).items.find(({ kind, status, taskKey }) =>
+    kind === "decision" && status === "open" && taskKey === "TASK-CROSS");
+  expect(card).toBeDefined();
+  await service.attention_resolve({ id: card!.id, status: "resolved", selectedOption: "c" });
+  expect(await service.dispatch_execute({
+    manifest: {
+      ...crossManifest("u1", "Fix R5"),
+      approvalId: card!.id,
+      overrideReworkLimit: "Owner authorized one final check",
+    },
+  })).toMatchObject({
+    executed: true,
+    prepared: { ready: true, reworkDecision: { action: "overridden" } },
+  });
+
+  // Direction 2: native -> graph/cycle (2 native visits written idempotently, readable by lancar-fq/onda/ciclo-artefacto).
+  const natManifest = (prompt: string, operationKind: "new-wave" | "rework") => ({
+    taskKey: "TASK-NAT",
+    projectId: "project-demo",
+    request: "Build artifact natively",
+    operationKind,
+    units: [{ id: "u-art", title: "Artifact", kind: "artifact" as const, prompt }],
+  });
+  expect(await service.dispatch_execute({ manifest: natManifest("Native visit 1", "new-wave") })).toMatchObject({ executed: true });
+  expect(await service.dispatch_execute({ manifest: natManifest("Native visit 2", "rework") })).toMatchObject({ executed: true });
+  // Replay of visit 2 must NOT duplicate the Task round comment.
+  expect(await service.dispatch_execute({ manifest: natManifest("Native visit 2", "rework") })).toMatchObject({
+    status: "duplicate-dispatch",
+  });
+
+  const persisted = (commentsByTask.get("TASK-NAT") ?? [])
+    .filter(({ body }) => body.startsWith(ROUND_MARKER))
+    .map(({ body }) => JSON.parse(body.slice(ROUND_MARKER.length)));
+  expect(persisted).toHaveLength(2);
+  expect(persisted.map(({ service: svc, unitId, phase, roundsUsed }) => ({ svc, unitId, phase, roundsUsed }))).toEqual([
+    { svc: "project-demo", unitId: "u-art", phase: "executed", roundsUsed: 1 },
+    { svc: "project-demo", unitId: "u-art", phase: "executed", roundsUsed: 2 },
+  ]);
+  for (const record of persisted) {
+    expect(record.visitKey).toMatch(/^native:[a-f0-9]{64}:u-art$/);
+    expect(record.runId).toBeUndefined();
+    expect(record.rerunGen).toBeUndefined();
+    expect(record.roundsUsed).toBeLessThanOrEqual(4);
+  }
+
+  // Manifest-supplied priorRoundsUsed also caps total visits at 4 even without a Task store.
+  const noTaskSvc = createHarnessService({ store: createHarnessStore(memoryKv()), spawnThread });
+  expect(await noTaskSvc.dispatch_execute({
+    manifest: { ...crossManifest("u-cap", "Blocked at 4", "new-wave"), priorRoundsUsed: { "u-cap": 4 } },
+  })).toMatchObject({ executed: false, prepared: { ready: false, blockedBy: "rework-churn" } });
+});
+
+it("reads and appends Task round comments via bb tasks CLI without a shell", async () => {
+  const exec = vi.mocked(execFile).mockClear();
+  const roundStore = createBbTaskRoundStore();
+  expect(await roundStore.readComments("-unsafe")).toBeNull();
+  expect(exec).not.toHaveBeenCalled();
+
+  exec.mockImplementationOnce((_bin, argv, options, callback) => {
+    expect(argv).toEqual(["tasks", "show", "EX-55", "--json"]);
+    expect(options).toEqual({ timeout: 10_000 });
+    callback?.(null, JSON.stringify({ task: { key: "EX-55" }, comments: [{ body: `${ROUND_MARKER}{}` }] }), "");
+    return {} as ReturnType<typeof execFile>;
+  });
+  expect(await roundStore.readComments("EX-55")).toEqual([{ body: `${ROUND_MARKER}{}` }]);
+
+  exec.mockImplementationOnce((_bin, argv, options, callback) => {
+    expect(argv).toEqual(["tasks", "comment", "EX-55", "--body", "hello", "--json"]);
+    expect(options).toEqual({ timeout: 10_000 });
+    callback?.(null, JSON.stringify({ ok: true }), "");
+    return {} as ReturnType<typeof execFile>;
+  });
+  await roundStore.addComment("EX-55", "hello");
+});
+
+it("records one idempotent T18-compatible native harvest receipt when notified twice before the first bundle", async () => {
+  const dir = await mkdtemp(join(tmpdir(), "bb-harness-harvest-"));
+  try {
+    const store = createHarnessStore(memoryKv());
+    const spawnThread = vi.fn(async () => JSON.stringify({ id: "thread-never" }));
+    const service = createHarnessService({ store, spawnThread });
+    const run = (...args: string[]) => runHarnessCli(args, { service, cwd: dir });
+
+    // Missing required flags must fail cleanly.
+    expect(await run("dispatch", "harvest", "--task", "EX-404")).toMatchObject({
+      exitCode: 1, stderr: expect.stringContaining("--replay-key"),
+    });
+    expect(await run("dispatch", "harvest", "--replay-key", "evt-1")).toMatchObject({
+      exitCode: 1, stderr: expect.stringContaining("--task"),
+    });
+
+    // Two notifications for the same pre-bundle native failure (even concurrently) yield ONE receipt.
+    const args = [
+      "dispatch", "harvest", "--task", "EX-404", "--replay-key", "evt-prebundle-1",
+      "--status", "failed", "--reason", "Native failure before first bundle", "--out-dir", dir, "--json",
+    ];
+    const [firstCli, secondCli] = await Promise.all([run(...args), run(...args)]);
+    expect(firstCli.exitCode).toBe(0);
+    expect(secondCli.exitCode).toBe(0);
+    expect(spawnThread).not.toHaveBeenCalled();
+
+    const first = JSON.parse(firstCli.stdout!);
+    const second = JSON.parse(secondCli.stdout!);
+    expect(first.deduplicated).toBe(false);
+    expect(second.deduplicated).toBe(true);
+    expect(second.receipt).toEqual(first.receipt);
+    expect(first.receipt).toMatchObject({
+      version: 2,
+      via: "nativa",
+      execId: "evt-prebundle-1",
+      taskKey: "EX-404",
+      replayKey: "evt-prebundle-1",
+      status: "failed",
+      preBundle: true,
+      receiptId: null,
+      unitThreads: {},
+      reason: "Native failure before first bundle",
+    });
+
+    // Verify exact T18 (medir-convergencia.mjs) readability contract on the persisted file.
+    const files = (await readdir(dir)).filter((name) => name.endsWith(".json"));
+    expect(files).toHaveLength(1);
+    const onDisk = JSON.parse(await readFile(join(dir, files[0]), "utf8"));
+    expect(onDisk).toEqual(first.receipt);
+    expect(onDisk.via).toBe("nativa");
+    expect(typeof onDisk.execId).toBe("string");
+    expect(onDisk.execId.length).toBeGreaterThan(0);
+    expect(onDisk.cursor.digest).toMatch(/^[a-f0-9]{64}$/);
+    expect(Number.isInteger(onDisk.cursor.total)).toBe(true);
+    expect(Number.isInteger(onDisk.cursor.next)).toBe(true);
+    expect(onDisk.cursor.total).toBeGreaterThanOrEqual(1);
+    expect(onDisk.cursor.next).toBeGreaterThanOrEqual(onDisk.cursor.total);
+
+    // Store also contains exactly one receipt for this replay-key.
+    expect(await store.getDispatchHarvests()).toHaveLength(1);
+
+    // Text mode replay reports deduplicated cleanly.
+    const textReplay = await run("dispatch", "harvest", "--task", "EX-404", "--replay-key", "evt-prebundle-1", "--out-dir", dir);
+    expect(textReplay).toMatchObject({ exitCode: 0, stdout: expect.stringContaining("deduplicated") });
+
+    // A distinct replay-key writes a distinct second receipt.
+    const other = await run("dispatch", "harvest", "--task", "EX-404", "--replay-key", "evt-prebundle-2", "--out-dir", dir, "--json");
+    expect(other.exitCode).toBe(0);
+    expect(JSON.parse(other.stdout!).deduplicated).toBe(false);
+    expect(await store.getDispatchHarvests()).toHaveLength(2);
+    expect((await readdir(dir)).filter((name) => name.endsWith(".json"))).toHaveLength(2);
   } finally {
     await rm(dir, { recursive: true, force: true });
   }
