@@ -75,12 +75,46 @@ export const DispatchIdempotencyRecordSchema = z.object({
   coordinatorThreadId: SafeThreadIdSchema.nullable().default(null),
   coordinatorStatus: DispatchIdempotencyUnitStatusSchema.default("pending"),
   coordinatorUpdatedAt: z.iso.datetime().nullable().default(null),
+  admittedPriorVisits: z.record(z.string(), z.number().int().min(0).max(20)).optional(),
   units: z.record(z.string(), DispatchIdempotencyUnitSchema),
   createdAt: z.iso.datetime(),
   updatedAt: z.iso.datetime(),
 });
 export type DispatchIdempotencyUnit = z.infer<typeof DispatchIdempotencyUnitSchema>;
 export type DispatchIdempotencyRecord = z.infer<typeof DispatchIdempotencyRecordSchema>;
+
+export const PendingTaskVisitSchema = z.object({
+  visitKey: z.string().min(1),
+  taskKey: z.string().trim().min(1).max(40),
+  service: z.string().min(1),
+  unitId: z.string().min(1),
+  roundsUsed: z.number().int().min(1).max(20),
+  maxBusinessVisits: z.number().int().min(1).max(20),
+  createdAt: z.iso.datetime(),
+});
+export type PendingTaskVisit = z.infer<typeof PendingTaskVisitSchema>;
+
+const IDEMPOTENCY_KEY_HEX = /^[a-f0-9]{64}$/;
+const idempotencyKeySlot = (key: string) => `harness:dispatch:idempotency:key:${key}`;
+const idempotencyReceiptSlot = (receiptId: string) => `harness:dispatch:idempotency:receipt:${receiptId}`;
+const harvestKeySlot = (harvestId: string) => `harness:dispatch:harvest:key:${harvestId}`;
+const pendingVisitsSlot = (taskKey: string) => `harness:dispatch:pending-visits:${taskKey.trim().toLowerCase()}`;
+
+function idempotencyPriority(value: unknown): number {
+  if (value === null || typeof value !== "object") return 0;
+  const record = value as Partial<DispatchIdempotencyRecord>;
+  if (record.coordinatorStatus === "uncertain" || (record.coordinatorStatus === "confirmed" && Boolean(record.coordinatorThreadId))) {
+    return 1;
+  }
+  if (record.units && typeof record.units === "object") {
+    for (const unit of Object.values(record.units)) {
+      if (unit && (unit.status === "uncertain" || (unit.status === "confirmed" && Boolean(unit.threadId)))) {
+        return 1;
+      }
+    }
+  }
+  return 0;
+}
 
 export const NativeHarvestStatusSchema = z.enum(["failed", "stopped", "done", "terminal", "cancelled"]);
 export const NativeHarvestCursorSchema = z.object({
@@ -184,16 +218,77 @@ export function createHarnessStore(kv: KvLike, onChanged?: (topic: string) => vo
       return write("harness:dispatch:receipts", "dispatch", history(receipts, DispatchReceiptSchema, 100));
     },
     async getDispatchIdempotencyRecords() {
-      return history(await kv.get("harness:dispatch:idempotency"), DispatchIdempotencyRecordSchema, HISTORY_LIMIT);
+      return history(await kv.get("harness:dispatch:idempotency"), DispatchIdempotencyRecordSchema, HISTORY_LIMIT, idempotencyPriority);
     },
-    setDispatchIdempotencyRecords(records: DispatchIdempotencyRecord[]) {
-      return write("harness:dispatch:idempotency", "dispatch", history(records, DispatchIdempotencyRecordSchema, HISTORY_LIMIT));
+    async getDispatchIdempotencyRecord(idempotencyKey: string): Promise<DispatchIdempotencyRecord | undefined> {
+      if (IDEMPOTENCY_KEY_HEX.test(idempotencyKey)) {
+        const direct = DispatchIdempotencyRecordSchema.safeParse(await kv.get(idempotencyKeySlot(idempotencyKey)));
+        if (direct.success) return direct.data;
+      }
+      const list = history(await kv.get("harness:dispatch:idempotency"), DispatchIdempotencyRecordSchema, HISTORY_LIMIT, idempotencyPriority);
+      return list.find((entry) => entry.idempotencyKey === idempotencyKey);
+    },
+    async getDispatchIdempotencyRecordByReceiptId(receiptId: string): Promise<DispatchIdempotencyRecord | undefined> {
+      if (receiptId.trim()) {
+        const mappedKey = await kv.get<string>(idempotencyReceiptSlot(receiptId));
+        if (typeof mappedKey === "string" && IDEMPOTENCY_KEY_HEX.test(mappedKey)) {
+          const direct = DispatchIdempotencyRecordSchema.safeParse(await kv.get(idempotencyKeySlot(mappedKey)));
+          if (direct.success) return direct.data;
+        }
+      }
+      const list = history(await kv.get("harness:dispatch:idempotency"), DispatchIdempotencyRecordSchema, HISTORY_LIMIT, idempotencyPriority);
+      return list.find((entry) => entry.receiptId === receiptId);
+    },
+    async upsertDispatchIdempotencyRecord(record: DispatchIdempotencyRecord) {
+      const validated = DispatchIdempotencyRecordSchema.parse(record);
+      await kv.set(idempotencyKeySlot(validated.idempotencyKey), validated);
+      await kv.set(idempotencyReceiptSlot(validated.receiptId), validated.idempotencyKey);
+      const current = history(await kv.get("harness:dispatch:idempotency"), DispatchIdempotencyRecordSchema, HISTORY_LIMIT, idempotencyPriority)
+        .filter(({ idempotencyKey }) => idempotencyKey !== validated.idempotencyKey);
+      await write("harness:dispatch:idempotency", "dispatch", history([...current, validated], DispatchIdempotencyRecordSchema, HISTORY_LIMIT, idempotencyPriority));
+      return validated;
+    },
+    async setDispatchIdempotencyRecords(records: DispatchIdempotencyRecord[]) {
+      const validRecords: DispatchIdempotencyRecord[] = [];
+      for (const entry of records) {
+        const parsed = DispatchIdempotencyRecordSchema.safeParse(entry);
+        if (!parsed.success) continue;
+        validRecords.push(parsed.data);
+        await kv.set(idempotencyKeySlot(parsed.data.idempotencyKey), parsed.data);
+        await kv.set(idempotencyReceiptSlot(parsed.data.receiptId), parsed.data.idempotencyKey);
+      }
+      return write("harness:dispatch:idempotency", "dispatch", history(validRecords, DispatchIdempotencyRecordSchema, HISTORY_LIMIT, idempotencyPriority));
     },
     async getDispatchHarvests() {
       return history(await kv.get("harness:dispatch:harvests"), NativeHarvestReceiptSchema, HISTORY_LIMIT);
     },
-    setDispatchHarvests(harvests: NativeHarvestReceipt[]) {
-      return write("harness:dispatch:harvests", "dispatch", history(harvests, NativeHarvestReceiptSchema, HISTORY_LIMIT));
+    async getDispatchHarvest(harvestId: string): Promise<NativeHarvestReceipt | undefined> {
+      if (harvestId.trim()) {
+        const direct = NativeHarvestReceiptSchema.safeParse(await kv.get(harvestKeySlot(harvestId)));
+        if (direct.success) return direct.data;
+      }
+      const list = history(await kv.get("harness:dispatch:harvests"), NativeHarvestReceiptSchema, HISTORY_LIMIT);
+      return list.find((entry) => entry.harvestId === harvestId);
+    },
+    async setDispatchHarvests(harvests: NativeHarvestReceipt[]) {
+      const valid: NativeHarvestReceipt[] = [];
+      for (const entry of harvests) {
+        const parsed = NativeHarvestReceiptSchema.safeParse(entry);
+        if (!parsed.success) continue;
+        valid.push(parsed.data);
+        await kv.set(harvestKeySlot(parsed.data.harvestId), parsed.data);
+      }
+      return write("harness:dispatch:harvests", "dispatch", history(valid, NativeHarvestReceiptSchema, HISTORY_LIMIT));
+    },
+    async getPendingTaskVisits(taskKey: string): Promise<PendingTaskVisit[]> {
+      if (!taskKey.trim()) return [];
+      return history(await kv.get(pendingVisitsSlot(taskKey)), PendingTaskVisitSchema, HISTORY_LIMIT);
+    },
+    async setPendingTaskVisits(taskKey: string, visits: PendingTaskVisit[]): Promise<PendingTaskVisit[]> {
+      if (!taskKey.trim()) return [];
+      const bounded = history(visits, PendingTaskVisitSchema, HISTORY_LIMIT);
+      await kv.set(pendingVisitsSlot(taskKey), bounded);
+      return bounded;
     },
     async isReworkApprovalConsumed(id: string) {
       return (await kv.get(`harness:dispatch:consumed-approval:${id}`)) === true;

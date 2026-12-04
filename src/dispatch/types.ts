@@ -34,6 +34,7 @@ export const DispatchTriageRecordSchema = triageRecordSchema;
 export const DispatchBlockedReasonSchema = z.enum([
   "context-budget",
   "rework-churn",
+  "budget-unavailable",
   "triage-approval",
   "missing-task-key",
   "invalid-owned-paths",

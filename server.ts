@@ -22,8 +22,8 @@ import {
 } from "./src/attention";
 import {
   assignWave, catalogModelSchema, DEFAULT_MODELS, DEFAULT_ROLE_GUIDE, DEFAULT_TEAM_TEMPLATES,
-  getEffectiveRolePolicy, localeSchema, matchesExcludedProvider, mergeDynamicModels, parsePlanContract, planContractSchema,
-  selectCoordinatorFallback,
+  getEffectiveRolePolicy, localeSchema, matchesExcludedProvider, mergeDynamicModels, normalizeExcludedProviders,
+  parsePlanContract, planContractSchema, selectCoordinatorFallback,
   profileIdSchema, resolveTeamTemplates, roleGuideEntrySchema, summarizeTriageTelemetry, teamTemplateSchema,
   triageRecordSchema, triageRequest, triageVariantSchema, validatePlanContract,
   taskAssignmentSchema, tierSchema, validationResultSchema, waveAssignmentResultSchema,
@@ -36,7 +36,7 @@ import {
 import {
   createHarnessStore, HARNESS_CHANGED_CHANNEL, KV_VALUE_LIMIT, NativeHarvestReceiptSchema, NativeHarvestStatusSchema,
   overrideRoleSchema, roleOverridesSchema,
-  type DispatchIdempotencyRecord, type HarnessTeam, type NativeHarvestReceipt,
+  type DispatchIdempotencyRecord, type HarnessTeam, type NativeHarvestReceipt, type PendingTaskVisit,
 } from "./src/server/storage";
 
 import {
@@ -52,9 +52,10 @@ import {
 } from "./src/auditor";
 
 import {
-  computeDispatchIdempotencyKey, DispatchBlockedReasonSchema, DispatchManifestSchema, DispatchModeSchema,
-  DispatchUnitKindSchema, DispatchTriageRecordSchema, DispatchWorkspaceModeSchema, prepareDispatch,
-  type DispatchManifest, type PrepareDispatchReady,
+  computeDispatchIdempotencyKey, computeDispatchReceiptHash, DispatchBlockedReasonSchema, DispatchManifestSchema,
+  DispatchModeSchema, DispatchUnitKindSchema, DispatchTriageRecordSchema, DispatchWorkspaceModeSchema, prepareDispatch,
+  resolveUnitWorkspace,
+  type DispatchManifest, type DispatchReceiptPayload, type PrepareDispatchReady,
 } from "./src/dispatch";
 
 const integrationSchema = z.object({
@@ -156,6 +157,10 @@ const watchdogState = z.object({ config: WatchdogConfigSchema, summary: watchdog
 const dispatchInput = contextMetrics.extend({
   threadId: ReplyThreadIdSchema.min(1).optional(),
   manifest: DispatchManifestSchema,
+  cwd: z.string().min(1).max(512)
+    .refine((path) => isAbsolute(path) && !/[\x00-\x1f\x7f]/.test(path),
+      "cwd must be an absolute path without control characters.")
+    .optional(),
   pluginDir: z.string().min(1).max(512)
     .refine((path) => isAbsolute(path) && !/[\x00-\x1f\x7f]/.test(path),
       "pluginDir must be an absolute path without control characters.")
@@ -702,11 +707,49 @@ function reworkChurnKey(taskKey: string | null, decision: z.infer<typeof ReworkB
   return `rework-churn:${taskKey ?? "untracked"}:${decision.exceededUnits.map(({ unitId }) => unitId).join(",")}`;
 }
 
-function spawnBbThread(argv: string[]): Promise<string> {
+export class SpawnUncertainError extends Error {
+  readonly uncertain = true;
+  readonly code = "ETIMEDOUT";
+  constructor(message = "BB thread spawn timed out.") {
+    super(message);
+    this.name = "SpawnUncertainError";
+  }
+}
+
+const PRE_SEND_ERRNO_CODES = new Set(["ENOENT", "EACCES", "EPERM", "EINVAL", "ENOTDIR", "EISDIR"]);
+const UNCERTAIN_ERRNO_CODES = new Set(["ETIMEDOUT", "ECONNRESET", "ESOCKETTIMEDOUT", "ABORT_ERR", "ERR_TIMEOUT"]);
+const UNCERTAIN_MESSAGE_PATTERN = /\b(timed?\s*out|timeout|ETIMEDOUT|ECONNRESET|ESOCKETTIMEDOUT|socket hang up|504|gateway timeout|unknown outcome|uncertain)\b/i;
+
+function isUncertainSpawnError(error: unknown): boolean {
+  if (error instanceof SpawnUncertainError) return true;
+  if (error !== null && typeof error === "object") {
+    const rec = error as { uncertain?: unknown; killed?: unknown; signal?: unknown; code?: unknown; name?: unknown };
+    if (typeof rec.code === "string" && PRE_SEND_ERRNO_CODES.has(rec.code)) return false;
+    if (rec.uncertain === true || rec.killed === true) return true;
+    if (typeof rec.signal === "string" && rec.signal.length > 0) return true;
+    if (typeof rec.code === "string" && UNCERTAIN_ERRNO_CODES.has(rec.code)) return true;
+    if (rec.name === "TimeoutError" || rec.name === "AbortError") return true;
+  }
+  if (error instanceof Error && UNCERTAIN_MESSAGE_PATTERN.test(error.message)) return true;
+  return false;
+}
+
+export function spawnBbThread(argv: string[]): Promise<string> {
   return new Promise((resolveOutput, reject) => {
-    execFile(resolveBbCli(), argv, { timeout: 30_000 }, (error, stdout) => {
-      if (error) reject(new Error("BB thread spawn failed."));
-      else resolveOutput(stdout);
+    execFile(resolveBbCli(), argv, { timeout: 30_000 }, (error, stdout, stderr) => {
+      if (error) {
+        const err = error as NodeJS.ErrnoException & { killed?: boolean; signal?: NodeJS.Signals | null };
+        const preSend = typeof err.code === "string" && PRE_SEND_ERRNO_CODES.has(err.code);
+        const uncertain = !preSend && (
+          Boolean(err.killed) ||
+          Boolean(err.signal) ||
+          (typeof err.code === "string" && UNCERTAIN_ERRNO_CODES.has(err.code)) ||
+          (typeof stderr === "string" && UNCERTAIN_MESSAGE_PATTERN.test(stderr))
+        );
+        reject(uncertain ? new SpawnUncertainError("BB thread spawn timed out.") : new Error("BB thread spawn failed."));
+      } else {
+        resolveOutput(stdout);
+      }
     });
   });
 }
@@ -748,8 +791,15 @@ export function createBbTaskRoundStore(): TaskRoundStore {
             else resolveOutput(output);
           });
         });
-        const parsed = JSON.parse(stdout) as { comments?: Array<{ body?: string | null }> };
-        return Array.isArray(parsed.comments) ? parsed.comments : null;
+        const parsed = JSON.parse(stdout) as {
+          comments?: Array<{ body?: string | null }>;
+          task?: { comments?: Array<{ body?: string | null }> };
+        };
+        return Array.isArray(parsed.comments)
+          ? parsed.comments
+          : Array.isArray(parsed.task?.comments)
+            ? parsed.task.comments
+            : null;
       } catch {
         return null;
       }
@@ -806,6 +856,73 @@ function manifestPriorRoundsForUnit(
   return priorRoundsUsed[unitId] ?? 0;
 }
 
+type CombinedBudgetContext = {
+  receipts: readonly DispatchReceipt[];
+  idempRecords: readonly DispatchIdempotencyRecord[];
+  pendingVisits: readonly PendingTaskVisit[];
+  maxReworkRounds: number;
+  manifestProjectId: string | undefined;
+  unitProjectIds: ReadonlyMap<string, string>;
+  manifestPriorRoundsUsed: DispatchManifest["priorRoundsUsed"];
+  taskComments: readonly { body?: string | null }[] | null;
+  currentIdempotencyKey?: string;
+  admittedRecordPriorVisits?: Readonly<Record<string, number>>;
+};
+
+function computeCombinedUnitPriorVisits(
+  taskKey: string | null,
+  unitId: string,
+  unitCount: number,
+  {
+    idempRecords,
+    pendingVisits,
+    manifestProjectId,
+    unitProjectIds,
+    manifestPriorRoundsUsed,
+    taskComments,
+    currentIdempotencyKey,
+    admittedRecordPriorVisits,
+  }: Omit<CombinedBudgetContext, "receipts" | "maxReworkRounds">,
+): { totalPriorVisits: number; matchedReceiptIds: string[] } {
+  const normalizedTaskKey = taskKey?.trim().toLowerCase() ?? null;
+  const service = unitProjectIds.get(unitId) ?? manifestProjectId ?? "default";
+  const taskRecords = parseTaskRoundRecords(taskComments, service)
+    .filter((record) => record.unitId === unitId && (record.phase === undefined || record.phase === "executed"));
+  const recordedVisitKeys = new Set(taskRecords.map((record) => record.visitKey));
+  const taskRoundsUsed = taskRecords.reduce((max, record) => Math.max(max, record.roundsUsed), 0);
+  const declaredPrior = manifestPriorRoundsForUnit(manifestPriorRoundsUsed, unitId, unitCount);
+  const previouslyAdmitted = admittedRecordPriorVisits?.[unitId] ?? 0;
+
+  const unrecordedKeys = new Set<string>();
+  let pendingMaxRoundsUsed = 0;
+  for (const pending of pendingVisits) {
+    if (pending.service !== service || pending.unitId !== unitId) continue;
+    if (currentIdempotencyKey && pending.visitKey === `native:${currentIdempotencyKey}:${unitId}`) continue;
+    if (recordedVisitKeys.has(pending.visitKey)) continue;
+    unrecordedKeys.add(pending.visitKey);
+    pendingMaxRoundsUsed = Math.max(pendingMaxRoundsUsed, pending.roundsUsed);
+  }
+
+  const matchedReceiptIds: string[] = [];
+  for (const rec of idempRecords) {
+    if (rec.idempotencyKey === currentIdempotencyKey) continue;
+    if ((rec.taskKey?.trim().toLowerCase() ?? null) !== normalizedTaskKey) continue;
+    if (rec.operationKind !== "new-wave" && rec.operationKind !== "rework") continue;
+    const unitState = rec.units[unitId];
+    if (!unitState || unitState.status !== "confirmed" || !unitState.threadId) continue;
+    if ((unitState.projectId ?? rec.projectId ?? "default") !== service) continue;
+    const visitKey = `native:${rec.idempotencyKey}:${unitId}`;
+    if (!recordedVisitKeys.has(visitKey) && !unrecordedKeys.has(visitKey)) {
+      unrecordedKeys.add(visitKey);
+      matchedReceiptIds.push(rec.receiptId);
+    }
+  }
+
+  const externalBase = Math.max(taskRoundsUsed, declaredPrior, previouslyAdmitted);
+  const totalPriorVisits = Math.max(pendingMaxRoundsUsed, externalBase + unrecordedKeys.size);
+  return { totalPriorVisits, matchedReceiptIds };
+}
+
 function evaluateCombinedReworkBudget(
   args: {
     taskKey: string | null;
@@ -813,59 +930,22 @@ function evaluateCombinedReworkBudget(
     units: readonly { id: string; ownedPaths: readonly string[] }[];
     overrideReason?: string | null;
   },
-  {
-    receipts,
-    idempRecords,
-    maxReworkRounds,
-    manifestProjectId,
-    unitProjectIds,
-    manifestPriorRoundsUsed,
-    taskComments,
-    currentIdempotencyKey,
-  }: {
-    receipts: readonly DispatchReceipt[];
-    idempRecords: readonly DispatchIdempotencyRecord[];
-    maxReworkRounds: number;
-    manifestProjectId: string | undefined;
-    unitProjectIds: ReadonlyMap<string, string>;
-    manifestPriorRoundsUsed: DispatchManifest["priorRoundsUsed"];
-    taskComments: readonly { body?: string | null }[] | null;
-    currentIdempotencyKey?: string;
-  },
+  context: CombinedBudgetContext,
 ) {
+  const { receipts, maxReworkRounds } = context;
   const baseDecision = evaluateReworkBudget(args, receipts, maxReworkRounds);
   if (args.operationKind !== "new-wave" && args.operationKind !== "rework") return baseDecision;
 
   const maxBusinessVisits = maxReworkRounds + 1;
   const exceededByUnit = new Map(baseDecision.exceededUnits.map((entry) => [entry.unitId, entry]));
-  const normalizedTaskKey = args.taskKey?.trim().toLowerCase() ?? null;
 
   for (const unit of args.units) {
-    const service = unitProjectIds.get(unit.id) ?? manifestProjectId ?? "default";
-    const taskRecords = parseTaskRoundRecords(taskComments, service)
-      .filter((record) => record.unitId === unit.id && (record.phase === undefined || record.phase === "executed"));
-    const recordedVisitKeys = new Set(taskRecords.map((record) => record.visitKey));
-    const taskRoundsUsed = taskRecords.reduce((max, record) => Math.max(max, record.roundsUsed), 0);
-    const declaredPrior = manifestPriorRoundsForUnit(manifestPriorRoundsUsed, unit.id, args.units.length);
-    const externalBase = Math.max(taskRoundsUsed, declaredPrior);
-
-    const unrecordedKeys = new Set<string>();
-    const matchedReceiptIds: string[] = [];
-    for (const rec of idempRecords) {
-      if (rec.idempotencyKey === currentIdempotencyKey) continue;
-      if ((rec.taskKey?.trim().toLowerCase() ?? null) !== normalizedTaskKey) continue;
-      if (rec.operationKind !== "new-wave" && rec.operationKind !== "rework") continue;
-      const unitState = rec.units[unit.id];
-      if (!unitState || unitState.status !== "confirmed" || !unitState.threadId) continue;
-      if ((unitState.projectId ?? rec.projectId ?? "default") !== service) continue;
-      const visitKey = `native:${rec.idempotencyKey}:${unit.id}`;
-      if (!recordedVisitKeys.has(visitKey)) {
-        unrecordedKeys.add(visitKey);
-        matchedReceiptIds.push(rec.receiptId);
-      }
-    }
-
-    const totalPriorVisits = externalBase + unrecordedKeys.size;
+    const { totalPriorVisits, matchedReceiptIds } = computeCombinedUnitPriorVisits(
+      args.taskKey,
+      unit.id,
+      args.units.length,
+      context,
+    );
     if (totalPriorVisits >= maxBusinessVisits && !exceededByUnit.has(unit.id)) {
       exceededByUnit.set(unit.id, {
         unitId: unit.id,
@@ -910,19 +990,29 @@ function isSensitiveFilePath(path: string): boolean {
 
 async function loadPromptFileContents(
   manifest: Pick<DispatchManifest, "units">,
+  baseDir?: string,
 ): Promise<Record<string, Buffer>> {
   const contents: Record<string, Buffer> = {};
   for (const unit of manifest.units) {
     const file = unit.promptFile?.trim();
-    if (!file || Object.hasOwn(contents, file)) continue;
-    if (isSensitiveFilePath(file)) {
+    if (!file) continue;
+    if (Object.hasOwn(contents, file)) {
+      if (contents[file].toString("utf8").trim().length === 0 && !unit.prompt?.trim()) {
+        throw new Error(`promptFile is empty for unit ${unit.id}.`);
+      }
+      continue;
+    }
+    const candidate = isAbsolute(file) ? file : (baseDir ? resolve(baseDir, file) : resolve(file));
+    if (isSensitiveFilePath(file) || isSensitiveFilePath(candidate)) {
       throw new Error("Refusing to read a sensitive promptFile path.");
     }
     let resolvedTarget: string;
     try {
-      resolvedTarget = await realpath(file);
+      resolvedTarget = await realpath(candidate);
     } catch (error) {
-      if ((error as NodeJS.ErrnoException)?.code === "ENOENT") continue;
+      if ((error as NodeJS.ErrnoException)?.code === "ENOENT") {
+        throw new Error(`promptFile does not exist for unit ${unit.id}.`);
+      }
       throw error;
     }
     if (isSensitiveFilePath(resolvedTarget)) {
@@ -944,7 +1034,11 @@ async function loadPromptFileContents(
         size += bytesRead;
       }
       if (size > MAX_PLAN_SIZE) throw new Error(`promptFile must be at most ${MAX_PLAN_SIZE} bytes.`);
-      contents[file] = bytes.subarray(0, size);
+      const content = bytes.subarray(0, size);
+      if (content.toString("utf8").trim().length === 0 && !unit.prompt?.trim()) {
+        throw new Error(`promptFile is empty for unit ${unit.id}.`);
+      }
+      contents[file] = content;
     } finally {
       await handle.close();
     }
@@ -1347,9 +1441,231 @@ export function createHarnessService({
   const isoNow = () => new Date(now()).toISOString();
 
   async function saveIdempotencyRecord(record: DispatchIdempotencyRecord) {
-    const records = (await store.getDispatchIdempotencyRecords())
-      .filter(({ idempotencyKey }) => idempotencyKey !== record.idempotencyKey);
-    return store.setDispatchIdempotencyRecords([...records, record]);
+    return store.upsertDispatchIdempotencyRecord(record);
+  }
+
+  async function enqueuePendingTaskVisit(visit: PendingTaskVisit) {
+    await mutate(async () => {
+      const existing = await store.getPendingTaskVisits(visit.taskKey);
+      if (existing.some((entry) => entry.visitKey === visit.visitKey)) return;
+      await store.setPendingTaskVisits(visit.taskKey, [...existing, visit]);
+    });
+  }
+
+  async function syncPendingTaskVisits(
+    taskKey: string | null | undefined,
+    prefetchedComments?: Array<{ body?: string | null }> | null,
+  ): Promise<{ synced: number; remaining: number; comments: Array<{ body?: string | null }> | null }> {
+    if (!taskRoundStore || !taskKey) {
+      return { synced: 0, remaining: 0, comments: prefetchedComments ?? null };
+    }
+    const pendingVisits = await store.getPendingTaskVisits(taskKey);
+    const baseComments = prefetchedComments !== undefined
+      ? prefetchedComments
+      : await taskRoundStore.readComments(taskKey).catch(() => null);
+    if (pendingVisits.length === 0) {
+      return { synced: 0, remaining: 0, comments: baseComments };
+    }
+    if (!Array.isArray(baseComments)) {
+      return { synced: 0, remaining: pendingVisits.length, comments: null };
+    }
+    const liveComments = [...baseComments];
+    const remaining: PendingTaskVisit[] = [];
+    let synced = 0;
+    let failed = false;
+    for (const visit of pendingVisits) {
+      const existing = parseTaskRoundRecords(liveComments, visit.service)
+        .filter((record) => record.unitId === visit.unitId && (record.phase === undefined || record.phase === "executed"));
+      if (existing.some((record) => record.visitKey === visit.visitKey)) {
+        synced += 1;
+        continue;
+      }
+      if (failed) {
+        remaining.push(visit);
+        continue;
+      }
+      const currentMax = existing.reduce((max, record) => Math.max(max, record.roundsUsed), 0);
+      const effectiveRoundsUsed = Math.min(
+        visit.maxBusinessVisits,
+        Math.max(visit.roundsUsed, currentMax + 1),
+      );
+      const body = `${ROUND_MARKER}${JSON.stringify({
+        service: visit.service,
+        unitId: visit.unitId,
+        visitKey: visit.visitKey,
+        phase: "executed",
+        roundsUsed: effectiveRoundsUsed,
+      })}`;
+      try {
+        await taskRoundStore.addComment(taskKey, body);
+        liveComments.push({ body });
+        synced += 1;
+      } catch {
+        failed = true;
+        remaining.push(visit);
+      }
+    }
+    if (remaining.length !== pendingVisits.length) {
+      await mutate(() => store.setPendingTaskVisits(taskKey, remaining));
+    }
+    return { synced, remaining: remaining.length, comments: liveComments };
+  }
+
+  function receiptMatchesManifestStructure(receipt: DispatchReceipt, manifest: DispatchManifest): boolean {
+    const normalizedTask = manifest.taskKey?.trim().toLowerCase() ?? null;
+    if ((receipt.taskKey?.trim().toLowerCase() ?? null) !== normalizedTask) return false;
+    if (receipt.mode !== manifest.mode || receipt.operationKind !== manifest.operationKind) return false;
+    if (receipt.units.length !== manifest.units.length) return false;
+    const receiptUnits = new Map(receipt.units.map((unit) => [unit.id, unit]));
+    for (const unit of manifest.units) {
+      const candidate = receiptUnits.get(unit.id);
+      if (!candidate) return false;
+      if (candidate.kind !== unit.kind || candidate.title !== unit.title || candidate.tier !== unit.tier || candidate.domain !== unit.domain) {
+        return false;
+      }
+      if (candidate.requiresBlindReview !== (unit.kind === "code")) return false;
+      const expectedPaths = [...unit.ownedPaths].sort();
+      const candidatePaths = [...candidate.ownedPaths].sort();
+      if (expectedPaths.length !== candidatePaths.length || expectedPaths.some((p, i) => p !== candidatePaths[i])) {
+        return false;
+      }
+      const expectedWs = resolveUnitWorkspace(unit, manifest.baseBranch);
+      if (candidate.workspaceMode !== expectedWs.mode || candidate.workspaceTarget !== expectedWs.target) {
+        return false;
+      }
+    }
+    return true;
+  }
+
+  function reasoningForLegacyUnit(
+    tier: DispatchReceipt["units"][number]["tier"],
+    profile: DispatchReceipt["profile"],
+  ) {
+    if (tier === "T3") return profile === "quality" ? "xhigh" as const : "high" as const;
+    if (tier === "T2") return profile === "quality" ? "high" as const : "medium" as const;
+    return profile === "economy" ? "low" as const : "medium" as const;
+  }
+
+  function legacyReceiptMatchesCryptographically(
+    receipt: DispatchReceipt,
+    manifest: DispatchManifest,
+    promptFileContents: Readonly<Record<string, Buffer>>,
+    requestThreadId: string | undefined,
+  ): boolean {
+    const manifestUnitsById = new Map(manifest.units.map((unit) => [unit.id, unit]));
+    const projectIds = [...new Set([manifest.projectId ?? null, null])];
+    const parentThreadIds = [...new Set([requestThreadId ?? null, null])];
+    const coordinatorVariants: Array<NonNullable<DispatchManifest["coordinator"]> | undefined> = [undefined];
+    if (manifest.coordinator?.enabled) coordinatorVariants.push(manifest.coordinator);
+    if (receipt.coordinatorThreadId) {
+      coordinatorVariants.push({ enabled: true });
+      coordinatorVariants.push({ enabled: true, threadId: receipt.coordinatorThreadId });
+    }
+
+    const legacyPromptHashes = receipt.units.map((ru) => {
+      const mu = manifestUnitsById.get(ru.id)!;
+      return createHash("sha256").update(JSON.stringify([mu.prompt?.trim() ?? "", mu.promptFile?.trim() ?? ""])).digest("hex");
+    });
+    const contentPromptHashes = receipt.units.map((ru) => {
+      const mu = manifestUnitsById.get(ru.id)!;
+      const file = mu.promptFile?.trim() ?? "";
+      const bytes = file ? promptFileContents[file] : undefined;
+      const parts = bytes
+        ? [mu.prompt?.trim() ?? "", file, createHash("sha256").update(bytes).digest("hex")]
+        : [mu.prompt?.trim() ?? "", file];
+      return createHash("sha256").update(JSON.stringify(parts)).digest("hex");
+    });
+    const promptHashVariants = legacyPromptHashes.every((hash, i) => hash === contentPromptHashes[i])
+      ? [legacyPromptHashes]
+      : [legacyPromptHashes, contentPromptHashes];
+
+    for (const scopeProjectId of projectIds) {
+      const units: DispatchReceiptPayload["units"] = [];
+      let validModelIds = true;
+      for (const ru of receipt.units) {
+        const mu = manifestUnitsById.get(ru.id)!;
+        const slash = ru.authorModelId.indexOf("/");
+        if (slash <= 0 || slash >= ru.authorModelId.length - 1) {
+          validModelIds = false;
+          break;
+        }
+        const defaultProjectId = ru.workspaceMode === "personal-workspace" ? undefined : (scopeProjectId ?? undefined);
+        const unitProjectId = mu.projectId ?? defaultProjectId;
+        units.push({
+          id: ru.id,
+          title: ru.title,
+          kind: ru.kind,
+          tier: ru.tier,
+          domain: ru.domain,
+          ownedPaths: [...ru.ownedPaths],
+          verifyCmd: mu.verifyCmd,
+          workspaceMode: ru.workspaceMode,
+          workspaceTarget: ru.workspaceTarget,
+          ...(unitProjectId !== defaultProjectId ? { projectId: unitProjectId } : {}),
+          provider: ru.authorModelId.slice(0, slash),
+          model: ru.authorModelId.slice(slash + 1),
+          lab: ru.authorLab,
+          reasoningLevel: reasoningForLegacyUnit(ru.tier, receipt.profile),
+          requiresBlindReview: ru.requiresBlindReview,
+          skillNames: [...ru.injectedSkills],
+        });
+      }
+      if (!validModelIds) continue;
+      for (const parentThreadId of parentThreadIds) {
+        for (const coordinator of coordinatorVariants) {
+          for (const promptHashes of promptHashVariants) {
+            const candidateHash = computeDispatchReceiptHash({
+              mode: receipt.mode,
+              operationKind: receipt.operationKind,
+              taskKey: receipt.taskKey,
+              profile: receipt.profile,
+              excludedProviders: receipt.excludedProviders,
+              units,
+              executionScope: {
+                parentThreadId,
+                projectId: scopeProjectId,
+                ...(coordinator ? { coordinator } : {}),
+                promptHashes,
+              },
+            });
+            if (candidateHash === receipt.receiptHash) return true;
+          }
+        }
+      }
+    }
+    return false;
+  }
+
+  async function findMatchingLegacyReceipt(
+    manifest: DispatchManifest,
+    existingReceipts: readonly DispatchReceipt[],
+    promptFileContents: Readonly<Record<string, Buffer>>,
+    requestThreadId: string | undefined,
+  ): Promise<DispatchReceipt | undefined> {
+    for (let i = existingReceipts.length - 1; i >= 0; i--) {
+      const receipt = existingReceipts[i];
+      const hasSpawned = receipt.executed || receipt.coordinatorThreadId !== null ||
+        receipt.units.some((u) => u.spawnedThreadId !== null);
+      if (!hasSpawned) continue;
+      if (!receiptMatchesManifestStructure(receipt, manifest)) continue;
+      // Only reconcile genuine pre-upgrade receipts that have no idempotency record bound to them.
+      if (await store.getDispatchIdempotencyRecordByReceiptId(receipt.id)) continue;
+      // Do not treat an already-superseded rework/churn receipt as an active replay target.
+      if (receipt.units.some((u) => u.reviewVerdict === "REWORK" || u.reviewVerdict === "CHURN")) continue;
+      if (!legacyReceiptMatchesCryptographically(receipt, manifest, promptFileContents, requestThreadId)) continue;
+      let anyLive = false;
+      for (const unit of receipt.units) {
+        if (unit.spawnedThreadId && await checkThreadAlive(unit.spawnedThreadId, receipt)) {
+          anyLive = true;
+          break;
+        }
+      }
+      if (!anyLive && receipt.coordinatorThreadId && await checkThreadAlive(receipt.coordinatorThreadId, receipt)) {
+        anyLive = true;
+      }
+      if (anyLive) return receipt;
+    }
+    return undefined;
   }
 
   function isUncertainWithinWindow(updatedAt: string | null | undefined): boolean {
@@ -1371,6 +1687,9 @@ export function createHarnessService({
       resumeReceiptId,
       confirmedLiveByUnitId,
       liveCoordinatorThreadId,
+      deadCoordinatorThreadId,
+      admittedRecordPriorVisits,
+      prefetchedTaskComments,
       currentIdempotencyKey,
     }: {
       auditDryStreak?: boolean;
@@ -1378,21 +1697,29 @@ export function createHarnessService({
       resumeReceiptId?: string;
       confirmedLiveByUnitId?: ReadonlyMap<string, string>;
       liveCoordinatorThreadId?: string | null;
+      deadCoordinatorThreadId?: string | null;
+      admittedRecordPriorVisits?: Readonly<Record<string, number>>;
+      prefetchedTaskComments?: Array<{ body?: string | null }> | null;
       currentIdempotencyKey?: string;
     } = {},
   ) {
-    const { manifest, pluginDir: skillsDir, ...metrics } = dispatchInput.parse(input);
-    const resolvedPromptContents = promptFileContents ?? await loadPromptFileContents(manifest);
-    const taskComments = taskRoundStore && manifest.taskKey
-      ? await taskRoundStore.readComments(manifest.taskKey).catch(() => null)
-      : null;
+    const { manifest, pluginDir: skillsDir, cwd: requestCwd, ...metrics } = dispatchInput.parse(input);
+    const resolvedPromptContents = promptFileContents ?? await loadPromptFileContents(manifest, requestCwd);
+    const taskComments = prefetchedTaskComments !== undefined
+      ? prefetchedTaskComments
+      : (taskRoundStore && manifest.taskKey
+          ? await taskRoundStore.readComments(manifest.taskKey).catch(() => null)
+          : null);
     const unitProjectIds = new Map(
       manifest.units.flatMap((unit) => unit.projectId ? [[unit.id, unit.projectId] as const] : []),
     );
     const [{ assignmentModels: models, capacity, catalog, liveCodingModels }, team] = await Promise.all([runtime(), readTeamSynced()]);
     return mutate(async () => {
-      const [config, receipts, idempRecords] = await Promise.all([
-        store.getWatchdogConfig(), store.getDispatchReceipts(), store.getDispatchIdempotencyRecords(),
+      const [config, receipts, idempRecords, pendingVisits] = await Promise.all([
+        store.getWatchdogConfig(),
+        store.getDispatchReceipts(),
+        store.getDispatchIdempotencyRecords(),
+        manifest.taskKey ? store.getPendingTaskVisits(manifest.taskKey) : Promise.resolve([]),
       ]);
       const snapshot = await contextSnapshot(metrics, config, true);
       const evaluation = snapshot && evaluateContextBudget(snapshot, config, {
@@ -1421,17 +1748,53 @@ export function createHarnessService({
           },
         };
       }
-      const reworkCheckContext = {
-        receipts,
+      const needsSharedBudget = Boolean(
+        taskRoundStore &&
+        manifest.taskKey &&
+        (manifest.operationKind === "new-wave" || manifest.operationKind === "rework"),
+      );
+      const unitsToAdmit = manifest.units.filter((unit) => !confirmedLiveByUnitId?.has(unit.id));
+      const hasReliableAdmittedBudget = unitsToAdmit.length === 0 || (
+        admittedRecordPriorVisits !== undefined &&
+        unitsToAdmit.every((unit) => typeof admittedRecordPriorVisits[unit.id] === "number")
+      );
+      if (needsSharedBudget && taskComments === null && !hasReliableAdmittedBudget) {
+        const reason = "Shared task round budget could not be verified because Tasks is unavailable; retry once Tasks is reachable.";
+        return {
+          prepared: {
+            ready: false as const,
+            blockedBy: "budget-unavailable" as const,
+            reason,
+            contextDecision,
+            triage: null,
+            validation: null,
+            excludedProviders: normalizeExcludedProviders(manifest.excludeProviders),
+            warnings: [reason],
+          },
+          receipt: null,
+          overrideApprovalId: null,
+        };
+      }
+      const receiptsForBudget = resumeReceiptId
+        ? receipts.filter((entry) => entry.id !== resumeReceiptId)
+        : receipts;
+      const reworkCheckContext: CombinedBudgetContext = {
+        receipts: receiptsForBudget,
         idempRecords,
+        pendingVisits,
         maxReworkRounds: config.maxReworkRounds,
         manifestProjectId: manifest.projectId,
         unitProjectIds,
         manifestPriorRoundsUsed: manifest.priorRoundsUsed,
         taskComments,
         currentIdempotencyKey,
+        admittedRecordPriorVisits,
       };
-      const prepared = prepareDispatch(manifest, {
+      const effectiveManifest: DispatchManifest =
+        deadCoordinatorThreadId && manifest.coordinator?.threadId === deadCoordinatorThreadId
+          ? { ...manifest, coordinator: { ...manifest.coordinator, threadId: undefined } }
+          : manifest;
+      const prepared = prepareDispatch(effectiveManifest, {
         pluginDir: skillsDir ?? pluginDir, models, poolUsage: capacity.usageMap,
         roleOverrides: availableOverrides(team, models),
         promptFileContents: resolvedPromptContents,
@@ -1519,8 +1882,14 @@ export function createHarnessService({
         : prepared;
       const previous = receipts.find(({ id }) => id === finalPrepared.receiptId);
       const previousByUnitId = new Map((previous?.units ?? []).map((entry) => [entry.id, entry]));
-      const resolvedCoordinatorThreadId = liveCoordinatorThreadId ?? previous?.coordinatorThreadId ??
-        (manifest.coordinator?.enabled ? manifest.coordinator.threadId ?? null : null);
+      const explicitCoordinatorThreadId = manifest.coordinator?.enabled &&
+        manifest.coordinator.threadId &&
+        manifest.coordinator.threadId !== deadCoordinatorThreadId
+        ? manifest.coordinator.threadId
+        : null;
+      const resolvedCoordinatorThreadId = liveCoordinatorThreadId !== undefined
+        ? (liveCoordinatorThreadId ?? explicitCoordinatorThreadId)
+        : (previous?.coordinatorThreadId ?? explicitCoordinatorThreadId);
       const receipt: DispatchReceipt = {
         id: finalPrepared.receiptId, receiptHash: finalPrepared.receiptHash, createdAt: previous?.createdAt ?? timestamp,
         mode: finalPrepared.mode, operationKind: finalPrepared.operationKind, taskKey, profile: finalPrepared.profile,
@@ -1580,7 +1949,25 @@ export function createHarnessService({
           "--prompt", prompt, "--json", ...(metrics.threadId ? ["--parent-thread", metrics.threadId] : ["--parent-self"]),
         ] : null;
       }
-      return { prepared: finalPrepared, receipt, overrideApprovalId, coordinatorArgs, maxReworkRounds: config.maxReworkRounds };
+      const admittedPriorVisits: Record<string, number> = {};
+      if (manifest.operationKind === "new-wave" || manifest.operationKind === "rework") {
+        for (const unit of finalPrepared.units) {
+          admittedPriorVisits[unit.id] = computeCombinedUnitPriorVisits(
+            taskKey,
+            unit.id,
+            finalPrepared.units.length,
+            reworkCheckContext,
+          ).totalPriorVisits;
+        }
+      }
+      return {
+        prepared: finalPrepared,
+        receipt,
+        overrideApprovalId,
+        coordinatorArgs,
+        maxReworkRounds: config.maxReworkRounds,
+        admittedPriorVisits,
+      };
     });
   }
 
@@ -1591,12 +1978,14 @@ export function createHarnessService({
       projectId: string | null;
       unitProjectIds: ReadonlyMap<string, string>;
       maxReworkRounds: number;
+      admittedPriorVisits: Readonly<Record<string, number>>;
       existingRecord?: DispatchIdempotencyRecord;
       confirmedLiveByUnitId: ReadonlyMap<string, string>;
       activeUncertainByUnitId: ReadonlyMap<string, string>;
       expiredUncertainUnits: ReadonlySet<string>;
       coordinatorUncertainActive: boolean;
       coordinatorUncertainExpired: boolean;
+      coordinatorDead: boolean;
     },
   ) {
     const spawned: z.infer<typeof spawnedUnitSchema>[] = [];
@@ -1606,12 +1995,27 @@ export function createHarnessService({
     let approvalToConsume = overrideApprovalId;
     let promptDir: string | undefined;
     const startedAt = isoNow();
+    const mergedAdmittedPriorVisits: Record<string, number> = {
+      ...(idempotency.existingRecord?.admittedPriorVisits ?? {}),
+      ...idempotency.admittedPriorVisits,
+    };
+
+    const initialCoordinatorThreadId = receipt.coordinatorThreadId
+      ?? (idempotency.coordinatorDead ? null : (idempotency.existingRecord?.coordinatorThreadId ?? null));
+    const initialCoordinatorStatus = initialCoordinatorThreadId
+      ? "confirmed" as const
+      : (idempotency.coordinatorDead ? "pending" as const : (idempotency.existingRecord?.coordinatorStatus ?? "pending"));
+    const initialCoordinatorUpdatedAt = initialCoordinatorThreadId
+      ? (idempotency.existingRecord?.coordinatorUpdatedAt ?? startedAt)
+      : (idempotency.coordinatorDead ? null : (idempotency.existingRecord?.coordinatorUpdatedAt ?? null));
 
     let idempRecord: DispatchIdempotencyRecord = idempotency.existingRecord ? {
       ...idempotency.existingRecord,
       receiptId: receipt.id,
-      coordinatorThreadId: receipt.coordinatorThreadId ?? idempotency.existingRecord.coordinatorThreadId,
-      coordinatorStatus: receipt.coordinatorThreadId ? "confirmed" : idempotency.existingRecord.coordinatorStatus,
+      coordinatorThreadId: initialCoordinatorThreadId,
+      coordinatorStatus: initialCoordinatorStatus,
+      coordinatorUpdatedAt: initialCoordinatorUpdatedAt,
+      admittedPriorVisits: mergedAdmittedPriorVisits,
       units: { ...idempotency.existingRecord.units },
       updatedAt: startedAt,
     } : {
@@ -1621,9 +2025,10 @@ export function createHarnessService({
       taskKey: receipt.taskKey,
       operationKind: receipt.operationKind,
       unitIds: [...prepared.units.map((u) => u.id)].sort(),
-      coordinatorThreadId: receipt.coordinatorThreadId,
-      coordinatorStatus: receipt.coordinatorThreadId ? "confirmed" : "pending",
-      coordinatorUpdatedAt: receipt.coordinatorThreadId ? startedAt : null,
+      coordinatorThreadId: initialCoordinatorThreadId,
+      coordinatorStatus: initialCoordinatorStatus,
+      coordinatorUpdatedAt: initialCoordinatorUpdatedAt,
+      admittedPriorVisits: mergedAdmittedPriorVisits,
       units: Object.fromEntries(prepared.units.map((u) => {
         const liveThread = idempotency.confirmedLiveByUnitId.get(u.id) ?? null;
         return [u.id, {
@@ -1667,29 +2072,35 @@ export function createHarnessService({
       if (receipt.operationKind !== "new-wave" && receipt.operationKind !== "rework") return;
       const service = idempotency.unitProjectIds.get(unitId) ?? idempotency.projectId ?? "default";
       const visitKey = `native:${prepared.idempotencyKey}:${unitId}`;
+      const cap = Math.max(1, idempotency.maxReworkRounds + 1);
+      const admittedPrior = mergedAdmittedPriorVisits[unitId] ?? 0;
+      const roundsUsed = Math.min(cap, admittedPrior + 1);
       try {
-        const comments = await taskRoundStore.readComments(receipt.taskKey);
-        if (!Array.isArray(comments)) return;
-        const existing = parseTaskRoundRecords(comments, service)
-          .filter((record) => record.unitId === unitId && (record.phase === undefined || record.phase === "executed"));
-        if (existing.some((record) => record.visitKey === visitKey)) return;
-        const currentMax = existing.reduce((max, record) => Math.max(max, record.roundsUsed), 0);
-        const cap = Math.max(1, idempotency.maxReworkRounds + 1);
-        const body = `${ROUND_MARKER}${JSON.stringify({
+        await enqueuePendingTaskVisit({
+          visitKey,
+          taskKey: receipt.taskKey,
           service,
           unitId,
-          visitKey,
-          phase: "executed",
-          roundsUsed: Math.min(cap, currentMax + 1),
-        })}`;
-        await taskRoundStore.addComment(receipt.taskKey, body);
+          roundsUsed,
+          maxBusinessVisits: cap,
+          createdAt: isoNow(),
+        });
+        await syncPendingTaskVisits(receipt.taskKey);
       } catch {
-        // Best-effort Task sync: keep confirmed spawn state intact if Tasks CLI is unavailable.
+        // Pending visit stays persisted for idempotent replay reconciliation if Tasks CLI fails transiently.
       }
     }
 
-    async function reportUntrackedSpawn(dedupeKey: string, unitId: string, threadId: string | null) {
-      const detail = threadId === null ? {
+    async function reportUntrackedSpawn(
+      dedupeKey: string,
+      unitId: string,
+      threadId: string | null,
+      options: { timeout?: boolean } = {},
+    ) {
+      const detail = options.timeout ? {
+        en: "BB thread spawn timed out; outcome is uncertain.",
+        pt: "O lançamento da thread BB excedeu o tempo limite; o resultado é incerto.",
+      } : threadId === null ? {
         en: "BB accepted the spawn but returned no valid thread ID.",
         pt: "O BB aceitou o lançamento mas não devolveu um ID de thread válido.",
       } : {
@@ -1739,7 +2150,11 @@ export function createHarnessService({
       let response: Awaited<ReturnType<typeof spawnThread>>;
       try {
         response = await spawnThread(coordinatorArgs);
-      } catch {
+      } catch (error) {
+        if (isUncertainSpawnError(error)) {
+          await reportUntrackedSpawn(dedupeKey, unitId, null, { timeout: true });
+          return result();
+        }
         await persistIdemp({ coordinatorStatus: "pending", coordinatorUpdatedAt: isoNow() });
         failures.push({ unitId, error: "BB did not confirm a Coordinator spawn." });
         return result();
@@ -1777,16 +2192,28 @@ export function createHarnessService({
             continue;
           }
 
+          let file: string;
+          let parent: string[];
+          try {
+            promptDir ??= await mkdtemp(join(tmpdir(), "harness-dispatch-"));
+            file = join(promptDir, `${index}.md`);
+            await writeFile(file, unit.promptText, { encoding: "utf8", flag: "wx", mode: 0o600 });
+            parent = attachCoordinatorParent && receipt.coordinatorThreadId
+              ? ["--parent-thread", receipt.coordinatorThreadId] : [];
+          } catch {
+            failures.push({ unitId: unit.id, error: "Could not prepare dispatch prompt file before spawn." });
+            continue;
+          }
+
           await setUnitIdempState(unit.id, "uncertain", null);
           let response: Awaited<ReturnType<typeof spawnThread>>;
           try {
-            promptDir ??= await mkdtemp(join(tmpdir(), "harness-dispatch-"));
-            const file = join(promptDir, `${index}.md`);
-            await writeFile(file, unit.promptText, { encoding: "utf8", flag: "wx", mode: 0o600 });
-            const parent = attachCoordinatorParent && receipt.coordinatorThreadId
-              ? ["--parent-thread", receipt.coordinatorThreadId] : [];
             response = await spawnThread([...unit.spawnArgs.slice(0, -2), ...parent, "--prompt-file", file]);
-          } catch {
+          } catch (error) {
+            if (isUncertainSpawnError(error)) {
+              await reportUntrackedSpawn(dedupeKey, unit.id, null, { timeout: true });
+              continue;
+            }
             await setUnitIdempState(unit.id, "pending", null);
             failures.push({ unitId: unit.id, error: "BB did not confirm a spawned thread ID." });
             continue;
@@ -1814,11 +2241,11 @@ export function createHarnessService({
               return updated;
             });
             await setUnitIdempState(unit.id, "confirmed", confirmedId);
-            await recordNativeTaskVisit(unit.id);
           } catch {
             await reportUntrackedSpawn(dedupeKey, unit.id, confirmedId);
             continue;
           }
+          await recordNativeTaskVisit(unit.id);
         }
         spawned.push({ unitId: unit.id, threadId });
       }
@@ -2071,7 +2498,7 @@ export function createHarnessService({
     async dispatch_execute(input: RpcInput<"dispatch_execute">): Promise<z.output<typeof rpcContract.dispatch_execute.output>> {
       const { dryRun, ...request } = rpcContract.dispatch_execute.input.parse(input);
       return executeDispatch(async () => {
-        const promptFileContents = await loadPromptFileContents(request.manifest);
+        const promptFileContents = await loadPromptFileContents(request.manifest, request.cwd);
         const idempotencyKey = computeDispatchIdempotencyKey(request.manifest, { promptFileContents });
         if (dryRun === true) {
           const { prepared } = await prepare(request, { auditDryStreak: true, promptFileContents });
@@ -2080,16 +2507,24 @@ export function createHarnessService({
             status: prepared.ready ? "dry-run" as const : "blocked" as const,
           };
         }
-        const [idempRecords, existingReceipts] = await Promise.all([
-          store.getDispatchIdempotencyRecords(), store.getDispatchReceipts(),
+        const [storedRecord, existingReceipts] = await Promise.all([
+          store.getDispatchIdempotencyRecord(idempotencyKey), store.getDispatchReceipts(),
         ]);
-        const existingRecord = idempRecords.find((entry) => entry.idempotencyKey === idempotencyKey);
-        const previousReceipt = existingRecord
-          ? existingReceipts.find((entry) => entry.id === existingRecord.receiptId)
+        let existingRecord = storedRecord;
+        const legacyReceipt = !existingRecord
+          ? await findMatchingLegacyReceipt(request.manifest, existingReceipts, promptFileContents, request.threadId)
           : undefined;
+        const previousReceipt = existingRecord
+          ? existingReceipts.find((entry) => entry.id === existingRecord!.receiptId)
+          : legacyReceipt;
+
         const confirmedLiveByUnitId = new Map<string, string>();
         const activeUncertainByUnitId = new Map<string, string>();
         const expiredUncertainUnits = new Set<string>();
+        const unitProjectIds = new Map(
+          request.manifest.units.flatMap((unit) => unit.projectId ? [[unit.id, unit.projectId] as const] : []),
+        );
+
         if (existingRecord) {
           for (const unit of request.manifest.units) {
             const state = existingRecord.units[unit.id];
@@ -2106,17 +2541,68 @@ export function createHarnessService({
               }
             }
           }
+        } else if (legacyReceipt) {
+          const legacyByUnitId = new Map(legacyReceipt.units.map((unit) => [unit.id, unit]));
+          for (const unit of request.manifest.units) {
+            const legacyUnit = legacyByUnitId.get(unit.id);
+            if (legacyUnit?.spawnedThreadId && await checkThreadAlive(legacyUnit.spawnedThreadId, legacyReceipt)) {
+              confirmedLiveByUnitId.set(unit.id, legacyUnit.spawnedThreadId);
+            }
+          }
         }
-        const liveCoordinatorThreadId = existingRecord?.coordinatorThreadId &&
-          await checkThreadAlive(existingRecord.coordinatorThreadId, previousReceipt)
-          ? existingRecord.coordinatorThreadId
-          : null;
-        const coordinatorUncertainActive = existingRecord?.coordinatorStatus === "uncertain" &&
+
+        const candidateCoordinatorThreadId = existingRecord?.coordinatorThreadId ?? legacyReceipt?.coordinatorThreadId ?? null;
+        let liveCoordinatorThreadId: string | null | undefined = undefined;
+        let deadCoordinatorThreadId: string | null = null;
+        if (candidateCoordinatorThreadId !== null) {
+          if (await checkThreadAlive(candidateCoordinatorThreadId, previousReceipt)) {
+            liveCoordinatorThreadId = candidateCoordinatorThreadId;
+          } else {
+            liveCoordinatorThreadId = null;
+            deadCoordinatorThreadId = candidateCoordinatorThreadId;
+          }
+        }
+        const coordinatorDead = deadCoordinatorThreadId !== null && liveCoordinatorThreadId === null;
+        const coordinatorUncertainActive = !coordinatorDead &&
+          existingRecord?.coordinatorStatus === "uncertain" &&
           isUncertainWithinWindow(existingRecord.coordinatorUpdatedAt);
-        const coordinatorUncertainExpired = existingRecord?.coordinatorStatus === "uncertain" &&
+        const coordinatorUncertainExpired = !coordinatorDead &&
+          existingRecord?.coordinatorStatus === "uncertain" &&
           !coordinatorUncertainActive;
 
+        // Backfill a durable idempotency record when reconciling a pre-upgrade live receipt.
+        if (!existingRecord && legacyReceipt && (confirmedLiveByUnitId.size > 0 || Boolean(liveCoordinatorThreadId))) {
+          const ts = isoNow();
+          existingRecord = {
+            idempotencyKey,
+            receiptId: legacyReceipt.id,
+            projectId: request.manifest.projectId ?? null,
+            taskKey: legacyReceipt.taskKey,
+            operationKind: legacyReceipt.operationKind,
+            unitIds: [...request.manifest.units.map((u) => u.id)].sort(),
+            coordinatorThreadId: liveCoordinatorThreadId ?? null,
+            coordinatorStatus: liveCoordinatorThreadId ? "confirmed" : "pending",
+            coordinatorUpdatedAt: liveCoordinatorThreadId ? ts : null,
+            units: Object.fromEntries(request.manifest.units.map((u) => {
+              const liveThread = confirmedLiveByUnitId.get(u.id) ?? null;
+              return [u.id, {
+                unitId: u.id,
+                projectId: unitProjectIds.get(u.id) ?? request.manifest.projectId ?? null,
+                threadId: liveThread,
+                status: liveThread ? "confirmed" as const : "pending" as const,
+                updatedAt: ts,
+              }];
+            })),
+            createdAt: legacyReceipt.createdAt,
+            updatedAt: ts,
+          };
+          await mutate(() => saveIdempotencyRecord(existingRecord!));
+        }
+
         if (existingRecord && request.manifest.units.every((unit) => confirmedLiveByUnitId.has(unit.id))) {
+          if (taskRoundStore && request.manifest.taskKey) {
+            await syncPendingTaskVisits(request.manifest.taskKey);
+          }
           const [{ assignmentModels: models, capacity }, team] = await Promise.all([runtime(), readTeamSynced()]);
           const duplicatePrepared = prepareDispatch(request.manifest, {
             pluginDir: request.pluginDir ?? pluginDir, models, poolUsage: capacity.usageMap,
@@ -2142,12 +2628,21 @@ export function createHarnessService({
           };
         }
 
-        const { prepared, receipt, overrideApprovalId, coordinatorArgs, maxReworkRounds } = await prepare(request, {
+        const synced = taskRoundStore && request.manifest.taskKey
+          ? await syncPendingTaskVisits(request.manifest.taskKey)
+          : undefined;
+
+        const {
+          prepared, receipt, overrideApprovalId, coordinatorArgs, maxReworkRounds, admittedPriorVisits,
+        } = await prepare(request, {
           auditDryStreak: false,
           promptFileContents,
           resumeReceiptId: existingRecord?.receiptId,
           confirmedLiveByUnitId,
           liveCoordinatorThreadId,
+          deadCoordinatorThreadId,
+          admittedRecordPriorVisits: existingRecord?.admittedPriorVisits,
+          prefetchedTaskComments: synced ? synced.comments : undefined,
           currentIdempotencyKey: idempotencyKey,
         });
         if (!prepared.ready || !receipt) {
@@ -2156,22 +2651,23 @@ export function createHarnessService({
             status: "blocked" as const,
           };
         }
-        const unitProjectIds = new Map(
-          request.manifest.units.flatMap((unit) => unit.projectId ? [[unit.id, unit.projectId] as const] : []),
-        );
+        const attachCoordinatorParent = request.manifest.coordinator?.enabled === true &&
+          (!request.manifest.coordinator.threadId || request.manifest.coordinator.threadId === deadCoordinatorThreadId);
         return spawnPrepared(
           prepared, receipt, overrideApprovalId, coordinatorArgs,
-          request.manifest.coordinator?.enabled === true && !request.manifest.coordinator.threadId,
+          attachCoordinatorParent,
           {
             projectId: request.manifest.projectId ?? null,
             unitProjectIds,
             maxReworkRounds: maxReworkRounds ?? 3,
+            admittedPriorVisits: admittedPriorVisits ?? {},
             existingRecord,
             confirmedLiveByUnitId,
             activeUncertainByUnitId,
             expiredUncertainUnits,
             coordinatorUncertainActive,
             coordinatorUncertainExpired,
+            coordinatorDead,
           },
         );
       });
@@ -2186,109 +2682,161 @@ export function createHarnessService({
       if (targetOutDir && isSensitiveFilePath(targetOutDir)) {
         throw new Error("Refusing to write a harvest receipt to a sensitive path.");
       }
-      return executeDispatch(() => mutate(async () => {
-        const taskKey = parsed.taskKey;
-        const replayKey = parsed.replayKey;
-        const normalizedTask = taskKey.toLowerCase();
-        const harvestId = `hrv-${createHash("sha256").update(JSON.stringify([normalizedTask, replayKey])).digest("hex").slice(0, 12)}`;
-
-        async function writeHarvestFile(receipt: NativeHarvestReceipt): Promise<string | null> {
-          if (!targetOutDir) return null;
-          await mkdir(targetOutDir, { recursive: true });
-          const targetPath = join(targetOutDir, `${receipt.harvestId}.json`);
-          if (existsSync(targetPath)) return targetPath;
-          const tmpPath = `${targetPath}.${randomUUID()}.tmp`;
-          await writeFile(tmpPath, JSON.stringify(receipt, null, 2) + "\n", { encoding: "utf8", mode: 0o600 });
-          try {
-            await rename(tmpPath, targetPath);
-          } catch (error) {
-            await unlink(tmpPath).catch(() => undefined);
-            throw error;
-          }
-          return targetPath;
+      return executeDispatch(async () => {
+        if (taskRoundStore) {
+          await syncPendingTaskVisits(parsed.taskKey);
         }
+        return mutate(async () => {
+          const taskKey = parsed.taskKey;
+          const replayKey = parsed.replayKey;
+          const normalizedTask = taskKey.toLowerCase();
+          const harvestId = `hrv-${createHash("sha256").update(JSON.stringify([normalizedTask, replayKey])).digest("hex").slice(0, 12)}`;
 
-        const existingHarvests = await store.getDispatchHarvests();
-        const existing = existingHarvests.find((entry) => entry.harvestId === harvestId);
-        if (existing) {
-          const receiptPath = await writeHarvestFile(existing);
-          return { receipt: existing, deduplicated: true, receiptPath };
-        }
-        if (targetOutDir) {
-          const existingDiskPath = join(targetOutDir, `${harvestId}.json`);
-          if (existsSync(existingDiskPath)) {
+          async function writeHarvestFile(receipt: NativeHarvestReceipt): Promise<string | null> {
+            if (!targetOutDir) return null;
+            await mkdir(targetOutDir, { recursive: true });
+            const targetPath = join(targetOutDir, `${receipt.harvestId}.json`);
+            if (existsSync(targetPath)) return targetPath;
+            const tmpPath = `${targetPath}.${randomUUID()}.tmp`;
+            await writeFile(tmpPath, JSON.stringify(receipt, null, 2) + "\n", { encoding: "utf8", mode: 0o600 });
             try {
-              const fromDisk = NativeHarvestReceiptSchema.parse(JSON.parse(await readFile(existingDiskPath, "utf8")));
-              if (fromDisk.harvestId === harvestId) {
-                await store.setDispatchHarvests([...existingHarvests, fromDisk]);
-                return { receipt: fromDisk, deduplicated: true, receiptPath: existingDiskPath };
+              await rename(tmpPath, targetPath);
+            } catch (error) {
+              await unlink(tmpPath).catch(() => undefined);
+              throw error;
+            }
+            return targetPath;
+          }
+
+          const existing = await store.getDispatchHarvest(harvestId);
+          if (existing) {
+            const receiptPath = await writeHarvestFile(existing);
+            return { receipt: existing, deduplicated: true, receiptPath };
+          }
+          const existingHarvests = await store.getDispatchHarvests();
+          if (targetOutDir) {
+            const existingDiskPath = join(targetOutDir, `${harvestId}.json`);
+            if (existsSync(existingDiskPath)) {
+              try {
+                const fromDisk = NativeHarvestReceiptSchema.parse(JSON.parse(await readFile(existingDiskPath, "utf8")));
+                if (fromDisk.harvestId === harvestId) {
+                  await store.setDispatchHarvests([...existingHarvests, fromDisk]);
+                  return { receipt: fromDisk, deduplicated: true, receiptPath: existingDiskPath };
+                }
+              } catch {
+                // Rewrite malformed or partial file below.
               }
-            } catch {
-              // Rewrite malformed or partial file below.
             }
           }
-        }
 
-        const [receipts, idempRecords, findings] = await Promise.all([
-          store.getDispatchReceipts(), store.getDispatchIdempotencyRecords(), store.getComplianceFindings(),
-        ]);
-        const matchingReceipts = receipts.filter((entry) => entry.taskKey?.trim().toLowerCase() === normalizedTask);
-        const latestReceipt = matchingReceipts.at(-1);
-        const matchingIdemps = idempRecords.filter((entry) => entry.taskKey?.trim().toLowerCase() === normalizedTask);
-        const latestIdemp = matchingIdemps.at(-1);
-        const taskFindings = findings.filter((entry) => entry.taskKey?.trim().toLowerCase() === normalizedTask);
+          const [receipts, idempRecords, findings] = await Promise.all([
+            store.getDispatchReceipts(), store.getDispatchIdempotencyRecords(), store.getComplianceFindings(),
+          ]);
+          const matchingReceipts = receipts.filter((entry) => entry.taskKey?.trim().toLowerCase() === normalizedTask);
+          const matchingIdemps = idempRecords.filter((entry) => entry.taskKey?.trim().toLowerCase() === normalizedTask);
 
-        const unitThreads: Record<string, string> = {};
-        for (const unit of latestReceipt?.units ?? []) {
-          if (unit.spawnedThreadId && SafeThreadIdSchema.safeParse(unit.spawnedThreadId).success) {
-            unitThreads[unit.id] = unit.spawnedThreadId;
+          const isHex64 = (value: string) => /^[a-f0-9]{64}$/i.test(value);
+          const eventRef = parsed.execId?.trim() || null;
+          let matchedReceipt: DispatchReceipt | undefined;
+          let matchedIdemp: DispatchIdempotencyRecord | undefined;
+
+          async function resolveExecution(ref: string) {
+            matchedReceipt = matchingReceipts.find((entry) => entry.id === ref);
+            if (isHex64(ref)) {
+              const direct = await store.getDispatchIdempotencyRecord(ref.toLowerCase());
+              if (direct && (direct.taskKey?.trim().toLowerCase() ?? null) === normalizedTask) {
+                matchedIdemp = direct;
+                matchedReceipt ??= matchingReceipts.find((entry) => entry.id === direct.receiptId);
+              }
+            }
+            if (!matchedIdemp && matchedReceipt) {
+              const byReceipt = await store.getDispatchIdempotencyRecordByReceiptId(matchedReceipt.id);
+              if (byReceipt && (byReceipt.taskKey?.trim().toLowerCase() ?? null) === normalizedTask) {
+                matchedIdemp = byReceipt;
+              } else {
+                matchedIdemp = matchingIdemps.find((entry) => entry.receiptId === matchedReceipt!.id);
+              }
+            }
+            if (!matchedIdemp && !matchedReceipt) {
+              const byReceipt = await store.getDispatchIdempotencyRecordByReceiptId(ref);
+              if (byReceipt && (byReceipt.taskKey?.trim().toLowerCase() ?? null) === normalizedTask) {
+                matchedIdemp = byReceipt;
+                matchedReceipt = matchingReceipts.find((entry) => entry.id === byReceipt.receiptId);
+              }
+            }
           }
-        }
-        for (const entry of Object.values(latestIdemp?.units ?? {})) {
-          if (entry.status === "confirmed" && entry.threadId && SafeThreadIdSchema.safeParse(entry.threadId).success) {
-            unitThreads[entry.unitId] = entry.threadId;
+
+          if (eventRef !== null) {
+            await resolveExecution(eventRef);
+          } else {
+            // Only bind without --exec-id when replayKey explicitly equals a known execution identifier.
+            await resolveExecution(replayKey);
           }
-        }
 
-        const preBundle = !latestReceipt || !latestReceipt.executed;
-        const execId = parsed.execId ?? latestReceipt?.id ?? replayKey;
-        const status = parsed.status ?? "failed";
-        const reason = parsed.reason ? sanitizeAttentionText(parsed.reason, 500) : null;
-        const total = Math.max(1, taskFindings.length);
-        const digest = createHash("sha256").update(JSON.stringify({
-          harvestId,
-          execId,
-          taskKey,
-          replayKey,
-          status,
-          preBundle,
-          receiptId: latestReceipt?.id ?? null,
-          idempotencyKey: latestIdemp?.idempotencyKey ?? null,
-          unitThreads: Object.fromEntries(Object.entries(unitThreads).sort(([a], [b]) => a.localeCompare(b))),
-          findingIds: taskFindings.map(({ id }) => id),
-        })).digest("hex");
+          const unitThreads: Record<string, string> = {};
+          for (const unit of matchedReceipt?.units ?? []) {
+            if (unit.spawnedThreadId && SafeThreadIdSchema.safeParse(unit.spawnedThreadId).success) {
+              unitThreads[unit.id] = unit.spawnedThreadId;
+            }
+          }
+          for (const entry of Object.values(matchedIdemp?.units ?? {})) {
+            if (entry.status === "confirmed" && entry.threadId && SafeThreadIdSchema.safeParse(entry.threadId).success) {
+              unitThreads[entry.unitId] = entry.threadId;
+            }
+          }
 
-        const receipt = NativeHarvestReceiptSchema.parse({
-          version: 2,
-          via: "nativa",
-          harvestId,
-          execId,
-          taskKey,
-          replayKey,
-          status,
-          preBundle,
-          receiptId: latestReceipt?.id ?? null,
-          idempotencyKey: latestIdemp?.idempotencyKey ?? null,
-          harvestedAt: isoNow(),
-          unitThreads,
-          findings: taskFindings,
-          cursor: { digest, next: total, total },
-          reason,
+          const resolvedReceiptId = matchedReceipt?.id ?? matchedIdemp?.receiptId ?? null;
+          const resolvedIdempotencyKey = matchedIdemp?.idempotencyKey ?? null;
+          const hasConfirmedUnits = Object.keys(unitThreads).length > 0;
+          const preBundle = matchedReceipt
+            ? !matchedReceipt.executed
+            : matchedIdemp
+              ? !hasConfirmedUnits
+              : true;
+          const execId = parsed.execId ?? resolvedReceiptId ?? replayKey;
+          const executionFindings = findings.filter((entry) => {
+            if (entry.taskKey?.trim().toLowerCase() !== normalizedTask) return false;
+            return resolvedReceiptId !== null ? entry.receiptId === resolvedReceiptId : entry.receiptId === null;
+          });
+
+          const status = parsed.status ?? "failed";
+          const reason = parsed.reason ? sanitizeAttentionText(parsed.reason, 500) : null;
+          const total = Math.max(1, executionFindings.length);
+          const digest = createHash("sha256").update(JSON.stringify({
+            harvestId,
+            execId,
+            taskKey,
+            replayKey,
+            status,
+            preBundle,
+            receiptId: resolvedReceiptId,
+            idempotencyKey: resolvedIdempotencyKey,
+            unitThreads: Object.fromEntries(Object.entries(unitThreads).sort(([a], [b]) => a.localeCompare(b))),
+            findingIds: executionFindings.map(({ id }) => id),
+          })).digest("hex");
+
+          const receipt = NativeHarvestReceiptSchema.parse({
+            version: 2,
+            via: "nativa",
+            harvestId,
+            execId,
+            taskKey,
+            replayKey,
+            status,
+            preBundle,
+            receiptId: resolvedReceiptId,
+            idempotencyKey: resolvedIdempotencyKey,
+            harvestedAt: isoNow(),
+            unitThreads,
+            findings: executionFindings,
+            cursor: { digest, next: total, total },
+            reason,
+          });
+          await store.setDispatchHarvests([...existingHarvests, receipt]);
+          const receiptPath = await writeHarvestFile(receipt);
+          return { receipt, deduplicated: false, receiptPath };
         });
-        await store.setDispatchHarvests([...existingHarvests, receipt]);
-        const receiptPath = await writeHarvestFile(receipt);
-        return { receipt, deduplicated: false, receiptPath };
-      }));
+      });
     },
     async dispatch_mark_reviewed(input: RpcInput<"dispatch_mark_reviewed">) {
       const review = ReceiptUnitReviewSchema.parse(input);

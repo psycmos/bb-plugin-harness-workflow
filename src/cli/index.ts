@@ -1,6 +1,6 @@
-import { constants } from "node:fs";
+import { constants, existsSync } from "node:fs";
 import * as fs from "node:fs/promises";
-import { basename, join, resolve } from "node:path";
+import { basename, dirname, isAbsolute, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { parseArgs } from "node:util";
 import { parse } from "yaml";
@@ -357,16 +357,34 @@ export async function runHarnessCli(
         ].join("\n"), evaluation.action === "block" ? 2 : 0);
       }
       case "dispatch": {
-        const content = await readPlanFile(resolve(cwd ?? process.cwd(), args[0]), fileSystem);
+        const requestCwd = resolve(cwd ?? process.cwd());
+        const manifestPath = resolve(requestCwd, args[0]);
+        const manifestDir = dirname(manifestPath);
+        const content = await readPlanFile(manifestPath, fileSystem);
         let decoded: unknown;
         try { decoded = JSON.parse(content); } catch { return fail("Invalid dispatch manifest JSON."); }
-        const manifest = DispatchManifestSchema.parse(decoded);
+        const parsedManifest = DispatchManifestSchema.parse(decoded);
+        const manifest = manifestDir !== requestCwd
+          ? {
+              ...parsedManifest,
+              units: parsedManifest.units.map((unit) => {
+                const file = unit.promptFile?.trim();
+                if (!file || isAbsolute(file)) return unit;
+                const relativeToManifest = resolve(manifestDir, file);
+                const relativeToCwd = resolve(requestCwd, file);
+                if (!existsSync(relativeToCwd) && existsSync(relativeToManifest)) {
+                  return { ...unit, promptFile: relativeToManifest };
+                }
+                return unit;
+              }),
+            }
+          : parsedManifest;
         const requestedCoordinatorId = values["coordinator-thread"];
         const coordinator = values.coordinator || requestedCoordinatorId !== undefined
           ? { ...manifest.coordinator, enabled: true, threadId: requestedCoordinatorId ?? manifest.coordinator?.threadId }
           : manifest.coordinator;
         const request = {
-          ...context(), pluginDir,
+          ...context(), pluginDir, cwd: requestCwd,
           manifest: {
             ...manifest, coordinator, projectId: manifest.projectId ?? projectId,
             excludeProviders: normalizeExcludedProviders([...manifest.excludeProviders, ...(exclusions ?? [])]),

@@ -1,5 +1,5 @@
 import { execFile } from "node:child_process";
-import { mkdtemp, readdir, readFile, rm, symlink, writeFile } from "node:fs/promises";
+import { mkdir, mkdtemp, readdir, readFile, rm, symlink, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { createFakePluginHost } from "@get-bb/plugin-sdk/testing";
@@ -2814,6 +2814,651 @@ it("records one idempotent T18-compatible native harvest receipt when notified t
     expect(JSON.parse(other.stdout!).deduplicated).toBe(false);
     expect(await store.getDispatchHarvests()).toHaveLength(2);
     expect((await readdir(dir)).filter((name) => name.endsWith(".json"))).toHaveLength(2);
+  } finally {
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
+it("keeps uncertain status after spawn timeout for unit and coordinator, blocking immediate retry while allowing retry after 15 min", async () => {
+  let currentTime = Date.parse("2026-12-04T02:00:00.000Z");
+  const now = () => currentTime;
+
+  // 1) Unit timeout via injected spawnThread.
+  const unitTimeoutError = Object.assign(new Error("Command timed out"), { killed: true, code: "ETIMEDOUT" });
+  const unitSpawn = vi.fn<(_argv: string[]) => Promise<string>>()
+    .mockRejectedValueOnce(unitTimeoutError)
+    .mockResolvedValueOnce(JSON.stringify({ id: "thread-unit-after-window" }));
+  const unitStore = createHarnessStore(memoryKv());
+  const unitSvc = createHarnessService({ store: unitStore, spawnThread: unitSpawn, now });
+  const unitManifest = {
+    ...dispatchManifest,
+    taskKey: "EX-TO-1",
+    projectId: "project-demo",
+    units: dispatchManifest.units.slice(0, 1),
+  };
+
+  const firstUnit = await unitSvc.dispatch_execute({ manifest: unitManifest });
+  expect(firstUnit).toMatchObject({
+    executed: false,
+    status: "failed",
+    failures: [{ unitId: "report", code: "untracked-spawn" }],
+  });
+  expect(unitSpawn).toHaveBeenCalledTimes(1);
+
+  // Immediate retry MUST be blocked because outcome is uncertain.
+  const immediateUnitRetry = await unitSvc.dispatch_execute({ manifest: unitManifest });
+  expect(immediateUnitRetry).toMatchObject({
+    executed: false,
+    status: "failed",
+    failures: [{ unitId: "report", code: "untracked-spawn" }],
+  });
+  expect(unitSpawn).toHaveBeenCalledTimes(1);
+
+  // After 15 min window expires, retry is allowed.
+  currentTime += 16 * 60 * 1000;
+  const recoveredUnit = await unitSvc.dispatch_execute({ manifest: unitManifest });
+  expect(recoveredUnit).toMatchObject({
+    executed: true,
+    status: "executed",
+    unitThreads: { report: "thread-unit-after-window" },
+  });
+  expect(unitSpawn).toHaveBeenCalledTimes(2);
+
+  // 2) Coordinator timeout via injected spawnThread.
+  const coordSpawn = vi.fn<(_argv: string[]) => Promise<string>>()
+    .mockRejectedValueOnce(Object.assign(new Error("BB thread spawn timed out."), { killed: true }))
+    .mockResolvedValueOnce(JSON.stringify({ id: "thread-coord-recovered" }))
+    .mockResolvedValueOnce(JSON.stringify({ id: "thread-unit-under-coord" }));
+  const coordSvc = createHarnessService({ store: createHarnessStore(memoryKv()), spawnThread: coordSpawn, now });
+  const coordManifest = { ...unitManifest, taskKey: "EX-TO-2", coordinator: { enabled: true } };
+
+  const firstCoord = await coordSvc.dispatch_execute({ manifest: coordManifest });
+  expect(firstCoord).toMatchObject({
+    executed: false,
+    status: "failed",
+    failures: [{ unitId: "Coordinator", code: "untracked-spawn" }],
+  });
+  expect(coordSpawn).toHaveBeenCalledTimes(1);
+
+  const immediateCoordRetry = await coordSvc.dispatch_execute({ manifest: coordManifest });
+  expect(immediateCoordRetry).toMatchObject({
+    executed: false,
+    status: "failed",
+    failures: [{ unitId: "Coordinator", code: "untracked-spawn" }],
+  });
+  expect(coordSpawn).toHaveBeenCalledTimes(1);
+
+  currentTime += 16 * 60 * 1000;
+  const recoveredCoord = await coordSvc.dispatch_execute({ manifest: coordManifest });
+  expect(recoveredCoord).toMatchObject({
+    executed: true,
+    status: "executed",
+    coordinatorThreadId: "thread-coord-recovered",
+    unitThreads: { report: "thread-unit-under-coord" },
+  });
+  expect(coordSpawn).toHaveBeenCalledTimes(3);
+
+  // 3) Real execFile timeout through plugin RPC preserves uncertain status, while pre-send ENOENT stays retryable.
+  const { bb, harness } = createFakePluginHost();
+  await plugin(bb);
+  try {
+    const exec = vi.mocked(execFile).mockClear();
+    let spawnExecCalls = 0;
+    let mode: "timeout" | "enoent" | "ok" = "timeout";
+    exec.mockImplementation(((_bin: string, argv: readonly string[], _options: unknown, callback: (error: Error | null, stdout: string, stderr: string) => void) => {
+      if (Array.isArray(argv) && argv[0] === "thread" && argv[1] === "spawn") {
+        spawnExecCalls += 1;
+        if (mode === "timeout") {
+          const err = Object.assign(new Error("Command timed out"), { killed: true, signal: "SIGTERM" as const });
+          callback(err, "", "");
+        } else if (mode === "enoent") {
+          const err = Object.assign(new Error("spawn bb ENOENT"), { code: "ENOENT" });
+          callback(err, "", "");
+        } else {
+          callback(null, JSON.stringify({ id: "thread-after-enoent" }), "");
+        }
+        return {} as ReturnType<typeof execFile>;
+      }
+      callback(new Error("unavailable"), "", "");
+      return {} as ReturnType<typeof execFile>;
+    }) as never);
+    const timedOut = await harness.callRpc("dispatch_execute", { manifest: { ...unitManifest, taskKey: "EX-TO-3" } });
+    expect(timedOut).toMatchObject({
+      executed: false,
+      failures: [{ unitId: "report", code: "untracked-spawn" }],
+    });
+    const retry = await harness.callRpc("dispatch_execute", { manifest: { ...unitManifest, taskKey: "EX-TO-3" } });
+    expect(retry).toMatchObject({
+      executed: false,
+      failures: [{ unitId: "report", code: "untracked-spawn" }],
+    });
+    expect(spawnExecCalls).toBe(1);
+
+    // Pre-send ENOENT failure must stay immediately retryable.
+    mode = "enoent";
+    const preSendFailed = await harness.callRpc("dispatch_execute", { manifest: { ...unitManifest, taskKey: "EX-TO-4" } });
+    expect(preSendFailed).toMatchObject({ executed: false, failures: [{ unitId: "report" }] });
+    expect((preSendFailed as { failures?: Array<{ code?: string }> }).failures?.[0]?.code).toBeUndefined();
+    mode = "ok";
+    const retriedAfterEnoent = await harness.callRpc("dispatch_execute", { manifest: { ...unitManifest, taskKey: "EX-TO-4" } });
+    expect(retriedAfterEnoent).toMatchObject({ executed: true, status: "executed", unitThreads: { report: "thread-after-enoent" } });
+    expect(spawnExecCalls).toBe(3);
+  } finally {
+    vi.mocked(execFile).mockReset();
+    await harness.lifecycle.dispose();
+  }
+});
+
+it("retains active idempotency protection across both count-based and byte-based history rotation", async () => {
+  const kv = memoryKv();
+  const store = createHarnessStore(kv);
+  const aliveThreads = new Set(["thread-protected"]);
+  const spawnThread = vi.fn(async () => JSON.stringify({ id: "thread-protected" }));
+  const service = createHarnessService({
+    store,
+    spawnThread,
+    isThreadAlive: async (id) => aliveThreads.has(id),
+  });
+  const manifest = {
+    ...dispatchManifest,
+    taskKey: "EX-ROT-1",
+    projectId: "project-demo",
+    units: dispatchManifest.units.slice(0, 1),
+  };
+
+  const initial = await service.dispatch_execute({ manifest });
+  expect(initial).toMatchObject({ executed: true, status: "executed", unitThreads: { report: "thread-protected" } });
+  expect(spawnThread).toHaveBeenCalledTimes(1);
+
+  // 1) Count rotation: push > 200 newer idempotency records so the bounded history drops the first key.
+  const existing = await store.getDispatchIdempotencyRecords();
+  const makeRecord = (index: number, unitCount = 1) => {
+    const hex = index.toString(16).padStart(64, "0");
+    const ts = new Date(Date.parse("2026-12-04T03:00:00.000Z") + index * 1000).toISOString();
+    const unitIds = Array.from({ length: unitCount }, (_, u) => `filler-unit-${index}-${u}-${"x".repeat(30)}`);
+    return {
+      idempotencyKey: hex,
+      receiptId: `dsp-${hex.slice(0, 12)}`,
+      projectId: "project-demo",
+      taskKey: `EX-FILL-${index}`,
+      operationKind: "new-wave" as const,
+      unitIds,
+      coordinatorThreadId: null,
+      coordinatorStatus: "pending" as const,
+      coordinatorUpdatedAt: null,
+      units: Object.fromEntries(unitIds.map((uid) => [uid, {
+        unitId: uid,
+        projectId: "project-demo",
+        threadId: `thread-fill-${index}`,
+        status: "confirmed" as const,
+        updatedAt: ts,
+      }])),
+      createdAt: ts,
+      updatedAt: ts,
+    };
+  };
+  await store.setDispatchIdempotencyRecords([
+    ...existing,
+    ...Array.from({ length: 210 }, (_, i) => makeRecord(i + 1)),
+  ]);
+  expect((await store.getDispatchIdempotencyRecords()).some((r) => r.idempotencyKey === initial.idempotencyKey)).toBe(false);
+
+  const afterCountRotation = await service.dispatch_execute({ manifest });
+  expect(afterCountRotation).toMatchObject({
+    executed: true,
+    status: "duplicate-dispatch",
+    duplicateDispatch: true,
+    unitThreads: { report: "thread-protected" },
+  });
+  expect(spawnThread).toHaveBeenCalledTimes(1);
+
+  // 2) Byte rotation: push large records exceeding KV_VALUE_LIMIT (256 KiB) with < 200 items.
+  await store.setDispatchIdempotencyRecords([
+    ...Array.from({ length: 120 }, (_, i) => makeRecord(1000 + i, 16)),
+  ]);
+  expect(Buffer.byteLength(JSON.stringify(await kv.get("harness:dispatch:idempotency")))).toBeLessThanOrEqual(KV_VALUE_LIMIT);
+  expect((await store.getDispatchIdempotencyRecords()).some((r) => r.idempotencyKey === initial.idempotencyKey)).toBe(false);
+
+  const afterByteRotation = await service.dispatch_execute({ manifest });
+  expect(afterByteRotation).toMatchObject({
+    executed: true,
+    status: "duplicate-dispatch",
+    duplicateDispatch: true,
+    unitThreads: { report: "thread-protected" },
+  });
+  expect(spawnThread).toHaveBeenCalledTimes(1);
+});
+
+it("reconciles executed legacy receipts from previous versions by verifiable identity and unitId on first replay after upgrade", async () => {
+  const kv = memoryKv();
+  const store = createHarnessStore(kv);
+  const aliveThreads = new Set(["thread-legacy-report", "thread-legacy-format"]);
+  const spawnThread = vi.fn(async () => JSON.stringify({ id: "thread-unexpected-dup" }));
+
+  // Seed an executed legacy receipt directly into KV (no harness:dispatch:idempotency entry exists).
+  const baseService = createHarnessService({ store, spawnThread: vi.fn() });
+  const manifest = {
+    ...dispatchManifest,
+    taskKey: "EX-UPGRADE-1",
+    projectId: "project-demo",
+  };
+  const prepared = await baseService.dispatch_prepare({ manifest });
+  expect(prepared.ready).toBe(true);
+  if (!prepared.ready) return;
+  const [rawReceipt] = await store.getDispatchReceipts();
+  const legacyReceipt = {
+    ...rawReceipt,
+    executed: true,
+    units: rawReceipt.units.map((u) => ({
+      ...u,
+      spawnedThreadId: u.id === "report" ? "thread-legacy-report" : "thread-legacy-format",
+    })),
+  };
+  await kv.set("harness:dispatch:receipts", [legacyReceipt]);
+  await kv.set("harness:dispatch:idempotency", []);
+
+  const upgraded = createHarnessService({
+    store: createHarnessStore(kv),
+    spawnThread,
+    isThreadAlive: async (id) => aliveThreads.has(id),
+  });
+
+  // First replay after upgrade (even with reversed unit order & excluded provider) must NOT duplicate live threads.
+  const replay = await upgraded.dispatch_execute({
+    manifest: {
+      ...manifest,
+      excludeProviders: ["openai"],
+      units: [manifest.units[1], manifest.units[0]],
+    },
+  });
+  expect(replay).toMatchObject({
+    executed: true,
+    status: "duplicate-dispatch",
+    duplicateDispatch: true,
+    unitThreads: { report: "thread-legacy-report", format: "thread-legacy-format" },
+  });
+  expect(spawnThread).not.toHaveBeenCalled();
+
+  // A distinct dispatch with different prompt content after upgrade must NOT falsely match the legacy receipt.
+  const kvChangedPrompt = memoryKv();
+  await kvChangedPrompt.set("harness:dispatch:receipts", [legacyReceipt]);
+  const changedSpawn = vi.fn(async () => JSON.stringify({ id: "thread-distinct-prompt" }));
+  const upgradedDistinct = createHarnessService({
+    store: createHarnessStore(kvChangedPrompt),
+    spawnThread: changedSpawn,
+    isThreadAlive: async (id) => aliveThreads.has(id) || id === "thread-distinct-prompt",
+  });
+  const distinct = await upgradedDistinct.dispatch_execute({
+    manifest: {
+      ...manifest,
+      units: manifest.units.map((u) => ({ ...u, prompt: `${u.prompt} (changed)` })),
+    },
+  });
+  expect(distinct).toMatchObject({ executed: true, status: "executed", duplicateDispatch: false });
+  expect(changedSpawn).toHaveBeenCalledTimes(2);
+
+  // Partial legacy receipt (only report live, format missing) resumes only format by unitId.
+  const kvPartial = memoryKv();
+  const storePartial = createHarnessStore(kvPartial);
+  const partialLegacy = {
+    ...rawReceipt,
+    executed: true,
+    units: rawReceipt.units.map((u) => ({
+      ...u,
+      spawnedThreadId: u.id === "report" ? "thread-legacy-report" : null,
+    })),
+  };
+  await kvPartial.set("harness:dispatch:receipts", [partialLegacy]);
+  const partialSpawn = vi.fn(async () => JSON.stringify({ id: "thread-new-format" }));
+  const upgradedPartial = createHarnessService({
+    store: storePartial,
+    spawnThread: partialSpawn,
+    isThreadAlive: async (id) => id === "thread-legacy-report" || id === "thread-new-format",
+  });
+  const resumed = await upgradedPartial.dispatch_execute({
+    manifest: { ...manifest, units: [manifest.units[1], manifest.units[0]] },
+  });
+  expect(resumed).toMatchObject({
+    executed: true,
+    status: "executed",
+    unitThreads: { report: "thread-legacy-report", format: "thread-new-format" },
+  });
+  expect(partialSpawn).toHaveBeenCalledTimes(1);
+});
+
+it("carries manifest priorRoundsUsed from admission to Task visit confirmation so graph sees 4/4 on return", async () => {
+  const comments: Array<{ body: string }> = [];
+  const taskRoundStore = {
+    async readComments() { return comments; },
+    async addComment(_taskKey: string, body: string) { comments.push({ body }); },
+  };
+  let seq = 0;
+  const spawnThread = vi.fn(async () => JSON.stringify({ id: `thread-prior-${++seq}` }));
+  const service = createHarnessService({ store: createHarnessStore(memoryKv()), spawnThread, taskRoundStore });
+
+  // Graph already used 3 visits (declared via priorRoundsUsed); native takes visit 4/4.
+  const manifest = {
+    taskKey: "TASK-PRIOR-3",
+    projectId: "project-demo",
+    request: "Final native visit after 3 graph visits",
+    operationKind: "rework" as const,
+    priorRoundsUsed: { u1: 3 },
+    units: [{ id: "u1", title: "Unit 1", ownedPaths: ["src/u1.ts"], prompt: "Fix after 3 graph rounds" }],
+  };
+  const fourth = await service.dispatch_execute({ manifest });
+  expect(fourth).toMatchObject({ executed: true, status: "executed" });
+
+  // Task comment persisted MUST record roundsUsed: 4 (not 1), so graph and subsequent calls see cap reached.
+  const persisted = comments
+    .filter(({ body }) => body.startsWith(ROUND_MARKER))
+    .map(({ body }) => JSON.parse(body.slice(ROUND_MARKER.length)));
+  expect(persisted).toHaveLength(1);
+  expect(persisted[0]).toMatchObject({
+    service: "project-demo",
+    unitId: "u1",
+    phase: "executed",
+    roundsUsed: 4,
+  });
+
+  // Returning to graph or calling native again (even without priorRoundsUsed) must now be blocked at 4/4.
+  const fifth = await service.dispatch_execute({
+    manifest: {
+      taskKey: "TASK-PRIOR-3",
+      projectId: "project-demo",
+      request: "Attempt 5th visit",
+      operationKind: "rework",
+      units: [{ id: "u1", title: "Unit 1", ownedPaths: ["src/u1.ts"], prompt: "Should block 5th visit" }],
+    },
+  });
+  expect(fifth).toMatchObject({
+    executed: false,
+    status: "blocked",
+    prepared: { ready: false, blockedBy: "rework-churn" },
+  });
+});
+
+it("persists unsynced Task visits on transient write failure and reconciles them idempotently after restart", async () => {
+  const kv = memoryKv();
+  const comments: Array<{ body: string }> = [];
+  let failAdd = true;
+  const taskRoundStore = {
+    async readComments() { return comments; },
+    async addComment(_taskKey: string, body: string) {
+      if (failAdd) throw new Error("Tasks service transiently unavailable");
+      comments.push({ body });
+    },
+  };
+  const spawnThread = vi.fn(async () => JSON.stringify({ id: "thread-sync-1" }));
+  const manifest = {
+    taskKey: "TASK-SYNC-RETRY",
+    projectId: "project-demo",
+    request: "Persist native visit across transient Task write failure",
+    operationKind: "new-wave" as const,
+    units: [{ id: "u1", title: "Unit 1", ownedPaths: ["src/u1.ts"], prompt: "Implement u1" }],
+  };
+
+  const firstSvc = createHarnessService({ store: createHarnessStore(kv), spawnThread, taskRoundStore });
+  const first = await firstSvc.dispatch_execute({ manifest });
+  expect(first).toMatchObject({ executed: true, status: "executed", unitThreads: { u1: "thread-sync-1" } });
+  expect(comments).toHaveLength(0);
+
+  // Simulate process restart and recovery of Tasks write endpoint.
+  failAdd = false;
+  const restartedSvc = createHarnessService({ store: createHarnessStore(kv), spawnThread, taskRoundStore });
+  const replay1 = await restartedSvc.dispatch_execute({ manifest });
+  expect(replay1).toMatchObject({ status: "duplicate-dispatch", duplicateDispatch: true });
+  expect(comments).toHaveLength(1);
+  expect(JSON.parse(comments[0].body.slice(ROUND_MARKER.length))).toMatchObject({
+    service: "project-demo",
+    unitId: "u1",
+    phase: "executed",
+    roundsUsed: 1,
+  });
+
+  // A second replay must be idempotent and not duplicate the Task round comment.
+  const replay2 = await restartedSvc.dispatch_execute({ manifest });
+  expect(replay2).toMatchObject({ status: "duplicate-dispatch", duplicateDispatch: true });
+  expect(comments).toHaveLength(1);
+  expect(spawnThread).toHaveBeenCalledTimes(1);
+});
+
+it("blocks with a recoverable failure when Tasks is unavailable for a shared-budget task and succeeds once readable", async () => {
+  let available = false;
+  const comments: Array<{ body: string }> = [];
+  const taskRoundStore = {
+    async readComments() {
+      if (!available) throw new Error("Tasks CLI timeout");
+      return comments;
+    },
+    async addComment(_taskKey: string, body: string) { comments.push({ body }); },
+  };
+  const spawnThread = vi.fn(async () => JSON.stringify({ id: "thread-after-recovery" }));
+  const service = createHarnessService({ store: createHarnessStore(memoryKv()), spawnThread, taskRoundStore });
+  const manifest = {
+    taskKey: "TASK-UNAVAIL",
+    projectId: "project-demo",
+    request: "Work under shared budget",
+    operationKind: "rework" as const,
+    units: [{ id: "u1", title: "Unit 1", ownedPaths: ["src/u1.ts"], prompt: "Fix bug" }],
+  };
+
+  const blockedPrepare = await service.dispatch_prepare({ manifest });
+  expect(blockedPrepare).toMatchObject({ ready: false, blockedBy: "budget-unavailable" });
+
+  const blockedExec = await service.dispatch_execute({ manifest });
+  expect(blockedExec).toMatchObject({
+    executed: false,
+    status: "blocked",
+    spawned: [],
+    prepared: { ready: false, blockedBy: "budget-unavailable" },
+  });
+  expect(spawnThread).not.toHaveBeenCalled();
+
+  // Recover Tasks readability -> immediate retry succeeds cleanly.
+  available = true;
+  const recovered = await service.dispatch_execute({ manifest });
+  expect(recovered).toMatchObject({
+    executed: true,
+    status: "executed",
+    unitThreads: { u1: "thread-after-recovery" },
+  });
+  expect(spawnThread).toHaveBeenCalledTimes(1);
+});
+
+it("resolves dispatch_harvest by event execution for out-of-order notifications and pre-bundle failure after an earlier execution", async () => {
+  const store = createHarnessStore(memoryKv());
+  let seq = 0;
+  const spawnThread = vi.fn(async () => JSON.stringify({ id: `thread-exec-${++seq}` }));
+  const service = createHarnessService({ store, spawnThread });
+
+  const exec1 = await service.dispatch_execute({
+    manifest: {
+      taskKey: "TASK-HARV-ORDER",
+      projectId: "project-demo",
+      request: "Execution 1",
+      units: [{ id: "u1", title: "Unit 1", ownedPaths: ["src/u1.ts"], prompt: "Exec 1 prompt" }],
+    },
+  });
+  const exec2 = await service.dispatch_execute({
+    manifest: {
+      taskKey: "TASK-HARV-ORDER",
+      projectId: "project-demo",
+      request: "Execution 2",
+      units: [{ id: "u1", title: "Unit 1", ownedPaths: ["src/u1.ts"], prompt: "Exec 2 prompt" }],
+    },
+  });
+  expect(exec1.prepared.ready && exec2.prepared.ready).toBe(true);
+  if (!exec1.prepared.ready || !exec2.prepared.ready) return;
+
+  // Out-of-order: harvest Execution 2 first, then delayed notification for Execution 1.
+  const h2 = await service.dispatch_harvest({
+    taskKey: "TASK-HARV-ORDER",
+    replayKey: "rk-exec2",
+    execId: exec2.prepared.receiptId,
+    status: "done",
+  });
+  const h1 = await service.dispatch_harvest({
+    taskKey: "TASK-HARV-ORDER",
+    replayKey: "rk-exec1",
+    execId: exec1.prepared.receiptId,
+    status: "failed",
+  });
+  expect(h2.receipt).toMatchObject({
+    execId: exec2.prepared.receiptId,
+    receiptId: exec2.prepared.receiptId,
+    idempotencyKey: exec2.idempotencyKey,
+    preBundle: false,
+    unitThreads: { u1: "thread-exec-2" },
+  });
+  expect(h1.receipt).toMatchObject({
+    execId: exec1.prepared.receiptId,
+    receiptId: exec1.prepared.receiptId,
+    idempotencyKey: exec1.idempotencyKey,
+    preBundle: false,
+    unitThreads: { u1: "thread-exec-1" },
+  });
+
+  // Pre-bundle failure AFTER earlier executions (without matching receipt) must NOT borrow exec2 data!
+  const preBundleWithExecId = await service.dispatch_harvest({
+    taskKey: "TASK-HARV-ORDER",
+    replayKey: "rk-prebundle-explicit",
+    execId: "prebundle-run-3",
+    status: "failed",
+    reason: "Failed before first bundle",
+  });
+  expect(preBundleWithExecId.receipt).toMatchObject({
+    execId: "prebundle-run-3",
+    receiptId: null,
+    idempotencyKey: null,
+    preBundle: true,
+    unitThreads: {},
+  });
+
+  const preBundleWithoutExecId = await service.dispatch_harvest({
+    taskKey: "TASK-HARV-ORDER",
+    replayKey: "rk-prebundle-no-execid",
+    status: "failed",
+    reason: "Failed before dispatch receipt existed",
+  });
+  expect(preBundleWithoutExecId.receipt).toMatchObject({
+    execId: "rk-prebundle-no-execid",
+    receiptId: null,
+    idempotencyKey: null,
+    preBundle: true,
+    unitThreads: {},
+  });
+});
+
+it("does not reuse an archived/dead coordinator on partial resume and spawns a fresh coordinator parent", async () => {
+  const store = createHarnessStore(memoryKv());
+  const aliveThreads = new Set(["thread-coord-old", "thread-u1-live", "thread-coord-new", "thread-u2-new"]);
+  const spawnThread = vi.fn(async (_argv: string[]) => JSON.stringify({ id: "thread-fallback" }))
+    .mockResolvedValueOnce(JSON.stringify({ id: "thread-coord-old" }))
+    .mockResolvedValueOnce(JSON.stringify({ id: "thread-u1-live" }))
+    .mockRejectedValueOnce(new Error("Temporary failure on u2"))
+    .mockResolvedValueOnce(JSON.stringify({ id: "thread-coord-new" }))
+    .mockResolvedValueOnce(JSON.stringify({ id: "thread-u2-new" }));
+
+  const service = createHarnessService({
+    store,
+    spawnThread,
+    isThreadAlive: async (id) => aliveThreads.has(id),
+  });
+  const manifest = {
+    ...dispatchManifest,
+    taskKey: "EX-DEAD-COORD",
+    projectId: "project-demo",
+    coordinator: { enabled: true },
+  };
+
+  const partial = await service.dispatch_execute({ manifest });
+  expect(partial).toMatchObject({
+    executed: true,
+    status: "partial",
+    coordinatorThreadId: "thread-coord-old",
+    unitThreads: { report: "thread-u1-live" },
+    failures: [{ unitId: "format" }],
+  });
+
+  // Archive / kill the old coordinator before partial resume.
+  aliveThreads.delete("thread-coord-old");
+
+  const resumed = await service.dispatch_execute({ manifest });
+  expect(resumed).toMatchObject({
+    executed: true,
+    status: "executed",
+    coordinatorThreadId: "thread-coord-new",
+    unitThreads: { report: "thread-u1-live", format: "thread-u2-new" },
+  });
+  expect(spawnThread).toHaveBeenCalledTimes(5);
+  const resumedUnitArgv = spawnThread.mock.calls[4][0];
+  expect(resumedUnitArgv).not.toContain("thread-coord-old");
+  expect(resumedUnitArgv.slice(resumedUnitArgv.indexOf("--parent-thread"), resumedUnitArgv.indexOf("--parent-thread") + 2))
+    .toEqual(["--parent-thread", "thread-coord-new"]);
+});
+
+it("resolves relative promptFile paths in request context, rejects missing promptFile, and delivers verified file contents to the spawned unit", async () => {
+  const dir = await mkdtemp(join(tmpdir(), "bb-harness-rel-prompt-"));
+  try {
+    const promptsDir = join(dir, "prompts");
+    await mkdir(promptsDir, { recursive: true });
+    const verifiedText = "Verified relative prompt file instructions #42";
+    await writeFile(join(promptsDir, "u1.md"), `${verifiedText}\n`, "utf8");
+
+    const deliveredPrompts: string[] = [];
+    const spawnThread = vi.fn(async (argv: string[]) => {
+      const file = argv[argv.indexOf("--prompt-file") + 1];
+      deliveredPrompts.push(await readFile(file, "utf8"));
+      return JSON.stringify({ id: "thread-prompt-ok" });
+    });
+    const service = createHarnessService({ store: createHarnessStore(memoryKv()), spawnThread });
+
+    // Missing promptFile must fail before execution.
+    const missingManifest = {
+      taskKey: "EX-PROMPT-1",
+      projectId: "project-demo",
+      request: "Run missing prompt",
+      units: [{ id: "u1", title: "U1", ownedPaths: ["src/u1.ts"], promptFile: "prompts/does-not-exist.md" }],
+    };
+    await expect(service.dispatch_execute({ manifest: missingManifest, cwd: dir })).rejects.toThrow(/promptFile|exist|not found/i);
+    await expect(service.dispatch_prepare({ manifest: missingManifest, cwd: dir })).rejects.toThrow(/promptFile|exist|not found/i);
+    expect(spawnThread).not.toHaveBeenCalled();
+
+    // Relative promptFile resolved against CLI cwd delivers exact verified bytes to the spawned unit.
+    const validManifest = {
+      taskKey: "EX-PROMPT-2",
+      projectId: "project-demo",
+      request: "Run relative prompt",
+      units: [{ id: "u1", title: "U1", ownedPaths: ["src/u1.ts"], promptFile: "prompts/u1.md" }],
+    };
+    await writeFile(join(dir, "manifest.json"), JSON.stringify(validManifest), "utf8");
+    const cliResult = await runHarnessCli(["dispatch", "manifest.json", "--execute", "--json"], {
+      service,
+      cwd: dir,
+    });
+    expect(cliResult.exitCode).toBe(0);
+    expect(spawnThread).toHaveBeenCalledTimes(1);
+    expect(deliveredPrompts[0]).toContain(verifiedText);
+    expect(deliveredPrompts[0]).not.toContain("Follow the instructions in prompt file:");
+
+    // Relative promptFile located next to a manifest in a subdirectory is also resolved cleanly.
+    const subDir = join(dir, "waves");
+    await mkdir(subDir, { recursive: true });
+    const subText = "Verified manifest-relative prompt instructions #99";
+    await writeFile(join(subDir, "sub-unit.md"), `${subText}\n`, "utf8");
+    await writeFile(join(subDir, "wave.json"), JSON.stringify({
+      taskKey: "EX-PROMPT-3",
+      projectId: "project-demo",
+      request: "Run manifest-relative prompt",
+      units: [{ id: "u1", title: "U1", ownedPaths: ["src/u1.ts"], promptFile: "sub-unit.md" }],
+    }), "utf8");
+    const subCli = await runHarnessCli(["dispatch", "waves/wave.json", "--execute", "--json"], {
+      service,
+      cwd: dir,
+    });
+    expect(subCli.exitCode).toBe(0);
+    expect(spawnThread).toHaveBeenCalledTimes(2);
+    expect(deliveredPrompts[1]).toContain(subText);
   } finally {
     await rm(dir, { recursive: true, force: true });
   }

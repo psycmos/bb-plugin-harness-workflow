@@ -333,6 +333,37 @@ describe("computeDispatchIdempotencyKey", () => {
     expect(v1).not.toBe(diffOp);
     expect(v1).not.toBe(diffUnitId);
   });
+
+  it("rejects promptFile units when verified file bytes are missing instead of hashing the path", () => {
+    const manifest = DispatchManifestSchema.parse({
+      projectId: "project-demo",
+      taskKey: "EX-109",
+      request: "Run from prompt file",
+      operationKind: "new-wave",
+      units: [{ id: "u1", title: "Task", ownedPaths: ["src/x.ts"], promptFile: "prompts/missing.md" }],
+    });
+    expect(() => computeDispatchIdempotencyKey(manifest)).toThrow(/promptFile|bytes/i);
+    expect(() => prepareDispatch(manifest, { pluginDir, models: DEFAULT_MODELS })).toThrow(/promptFile|bytes/i);
+  });
+
+  it("delivers verified promptFile content into prepared unit promptText", () => {
+    const manifest = DispatchManifestSchema.parse({
+      projectId: "project-demo",
+      taskKey: "EX-110",
+      request: "Run from verified prompt file",
+      operationKind: "new-wave",
+      units: [{ id: "u1", title: "Task", ownedPaths: ["src/x.ts"], promptFile: "prompts/u1.md" }],
+    });
+    const prepared = prepareDispatch(manifest, {
+      pluginDir,
+      models: DEFAULT_MODELS,
+      promptFileContents: { "prompts/u1.md": Buffer.from("Exact verified unit instructions v1", "utf8") },
+    });
+    expect(prepared.ready).toBe(true);
+    if (!prepared.ready) return;
+    expect(prepared.units[0].promptText).toContain("Exact verified unit instructions v1");
+    expect(prepared.units[0].promptText).not.toContain("Follow the instructions in prompt file:");
+  });
 });
 
 describe("prepareDispatch", () => {

@@ -184,6 +184,19 @@ function resolvePromptFileBytes(
   return typeof content === "string" ? Buffer.from(content, "utf8") : content;
 }
 
+function requirePromptFileBytes(
+  unit: Pick<DispatchUnit, "id" | "promptFile">,
+  promptFileContents?: Readonly<Record<string, Buffer | string>>,
+): Buffer | null {
+  const file = unit.promptFile?.trim();
+  if (!file) return null;
+  const bytes = resolvePromptFileBytes(unit, promptFileContents);
+  if (bytes === null) {
+    throw new Error(`Missing verified promptFile bytes for unit ${unit.id}.`);
+  }
+  return bytes;
+}
+
 export function computeDispatchIdempotencyKey(
   manifestInput: DispatchManifestInput | DispatchManifest,
   options: { promptFileContents?: Readonly<Record<string, Buffer | string>> } = {},
@@ -192,14 +205,12 @@ export function computeDispatchIdempotencyKey(
   const sortedUnits = [...manifest.units].sort((a, b) => a.id.localeCompare(b.id));
   const sortedUnitIds = sortedUnits.map((unit) => unit.id);
   const contentUnits = sortedUnits.map((unit) => {
-    const promptBytes = resolvePromptFileBytes(unit, options.promptFileContents);
+    const promptBytes = requirePromptFileBytes(unit, options.promptFileContents);
     const inlinePrompt = unit.prompt?.trim() ?? "";
-    const promptFileRef = unit.promptFile?.trim() ?? "";
     const promptDigest = createHash("sha256")
       .update(JSON.stringify({
         inline: inlinePrompt ? createHash("sha256").update(inlinePrompt, "utf8").digest("hex") : null,
         fileBytes: promptBytes !== null ? createHash("sha256").update(promptBytes).digest("hex") : null,
-        fileRef: promptBytes === null && promptFileRef ? promptFileRef : null,
       }))
       .digest("hex");
     return {
@@ -246,10 +257,14 @@ function buildUnitPromptText(
     taskKey: string | null;
     workspace: ResolvedUnitWorkspace;
     requiresBlindReview: boolean;
+    promptFileText?: string | null;
   },
 ): string {
-  const basePrompt = unit.prompt?.trim()
-    || `Follow the instructions in prompt file: ${unit.promptFile?.trim() ?? ""}`;
+  const parts = [unit.prompt?.trim() ?? "", meta.promptFileText?.trim() ?? ""].filter(Boolean);
+  if (parts.length === 0) {
+    throw new Error(`Missing verified prompt content for unit ${unit.id}.`);
+  }
+  const basePrompt = parts.join("\n\n");
   const footer = [
     "## Dispatch Receipt",
     `- Receipt ID: ${meta.receiptId}`,
@@ -270,6 +285,12 @@ export function prepareDispatch(
   deps: PrepareDispatchDeps,
 ): PrepareDispatchResult {
   const manifest = DispatchManifestSchema.parse(manifestInput);
+  for (const unit of manifest.units) {
+    const promptBytes = requirePromptFileBytes(unit, deps.promptFileContents);
+    if (promptBytes !== null && promptBytes.toString("utf8").trim().length === 0 && !unit.prompt?.trim()) {
+      throw new Error(`Empty promptFile content for unit ${unit.id}.`);
+    }
+  }
   const excludedProviders = normalizeExcludedProviders(manifest.excludeProviders);
   const warnings: string[] = [];
 
@@ -505,6 +526,7 @@ export function prepareDispatch(
   const units: PreparedDispatchUnit[] = staged.map(({
     unit, assignment, workspace, projectId, skills, requiresBlindReview,
   }) => {
+    const promptBytes = resolvePromptFileBytes(unit, deps.promptFileContents);
     const promptFilePath = unit.promptFile?.trim()
       || (deps.promptDir ? join(deps.promptDir, `${receiptId}-${unit.id}.md`) : `${receiptId}-${unit.id}.md`);
     const promptText = buildUnitPromptText(unit, skills, {
@@ -515,6 +537,7 @@ export function prepareDispatch(
       taskKey,
       workspace,
       requiresBlindReview,
+      promptFileText: promptBytes !== null ? promptBytes.toString("utf8") : null,
     });
     const spawnTitle = taskKey ? `[${taskKey}] ${unit.id}: ${unit.title}` : `${unit.id}: ${unit.title}`;
     const spawnArgs = buildSpawnArgv({
