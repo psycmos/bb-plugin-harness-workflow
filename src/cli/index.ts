@@ -1,6 +1,6 @@
-import { constants } from "node:fs";
+import { constants, existsSync } from "node:fs";
 import * as fs from "node:fs/promises";
-import { basename, join, resolve } from "node:path";
+import { basename, dirname, isAbsolute, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { parseArgs } from "node:util";
 import { parse } from "yaml";
@@ -9,6 +9,7 @@ import { AttentionKindSchema, AttentionSeveritySchema, type AttentionItem, type 
 import { normalizeExcludedProviders, profileIdSchema } from "../engine";
 import { ReceiptUnitReviewSchema } from "../auditor";
 import { DispatchManifestSchema } from "../dispatch/types";
+import { NativeHarvestStatusSchema } from "../server/storage";
 import { ContextOperationKindSchema, ContextPolicySchema } from "../watchdog/types";
 import { GuardModeSchema } from "../guard";
 import type { createHarnessService } from "../../server";
@@ -22,7 +23,7 @@ export interface HarnessCliDeps {
     "guard_get" | "guard_update_config" | "checkGuard" | "diagnostics" |
     "attention_list" | "attention_add" | "attention_resolve" | "attention_clear_resolved" |
     "watchdog_get" | "watchdog_update_config" | "watchdog_check" |
-    "dispatch_prepare" | "dispatch_execute" | "compliance_status" | "compliance_record_review" | "compliance_archive_receipt" | "compliance_close_receipt">;
+    "dispatch_prepare" | "dispatch_execute" | "dispatch_harvest" | "compliance_status" | "compliance_record_review" | "compliance_archive_receipt" | "compliance_close_receipt">;
   fs?: {
     readFile?(path: string, encoding: "utf8"): Promise<string>;
     readdir?(path: string): Promise<string[]>;
@@ -44,6 +45,7 @@ const commands = [
   { name: "watchdog config", summary: "Show or update context policy and limits", usage: "bb harness watchdog config [--policy progressive|advisory|strict] [--soft-tokens N] [--soft-percent N] [--hard-tokens N] [--hard-percent N] [--max-rework-rounds N] [--json]" },
   { name: "watchdog check", summary: "Check context before an operation", usage: 'bb harness watchdog check [--thread <id>] [--used-tokens N] [--window N] [--active-children N] [--operation new-wave|review|rework|cleanup] [--override "<reason>"] [--json]' },
   { name: "dispatch", summary: "Prepare a dispatch or explicitly execute it", usage: 'bb harness dispatch <manifest.json> [--execute] [--coordinator | --coordinator-thread <id>] [--approved-by-owner] [--exclude-provider a,b] [--override-context-limit "<reason>"] [--override-rework-limit "<reason>"] [--approval-id <id>] [--thread <id>] [--used-tokens N] [--window N] [--json]' },
+  { name: "dispatch harvest", summary: "Record an idempotent terminal harvest receipt for a native dispatch", usage: 'bb harness dispatch harvest --task <KEY> --replay-key <key> [--exec-id <id>] [--status failed|stopped|done|terminal|cancelled] [--reason "<text>"] [--out-dir <dir>] [--json]' },
   { name: "compliance status", summary: "Show dispatch receipts, findings and pending reviews", usage: "bb harness compliance status [--json]" },
   { name: "compliance review", summary: "Record a blind review verdict", usage: "bb harness compliance review <receiptId> --unit <unitId> --verdict PASS|REWORK|CHURN --lab <lab> [--reviewer-thread <id>] [--keep-superseded] [--no-archive] [--json]" },
   { name: "compliance archive", summary: "Archive all threads recorded on a dispatch receipt", usage: "bb harness compliance archive <receiptId> [--json]" },
@@ -109,6 +111,10 @@ const optionDefinitions = {
   "override-context-limit": { type: "string" },
   "approval-id": { type: "string" },
   "override-rework-limit": { type: "string" },
+  "replay-key": { type: "string" },
+  "exec-id": { type: "string" },
+  reason: { type: "string" },
+  "out-dir": { type: "string" },
   unit: { type: "string" },
   verdict: { type: "string" },
   lab: { type: "string" },
@@ -260,7 +266,8 @@ export async function runHarnessCli(
     const { values, positionals } = parseArgs({ args: argv, options: optionDefinitions, allowPositionals: true });
     const [command, ...args] = positionals;
     if (values.help || command === undefined || command === "help") return reply({ help }, help);
-    const group = ["plan", "guard", "skills", "attention", "watchdog", "compliance"].includes(command);
+    const group = ["plan", "guard", "skills", "attention", "watchdog", "compliance"].includes(command)
+      || (command === "dispatch" && args[0] === "harvest");
     const verb = group ? `${command} ${args.shift() ?? ""}` : command;
     const spec = commands.find(({ name }) => name === verb);
     if (!spec) return fail(`Unknown command: ${verb}. Run bb harness help.`);
@@ -350,16 +357,34 @@ export async function runHarnessCli(
         ].join("\n"), evaluation.action === "block" ? 2 : 0);
       }
       case "dispatch": {
-        const content = await readPlanFile(resolve(cwd ?? process.cwd(), args[0]), fileSystem);
+        const requestCwd = resolve(cwd ?? process.cwd());
+        const manifestPath = resolve(requestCwd, args[0]);
+        const manifestDir = dirname(manifestPath);
+        const content = await readPlanFile(manifestPath, fileSystem);
         let decoded: unknown;
         try { decoded = JSON.parse(content); } catch { return fail("Invalid dispatch manifest JSON."); }
-        const manifest = DispatchManifestSchema.parse(decoded);
+        const parsedManifest = DispatchManifestSchema.parse(decoded);
+        const manifest = manifestDir !== requestCwd
+          ? {
+              ...parsedManifest,
+              units: parsedManifest.units.map((unit) => {
+                const file = unit.promptFile?.trim();
+                if (!file || isAbsolute(file)) return unit;
+                const relativeToManifest = resolve(manifestDir, file);
+                const relativeToCwd = resolve(requestCwd, file);
+                if (!existsSync(relativeToCwd) && existsSync(relativeToManifest)) {
+                  return { ...unit, promptFile: relativeToManifest };
+                }
+                return unit;
+              }),
+            }
+          : parsedManifest;
         const requestedCoordinatorId = values["coordinator-thread"];
         const coordinator = values.coordinator || requestedCoordinatorId !== undefined
           ? { ...manifest.coordinator, enabled: true, threadId: requestedCoordinatorId ?? manifest.coordinator?.threadId }
           : manifest.coordinator;
         const request = {
-          ...context(), pluginDir,
+          ...context(), pluginDir, cwd: requestCwd,
           manifest: {
             ...manifest, coordinator, projectId: manifest.projectId ?? projectId,
             excludeProviders: normalizeExcludedProviders([...manifest.excludeProviders, ...(exclusions ?? [])]),
@@ -375,13 +400,35 @@ export async function runHarnessCli(
         if (!prepared.ready) return reply(result, `Blocked (${prepared.blockedBy}): ${prepared.reason}`, 2);
         const spawned = new Map(execution?.spawned.map(({ unitId, threadId }) => [unitId, threadId]));
         const coordinatorThreadId = execution?.coordinatorThreadId ?? (coordinator?.enabled ? coordinator.threadId : undefined);
+        const heading = execution?.status === "duplicate-dispatch"
+          ? `Duplicate dispatch (duplicate-dispatch) ${prepared.receiptId} (${prepared.mode})`
+          : `${execution ? "Dispatch" : "Prepared"} ${prepared.receiptId} (${prepared.mode})`;
         return reply(result, [
-          `${execution ? "Dispatch" : "Prepared"} ${prepared.receiptId} (${prepared.mode})`,
+          heading,
           ...(coordinatorThreadId ? [`  Coordinator: ${coordinatorThreadId}`] : []),
           ...prepared.units.map(({ id, author }) => `  ${id}: ${spawned.get(id) ?? author.modelId}`),
           ...prepared.warnings,
           ...(execution?.failures ?? []).map(({ unitId, error }) => `  ${unitId}: ${error}`),
         ].join("\n"), execution?.failures?.length ? 1 : 0);
+      }
+      case "dispatch harvest": {
+        if (!values.task?.trim()) return fail("Dispatch harvest requires --task.");
+        if (!values["replay-key"]?.trim()) return fail("Dispatch harvest requires --replay-key.");
+        const status = NativeHarvestStatusSchema.optional().parse(values.status);
+        const outDir = values["out-dir"] ? resolve(cwd ?? process.cwd(), values["out-dir"]) : undefined;
+        const result = await service.dispatch_harvest({
+          taskKey: values.task,
+          replayKey: values["replay-key"],
+          execId: values["exec-id"],
+          status,
+          reason: values.reason,
+          outDir,
+        });
+        const { receipt, deduplicated, receiptPath } = result;
+        return reply(result, [
+          `Harvested ${receipt.harvestId} (${receipt.status}, ${deduplicated ? "deduplicated" : "created"}) for ${receipt.taskKey} [replay=${receipt.replayKey}]`,
+          ...(receiptPath ? [`  Receipt: ${receiptPath}`] : []),
+        ].join("\n"));
       }
       case "compliance status": {
         const result = await service.compliance_status(null);

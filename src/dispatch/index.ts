@@ -11,6 +11,7 @@ import {
 } from "../engine/index";
 import {
   DispatchManifestSchema,
+  type DispatchManifest,
   type DispatchManifestInput,
   type DispatchReceiptPayload,
   type DispatchReceiptUnitPayload,
@@ -144,6 +145,7 @@ function canonicalize(value: unknown): unknown {
 
 export function computeDispatchReceiptHash(payload: DispatchReceiptPayload): string {
   const normalized: DispatchReceiptPayload = {
+    idempotencyKey: payload.idempotencyKey,
     mode: payload.mode,
     operationKind: payload.operationKind,
     taskKey: payload.taskKey,
@@ -172,6 +174,79 @@ export function computeDispatchReceiptHash(payload: DispatchReceiptPayload): str
   return createHash("sha256").update(JSON.stringify(canonicalize(normalized))).digest("hex");
 }
 
+function resolvePromptFileBytes(
+  unit: Pick<DispatchUnit, "id" | "promptFile">,
+  promptFileContents?: Readonly<Record<string, Buffer | string>>,
+): Buffer | null {
+  const file = unit.promptFile?.trim();
+  if (!file || !promptFileContents) return null;
+  const content = promptFileContents[file] ?? promptFileContents[unit.id];
+  if (content === undefined) return null;
+  return typeof content === "string" ? Buffer.from(content, "utf8") : content;
+}
+
+function requirePromptFileBytes(
+  unit: Pick<DispatchUnit, "id" | "promptFile">,
+  promptFileContents?: Readonly<Record<string, Buffer | string>>,
+): Buffer | null {
+  const file = unit.promptFile?.trim();
+  if (!file) return null;
+  const bytes = resolvePromptFileBytes(unit, promptFileContents);
+  if (bytes === null) {
+    throw new Error(`Missing verified promptFile bytes for unit ${unit.id}.`);
+  }
+  return bytes;
+}
+
+export function computeDispatchIdempotencyKey(
+  manifestInput: DispatchManifestInput | DispatchManifest,
+  options: { promptFileContents?: Readonly<Record<string, Buffer | string>> } = {},
+): string {
+  const manifest = DispatchManifestSchema.parse(manifestInput);
+  const sortedUnits = [...manifest.units].sort((a, b) => a.id.localeCompare(b.id));
+  const sortedUnitIds = sortedUnits.map((unit) => unit.id);
+  const contentUnits = sortedUnits.map((unit) => {
+    const promptBytes = requirePromptFileBytes(unit, options.promptFileContents);
+    const inlinePrompt = unit.prompt?.trim() ?? "";
+    const promptDigest = createHash("sha256")
+      .update(JSON.stringify({
+        inline: inlinePrompt ? createHash("sha256").update(inlinePrompt, "utf8").digest("hex") : null,
+        fileBytes: promptBytes !== null ? createHash("sha256").update(promptBytes).digest("hex") : null,
+      }))
+      .digest("hex");
+    return {
+      id: unit.id,
+      title: unit.title,
+      kind: unit.kind,
+      tier: unit.tier,
+      domain: unit.domain,
+      ownedPaths: [...unit.ownedPaths].sort(),
+      verifyCmd: unit.verifyCmd,
+      projectId: unit.projectId ?? manifest.projectId ?? null,
+      workspacePath: unit.workspacePath?.trim() || null,
+      baseBranch: unit.baseBranch?.trim() || manifest.baseBranch,
+      extraSkills: [...unit.extraSkills].sort(),
+      promptDigest,
+    };
+  });
+  const contentHash = createHash("sha256")
+    .update(JSON.stringify(canonicalize({
+      mode: manifest.mode,
+      request: manifest.request,
+      units: contentUnits,
+    })))
+    .digest("hex");
+  return createHash("sha256")
+    .update(JSON.stringify(canonicalize({
+      projectId: manifest.projectId ?? null,
+      taskKey: manifest.taskKey || null,
+      sortedUnitIds,
+      operationKind: manifest.operationKind,
+      contentHash,
+    })))
+    .digest("hex");
+}
+
 function buildUnitPromptText(
   unit: DispatchUnit,
   skills: ResolvedUnitSkills,
@@ -183,10 +258,14 @@ function buildUnitPromptText(
     taskKey: string | null;
     workspace: ResolvedUnitWorkspace;
     requiresBlindReview: boolean;
+    promptFileText?: string | null;
   },
 ): string {
-  const basePrompt = unit.prompt?.trim()
-    || `Follow the instructions in prompt file: ${unit.promptFile?.trim() ?? ""}`;
+  const parts = [unit.prompt?.trim() ?? "", meta.promptFileText?.trim() ?? ""].filter(Boolean);
+  if (parts.length === 0) {
+    throw new Error(`Missing verified prompt content for unit ${unit.id}.`);
+  }
+  const basePrompt = parts.join("\n\n");
   const footer = [
     "## Dispatch Receipt",
     `- Receipt ID: ${meta.receiptId}`,
@@ -207,6 +286,12 @@ export function prepareDispatch(
   deps: PrepareDispatchDeps,
 ): PrepareDispatchResult {
   const manifest = DispatchManifestSchema.parse(manifestInput);
+  for (const unit of manifest.units) {
+    const promptBytes = requirePromptFileBytes(unit, deps.promptFileContents);
+    if (promptBytes !== null && promptBytes.toString("utf8").trim().length === 0 && !unit.prompt?.trim()) {
+      throw new Error(`Empty promptFile content for unit ${unit.id}.`);
+    }
+  }
   const excludedProviders = normalizeExcludedProviders(manifest.excludeProviders);
   const warnings: string[] = [];
 
@@ -414,7 +499,11 @@ export function prepareDispatch(
     return { unit, assignment, workspace, projectId, skills, requiresBlindReview, receiptUnit };
   });
 
+  const idempotencyKey = computeDispatchIdempotencyKey(manifest, {
+    promptFileContents: deps.promptFileContents,
+  });
   const receiptHash = computeDispatchReceiptHash({
+    idempotencyKey,
     mode: manifest.mode,
     operationKind: manifest.operationKind,
     taskKey,
@@ -425,8 +514,13 @@ export function prepareDispatch(
       parentThreadId: deps.parentThreadId ?? null,
       projectId: manifest.projectId ?? null,
       ...(manifest.coordinator?.enabled ? { coordinator: manifest.coordinator } : {}),
-      promptHashes: staged.map(({ unit }) => createHash("sha256")
-        .update(JSON.stringify([unit.prompt?.trim() ?? "", unit.promptFile?.trim() ?? ""])).digest("hex")),
+      promptHashes: staged.map(({ unit }) => {
+        const promptBytes = resolvePromptFileBytes(unit, deps.promptFileContents);
+        const parts = promptBytes !== null
+          ? [unit.prompt?.trim() ?? "", unit.promptFile?.trim() ?? "", createHash("sha256").update(promptBytes).digest("hex")]
+          : [unit.prompt?.trim() ?? "", unit.promptFile?.trim() ?? ""];
+        return createHash("sha256").update(JSON.stringify(parts)).digest("hex");
+      }),
     },
   });
   const receiptId = `dsp-${receiptHash.slice(0, 12)}`;
@@ -434,6 +528,7 @@ export function prepareDispatch(
   const units: PreparedDispatchUnit[] = staged.map(({
     unit, assignment, workspace, projectId, skills, requiresBlindReview,
   }) => {
+    const promptBytes = resolvePromptFileBytes(unit, deps.promptFileContents);
     const promptFilePath = unit.promptFile?.trim()
       || (deps.promptDir ? join(deps.promptDir, `${receiptId}-${unit.id}.md`) : `${receiptId}-${unit.id}.md`);
     const promptText = buildUnitPromptText(unit, skills, {
@@ -444,6 +539,7 @@ export function prepareDispatch(
       taskKey,
       workspace,
       requiresBlindReview,
+      promptFileText: promptBytes !== null ? promptBytes.toString("utf8") : null,
     });
     const spawnTitle = taskKey ? `[${taskKey}] ${unit.id}: ${unit.title}` : `${unit.id}: ${unit.title}`;
     const spawnArgs = buildSpawnArgv({
@@ -491,6 +587,7 @@ export function prepareDispatch(
     blockedBy: null,
     receiptId,
     receiptHash,
+    idempotencyKey,
     mode: manifest.mode,
     operationKind: manifest.operationKind,
     taskKey,

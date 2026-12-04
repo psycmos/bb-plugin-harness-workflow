@@ -34,6 +34,9 @@ export const DispatchTriageRecordSchema = triageRecordSchema;
 export const DispatchBlockedReasonSchema = z.enum([
   "context-budget",
   "rework-churn",
+  "budget-unavailable",
+  "thread-probe-unavailable",
+  "legacy-reconciliation",
   "triage-approval",
   "missing-task-key",
   "invalid-owned-paths",
@@ -99,6 +102,10 @@ export const DispatchManifestSchema = z.object({
   overrideContextLimit: z.string().trim().max(240).nullable().optional(),
   approvalId: z.string().trim().min(1).max(120).optional(),
   overrideReworkLimit: z.string().trim().max(240).nullable().optional(),
+  priorRoundsUsed: z.union([
+    z.number().int().min(0).max(20),
+    z.record(z.string(), z.number().int().min(0).max(20)),
+  ]).optional(),
   units: z.array(DispatchUnitInputSchema).min(1).max(16),
 }).superRefine((manifest, ctx) => {
   const seen = new Set<string>();
@@ -170,6 +177,7 @@ export type DispatchReceiptUnitPayload = {
 };
 
 export type DispatchReceiptPayload = {
+  idempotencyKey?: string;
   mode: DispatchMode;
   operationKind: DispatchOperationKind;
   taskKey: string | null;
@@ -201,6 +209,7 @@ export type PrepareDispatchDeps = {
   roleOverrides?: Partial<Record<RoleId, string>>;
   pluginDir: string;
   promptDir?: string;
+  promptFileContents?: Readonly<Record<string, Buffer | string>>;
   parentThreadId?: string | null;
   now?: Date;
   customVetoKeywords?: readonly string[];
@@ -249,6 +258,7 @@ export type PrepareDispatchReady = {
   blockedBy: null;
   receiptId: string;
   receiptHash: string;
+  idempotencyKey: string;
   mode: DispatchMode;
   operationKind: DispatchOperationKind;
   taskKey: string | null;

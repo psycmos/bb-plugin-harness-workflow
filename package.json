@@ -27,6 +27,7 @@
     "build": "bb plugin build .",
     "typecheck": "tsc --noEmit",
     "test": "vitest run",
+    "verify:all": "tsc --noEmit && bb plugin build . && vitest run",
     "check:leaks": "node scripts/check-zero-leaks.mjs"
   },
   "bb": {

@@ -1,5 +1,5 @@
 import { z } from "zod";
-import { AttentionItemSchema, HISTORY_LIMIT, sanitizeAttentionItem, type AttentionItem } from "../attention";
+import { AttentionItemSchema, HISTORY_LIMIT, SafeThreadIdSchema, sanitizeAttentionItem, type AttentionItem } from "../attention";
 import { DEFAULT_TEAM_TEMPLATES, localeSchema, roleIdSchema, triageRecordSchema } from "../engine";
 import {
   DEFAULT_GUARD_CONFIG, GuardAuditEventSchema, GuardConfigSchema,
@@ -7,7 +7,7 @@ import {
 } from "../guard";
 
 import {
-  DEFAULT_WATCHDOG_CONFIG, ThreadContextSnapshotSchema, WatchdogConfigSchema,
+  ContextOperationKindSchema, DEFAULT_WATCHDOG_CONFIG, ThreadContextSnapshotSchema, WatchdogConfigSchema,
   type ThreadContextSnapshot, type WatchdogConfig,
 } from "../watchdog";
 import { ComplianceFindingSchema, DispatchReceiptSchema, type ComplianceFinding, type DispatchReceipt } from "../auditor";
@@ -57,6 +57,92 @@ const storedAttentionItemSchema = AttentionItemSchema.transform(sanitizeAttentio
 const attentionPriority = (value: unknown) =>
   Number(value !== null && typeof value === "object" && "status" in value && value.status === "open");
 
+export const PendingTaskVisitSchema = z.object({
+  visitKey: z.string().min(1),
+  taskKey: z.string().trim().min(1).max(40),
+  service: z.string().min(1),
+  unitId: z.string().min(1),
+  roundsUsed: z.number().int().min(1).max(20),
+  maxBusinessVisits: z.number().int().min(1).max(20),
+  createdAt: z.iso.datetime(),
+  confirmationKey: z.string().regex(/^[a-f0-9]{64}$/).optional(),
+});
+export type PendingTaskVisit = z.infer<typeof PendingTaskVisitSchema>;
+
+export const DispatchIdempotencyUnitStatusSchema = z.enum(["pending", "confirmed", "uncertain"]);
+export const DispatchIdempotencyUnitSchema = z.object({
+  unitId: z.string().min(1),
+  projectId: z.string().nullable().optional(),
+  threadId: SafeThreadIdSchema.nullable().default(null),
+  status: DispatchIdempotencyUnitStatusSchema,
+  updatedAt: z.iso.datetime(),
+  taskVisit: PendingTaskVisitSchema.optional(),
+});
+export const DispatchIdempotencyRecordSchema = z.object({
+  idempotencyKey: z.string().regex(/^[a-f0-9]{64}$/),
+  receiptId: z.string().min(1),
+  projectId: z.string().nullable(),
+  taskKey: z.string().nullable(),
+  operationKind: ContextOperationKindSchema,
+  unitIds: z.array(z.string().min(1)).min(1),
+  coordinatorThreadId: SafeThreadIdSchema.nullable().default(null),
+  coordinatorStatus: DispatchIdempotencyUnitStatusSchema.default("pending"),
+  coordinatorUpdatedAt: z.iso.datetime().nullable().default(null),
+  admittedPriorVisits: z.record(z.string(), z.number().int().min(0).max(20)).optional(),
+  units: z.record(z.string(), DispatchIdempotencyUnitSchema),
+  createdAt: z.iso.datetime(),
+  updatedAt: z.iso.datetime(),
+});
+export type DispatchIdempotencyUnit = z.infer<typeof DispatchIdempotencyUnitSchema>;
+export type DispatchIdempotencyRecord = z.infer<typeof DispatchIdempotencyRecordSchema>;
+
+const IDEMPOTENCY_KEY_HEX = /^[a-f0-9]{64}$/;
+const idempotencyKeySlot = (key: string) => `harness:dispatch:idempotency:key:${key}`;
+const idempotencyReceiptSlot = (receiptId: string) => `harness:dispatch:idempotency:receipt:${receiptId}`;
+const harvestKeySlot = (harvestId: string) => `harness:dispatch:harvest:key:${harvestId}`;
+const pendingVisitsSlot = (taskKey: string) => `harness:dispatch:pending-visits:${taskKey.trim().toLowerCase()}`;
+
+function idempotencyPriority(value: unknown): number {
+  if (value === null || typeof value !== "object") return 0;
+  const record = value as Partial<DispatchIdempotencyRecord>;
+  if (record.coordinatorStatus === "uncertain" || (record.coordinatorStatus === "confirmed" && Boolean(record.coordinatorThreadId))) {
+    return 1;
+  }
+  if (record.units && typeof record.units === "object") {
+    for (const unit of Object.values(record.units)) {
+      if (unit && (unit.status === "uncertain" || (unit.status === "confirmed" && Boolean(unit.threadId)))) {
+        return 1;
+      }
+    }
+  }
+  return 0;
+}
+
+export const NativeHarvestStatusSchema = z.enum(["failed", "stopped", "done", "terminal", "cancelled"]);
+export const NativeHarvestCursorSchema = z.object({
+  digest: z.string().regex(/^[a-f0-9]{64}$/),
+  next: z.number().int().min(1),
+  total: z.number().int().min(1),
+});
+export const NativeHarvestReceiptSchema = z.object({
+  version: z.literal(2),
+  via: z.literal("nativa"),
+  harvestId: z.string().min(1),
+  execId: z.string().min(1),
+  taskKey: z.string().trim().min(1).max(40),
+  replayKey: z.string().trim().min(1).max(160),
+  status: NativeHarvestStatusSchema,
+  preBundle: z.boolean(),
+  receiptId: z.string().nullable(),
+  idempotencyKey: z.string().regex(/^[a-f0-9]{64}$/).nullable(),
+  harvestedAt: z.iso.datetime(),
+  unitThreads: z.record(z.string(), SafeThreadIdSchema),
+  findings: z.array(ComplianceFindingSchema),
+  cursor: NativeHarvestCursorSchema,
+  reason: z.string().max(500).nullable(),
+});
+export type NativeHarvestReceipt = z.infer<typeof NativeHarvestReceiptSchema>;
+
 function history<T>(
   value: unknown, schema: z.ZodType<T>, limit = HISTORY_LIMIT, priority?: (value: unknown) => number,
 ): T[] {
@@ -88,6 +174,8 @@ interface StoredValues {
   "harness:watchdog:config": WatchdogConfig;
   "harness:watchdog:snapshots": ThreadContextSnapshot[];
   "harness:dispatch:receipts": DispatchReceipt[];
+  "harness:dispatch:idempotency": DispatchIdempotencyRecord[];
+  "harness:dispatch:harvests": NativeHarvestReceipt[];
   "harness:compliance:findings": ComplianceFinding[];
   "harness:attention": AttentionItem[];
   "harness:locale": z.infer<typeof localeSchema>;
@@ -130,6 +218,80 @@ export function createHarnessStore(kv: KvLike, onChanged?: (topic: string) => vo
     },
     setDispatchReceipts(receipts: DispatchReceipt[]) {
       return write("harness:dispatch:receipts", "dispatch", history(receipts, DispatchReceiptSchema, 100));
+    },
+    async getDispatchIdempotencyRecords() {
+      return history(await kv.get("harness:dispatch:idempotency"), DispatchIdempotencyRecordSchema, HISTORY_LIMIT, idempotencyPriority);
+    },
+    async getDispatchIdempotencyRecord(idempotencyKey: string): Promise<DispatchIdempotencyRecord | undefined> {
+      if (IDEMPOTENCY_KEY_HEX.test(idempotencyKey)) {
+        const direct = DispatchIdempotencyRecordSchema.safeParse(await kv.get(idempotencyKeySlot(idempotencyKey)));
+        if (direct.success) return direct.data;
+      }
+      const list = history(await kv.get("harness:dispatch:idempotency"), DispatchIdempotencyRecordSchema, HISTORY_LIMIT, idempotencyPriority);
+      return list.find((entry) => entry.idempotencyKey === idempotencyKey);
+    },
+    async getDispatchIdempotencyRecordByReceiptId(receiptId: string): Promise<DispatchIdempotencyRecord | undefined> {
+      if (receiptId.trim()) {
+        const mappedKey = await kv.get<string>(idempotencyReceiptSlot(receiptId));
+        if (typeof mappedKey === "string" && IDEMPOTENCY_KEY_HEX.test(mappedKey)) {
+          const direct = DispatchIdempotencyRecordSchema.safeParse(await kv.get(idempotencyKeySlot(mappedKey)));
+          if (direct.success) return direct.data;
+        }
+      }
+      const list = history(await kv.get("harness:dispatch:idempotency"), DispatchIdempotencyRecordSchema, HISTORY_LIMIT, idempotencyPriority);
+      return list.find((entry) => entry.receiptId === receiptId);
+    },
+    async upsertDispatchIdempotencyRecord(record: DispatchIdempotencyRecord) {
+      const validated = DispatchIdempotencyRecordSchema.parse(record);
+      await kv.set(idempotencyKeySlot(validated.idempotencyKey), validated);
+      await kv.set(idempotencyReceiptSlot(validated.receiptId), validated.idempotencyKey);
+      const current = history(await kv.get("harness:dispatch:idempotency"), DispatchIdempotencyRecordSchema, HISTORY_LIMIT, idempotencyPriority)
+        .filter(({ idempotencyKey }) => idempotencyKey !== validated.idempotencyKey);
+      await write("harness:dispatch:idempotency", "dispatch", history([...current, validated], DispatchIdempotencyRecordSchema, HISTORY_LIMIT, idempotencyPriority));
+      return validated;
+    },
+    async setDispatchIdempotencyRecords(records: DispatchIdempotencyRecord[]) {
+      const validRecords: DispatchIdempotencyRecord[] = [];
+      for (const entry of records) {
+        const parsed = DispatchIdempotencyRecordSchema.safeParse(entry);
+        if (!parsed.success) continue;
+        validRecords.push(parsed.data);
+        await kv.set(idempotencyKeySlot(parsed.data.idempotencyKey), parsed.data);
+        await kv.set(idempotencyReceiptSlot(parsed.data.receiptId), parsed.data.idempotencyKey);
+      }
+      return write("harness:dispatch:idempotency", "dispatch", history(validRecords, DispatchIdempotencyRecordSchema, HISTORY_LIMIT, idempotencyPriority));
+    },
+    async getDispatchHarvests() {
+      return history(await kv.get("harness:dispatch:harvests"), NativeHarvestReceiptSchema, HISTORY_LIMIT);
+    },
+    async getDispatchHarvest(harvestId: string): Promise<NativeHarvestReceipt | undefined> {
+      if (harvestId.trim()) {
+        const direct = NativeHarvestReceiptSchema.safeParse(await kv.get(harvestKeySlot(harvestId)));
+        if (direct.success) return direct.data;
+      }
+      const list = history(await kv.get("harness:dispatch:harvests"), NativeHarvestReceiptSchema, HISTORY_LIMIT);
+      return list.find((entry) => entry.harvestId === harvestId);
+    },
+    async setDispatchHarvests(harvests: NativeHarvestReceipt[]) {
+      const valid: NativeHarvestReceipt[] = [];
+      for (const entry of harvests) {
+        const parsed = NativeHarvestReceiptSchema.safeParse(entry);
+        if (!parsed.success) continue;
+        valid.push(parsed.data);
+        await kv.set(harvestKeySlot(parsed.data.harvestId), parsed.data);
+      }
+      return write("harness:dispatch:harvests", "dispatch", history(valid, NativeHarvestReceiptSchema, HISTORY_LIMIT));
+    },
+    async getPendingTaskVisits(taskKey: string): Promise<PendingTaskVisit[]> {
+      if (!taskKey.trim()) return [];
+      return history(await kv.get(pendingVisitsSlot(taskKey)), PendingTaskVisitSchema, HISTORY_LIMIT);
+    },
+    async setPendingTaskVisits(taskKey: string, visits: PendingTaskVisit[]): Promise<PendingTaskVisit[]> {
+      if (!taskKey.trim()) return [];
+      const bounded = history(visits, PendingTaskVisitSchema, HISTORY_LIMIT);
+      if (bounded.length !== visits.length) throw new Error("Pending Task visits exceed storage limits or are invalid.");
+      await kv.set(pendingVisitsSlot(taskKey), bounded);
+      return bounded;
     },
     async isReworkApprovalConsumed(id: string) {
       return (await kv.get(`harness:dispatch:consumed-approval:${id}`)) === true;
