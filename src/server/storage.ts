@@ -57,6 +57,18 @@ const storedAttentionItemSchema = AttentionItemSchema.transform(sanitizeAttentio
 const attentionPriority = (value: unknown) =>
   Number(value !== null && typeof value === "object" && "status" in value && value.status === "open");
 
+export const PendingTaskVisitSchema = z.object({
+  visitKey: z.string().min(1),
+  taskKey: z.string().trim().min(1).max(40),
+  service: z.string().min(1),
+  unitId: z.string().min(1),
+  roundsUsed: z.number().int().min(1).max(20),
+  maxBusinessVisits: z.number().int().min(1).max(20),
+  createdAt: z.iso.datetime(),
+  confirmationKey: z.string().regex(/^[a-f0-9]{64}$/).optional(),
+});
+export type PendingTaskVisit = z.infer<typeof PendingTaskVisitSchema>;
+
 export const DispatchIdempotencyUnitStatusSchema = z.enum(["pending", "confirmed", "uncertain"]);
 export const DispatchIdempotencyUnitSchema = z.object({
   unitId: z.string().min(1),
@@ -64,6 +76,7 @@ export const DispatchIdempotencyUnitSchema = z.object({
   threadId: SafeThreadIdSchema.nullable().default(null),
   status: DispatchIdempotencyUnitStatusSchema,
   updatedAt: z.iso.datetime(),
+  taskVisit: PendingTaskVisitSchema.optional(),
 });
 export const DispatchIdempotencyRecordSchema = z.object({
   idempotencyKey: z.string().regex(/^[a-f0-9]{64}$/),
@@ -82,17 +95,6 @@ export const DispatchIdempotencyRecordSchema = z.object({
 });
 export type DispatchIdempotencyUnit = z.infer<typeof DispatchIdempotencyUnitSchema>;
 export type DispatchIdempotencyRecord = z.infer<typeof DispatchIdempotencyRecordSchema>;
-
-export const PendingTaskVisitSchema = z.object({
-  visitKey: z.string().min(1),
-  taskKey: z.string().trim().min(1).max(40),
-  service: z.string().min(1),
-  unitId: z.string().min(1),
-  roundsUsed: z.number().int().min(1).max(20),
-  maxBusinessVisits: z.number().int().min(1).max(20),
-  createdAt: z.iso.datetime(),
-});
-export type PendingTaskVisit = z.infer<typeof PendingTaskVisitSchema>;
 
 const IDEMPOTENCY_KEY_HEX = /^[a-f0-9]{64}$/;
 const idempotencyKeySlot = (key: string) => `harness:dispatch:idempotency:key:${key}`;
@@ -287,6 +289,7 @@ export function createHarnessStore(kv: KvLike, onChanged?: (topic: string) => vo
     async setPendingTaskVisits(taskKey: string, visits: PendingTaskVisit[]): Promise<PendingTaskVisit[]> {
       if (!taskKey.trim()) return [];
       const bounded = history(visits, PendingTaskVisitSchema, HISTORY_LIMIT);
+      if (bounded.length !== visits.length) throw new Error("Pending Task visits exceed storage limits or are invalid.");
       await kv.set(pendingVisitsSlot(taskKey), bounded);
       return bounded;
     },

@@ -1,5 +1,6 @@
 import { execFile } from "node:child_process";
-import { mkdir, mkdtemp, readdir, readFile, rm, symlink, writeFile } from "node:fs/promises";
+import { createHash } from "node:crypto";
+import { link, mkdir, mkdtemp, readdir, readFile, rm, symlink, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { createFakePluginHost } from "@get-bb/plugin-sdk/testing";
@@ -9,6 +10,7 @@ import plugin, {
   parseGraphStudioGraphs, readBbGraphStudioGraphs, readBbThreadContext, ROUND_MARKER, rpcContract,
 } from "../server";
 import { runHarnessCli } from "../src/cli";
+import { computeDispatchReceiptHash, DispatchManifestSchema, type PrepareDispatchReady } from "../src/dispatch";
 import { DEFAULT_GUARD_CONFIG } from "../src/guard";
 import { DEFAULT_MODELS, DEFAULT_TEAM_TEMPLATES } from "../src/engine";
 import { createHarnessStore, HARNESS_CHANGED_CHANNEL, KV_VALUE_LIMIT, type KvLike } from "../src/server/storage";
@@ -1173,6 +1175,29 @@ const dispatchManifest = {
     { id: "format", title: "Format", ownedPaths: ["src/format.ts"], prompt: "Implement formatting." },
   ],
 };
+
+function legacyDispatchHash(input: unknown, prepared: PrepareDispatchReady, promptBytes?: Buffer) {
+  const manifest = DispatchManifestSchema.parse(input);
+  return computeDispatchReceiptHash({
+    mode: prepared.mode, operationKind: prepared.operationKind, taskKey: prepared.taskKey,
+    profile: prepared.profile, excludedProviders: prepared.excludedProviders,
+    executionScope: {
+      parentThreadId: null, projectId: manifest.projectId ?? null,
+      promptHashes: manifest.units.map((unit) => {
+        const parts = [unit.prompt?.trim() ?? "", unit.promptFile?.trim() ?? ""];
+        if (unit.promptFile && promptBytes) parts.push(createHash("sha256").update(promptBytes).digest("hex"));
+        return createHash("sha256").update(JSON.stringify(parts)).digest("hex");
+      }),
+    },
+    units: prepared.units.map((unit) => ({
+      id: unit.id, title: unit.title, kind: unit.kind, tier: unit.tier, domain: unit.domain,
+      ownedPaths: unit.ownedPaths, verifyCmd: unit.verifyCmd,
+      workspaceMode: unit.workspace.mode, workspaceTarget: unit.workspace.target,
+      provider: unit.author.provider, model: unit.author.model, lab: unit.author.lab,
+      reasoningLevel: unit.author.reasoning, requiresBlindReview: unit.requiresBlindReview, skillNames: unit.skills.skillNames,
+    })),
+  });
+}
 
 it("accepts hybrid wave triage in the dispatch RPC output", async () => {
   const { service } = setup();
@@ -2521,7 +2546,7 @@ it("resumes partial spawns by unitId across provider change and reversed unit or
       spawnedProviders.push({ unit, provider });
       return JSON.stringify({ id: `thread-${unit}-${spawnedProviders.length}` });
     });
-    const service = createHarnessService({ store, spawnThread });
+    const service = createHarnessService({ store, spawnThread, promptRoots: [dir] });
 
     // 1) Initial partial spawn: report succeeds, format fails.
     const manifestV1 = {
@@ -3046,8 +3071,10 @@ it("reconciles executed legacy receipts from previous versions by verifiable ide
   expect(prepared.ready).toBe(true);
   if (!prepared.ready) return;
   const [rawReceipt] = await store.getDispatchReceipts();
+  const receiptHash = legacyDispatchHash(manifest, prepared);
   const legacyReceipt = {
     ...rawReceipt,
+    id: `dsp-${receiptHash.slice(0, 12)}`, receiptHash,
     executed: true,
     units: rawReceipt.units.map((u) => ({
       ...u,
@@ -3075,9 +3102,13 @@ it("reconciles executed legacy receipts from previous versions by verifiable ide
     executed: true,
     status: "duplicate-dispatch",
     duplicateDispatch: true,
+    prepared: { receiptId: legacyReceipt.id },
     unitThreads: { report: "thread-legacy-report", format: "thread-legacy-format" },
   });
   expect(spawnThread).not.toHaveBeenCalled();
+  expect(await upgraded.dispatch_harvest({
+    taskKey: manifest.taskKey, replayKey: "evt-legacy-receipt", execId: legacyReceipt.id,
+  })).toMatchObject({ receipt: { receiptId: legacyReceipt.id, idempotencyKey: replay.idempotencyKey } });
 
   // A distinct dispatch with different prompt content after upgrade must NOT falsely match the legacy receipt.
   const kvChangedPrompt = memoryKv();
@@ -3101,7 +3132,7 @@ it("reconciles executed legacy receipts from previous versions by verifiable ide
   const kvPartial = memoryKv();
   const storePartial = createHarnessStore(kvPartial);
   const partialLegacy = {
-    ...rawReceipt,
+    ...legacyReceipt,
     executed: true,
     units: rawReceipt.units.map((u) => ({
       ...u,
@@ -3411,7 +3442,7 @@ it("resolves relative promptFile paths in request context, rejects missing promp
       deliveredPrompts.push(await readFile(file, "utf8"));
       return JSON.stringify({ id: "thread-prompt-ok" });
     });
-    const service = createHarnessService({ store: createHarnessStore(memoryKv()), spawnThread });
+    const service = createHarnessService({ store: createHarnessStore(memoryKv()), spawnThread, promptRoots: [dir] });
 
     // Missing promptFile must fail before execution.
     const missingManifest = {
@@ -3459,6 +3490,234 @@ it("resolves relative promptFile paths in request context, rejects missing promp
     expect(subCli.exitCode).toBe(0);
     expect(spawnThread).toHaveBeenCalledTimes(2);
     expect(deliveredPrompts[1]).toContain(subText);
+  } finally {
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
+it("resumes only the missing unit after its live sibling spends visit four", async () => {
+  const comments: Array<{ body: string }> = [];
+  const taskRoundStore = {
+    async readComments() { return comments; },
+    async addComment(_taskKey: string, body: string) { comments.push({ body }); },
+  };
+  const spawnThread = vi.fn()
+    .mockResolvedValueOnce(JSON.stringify({ id: "thread-report-four" }))
+    .mockRejectedValueOnce(new Error("Provider unavailable"))
+    .mockResolvedValueOnce(JSON.stringify({ id: "thread-format-resumed" }));
+  const service = createHarnessService({ store: createHarnessStore(memoryKv()), spawnThread, taskRoundStore });
+  const manifest = { ...dispatchManifest, projectId: "project-demo", priorRoundsUsed: { report: 3 } };
+  expect(await service.dispatch_execute({ manifest })).toMatchObject({ status: "partial" });
+  expect(JSON.parse(comments[0].body.slice(ROUND_MARKER.length))).toMatchObject({ unitId: "report", roundsUsed: 4 });
+  expect(await service.dispatch_execute({ manifest })).toMatchObject({
+    status: "executed", unitThreads: { report: "thread-report-four", format: "thread-format-resumed" },
+  });
+  expect(comments.map(({ body }) => JSON.parse(body.slice(ROUND_MARKER.length)).unitId)).toEqual(["report", "format"]);
+  expect(spawnThread).toHaveBeenCalledTimes(3);
+});
+
+it("reconciles an executed visit after losing writes immediately following thread confirmation", async () => {
+  const kv = memoryKv();
+  const set = kv.set.bind(kv);
+  let confirmed = false;
+  let interrupted = true;
+  kv.set = async (key, value) => {
+    if (interrupted && confirmed && (key.startsWith("harness:dispatch:pending-visits:") || key === "harness:dispatch:receipts")) {
+      throw new Error("Interrupted after saving confirmation");
+    }
+    await set(key, value);
+    if (key.startsWith("harness:dispatch:idempotency:key:") &&
+        (value as { units?: Record<string, { status: string }> }).units?.report?.status === "confirmed") {
+      confirmed = true;
+    }
+  };
+  const comments: Array<{ body: string }> = [];
+  const taskRoundStore = {
+    async readComments() { return comments; },
+    async addComment(_taskKey: string, body: string) {
+      if (interrupted) throw new Error("Interrupted after saving confirmation");
+      comments.push({ body });
+    },
+  };
+  const spawnThread = vi.fn(async () => JSON.stringify({ id: "thread-confirmed-before-sync" }));
+  const manifest = { ...dispatchManifest, units: dispatchManifest.units.slice(0, 1), priorRoundsUsed: 3 };
+  const service = createHarnessService({ store: createHarnessStore(kv), spawnThread, taskRoundStore });
+  const first = await service.dispatch_execute({ manifest });
+  expect(confirmed).toBe(true);
+  expect(comments).toHaveLength(0);
+
+  interrupted = false;
+  const restarted = createHarnessService({ store: createHarnessStore(kv), spawnThread, taskRoundStore });
+  if (!first.prepared.ready) throw new Error("Expected a ready dispatch");
+  expect(await restarted.dispatch_harvest({
+    taskKey: manifest.taskKey, replayKey: "evt-after-confirmation", execId: first.prepared.receiptId,
+  })).toMatchObject({ receipt: { preBundle: false, unitThreads: { report: "thread-confirmed-before-sync" } } });
+  const replay = await restarted.dispatch_execute({ manifest });
+  expect(replay).toMatchObject({ status: "duplicate-dispatch" });
+  expect(comments).toHaveLength(1);
+  expect(JSON.parse(comments[0].body.slice(ROUND_MARKER.length))).toMatchObject({
+    visitKey: `native:${replay.idempotencyKey}:report`, roundsUsed: 4, phase: "executed",
+  });
+  expect(spawnThread).toHaveBeenCalledTimes(1);
+  expect((await restarted.dispatch_list(null)).receipts).toEqual([
+    expect.objectContaining({ executed: true, units: [expect.objectContaining({ spawnedThreadId: "thread-confirmed-before-sync" })] }),
+  ]);
+});
+
+it("reports a recoverable failure when the BB thread probe cannot confirm liveness", async () => {
+  const exec = vi.mocked(execFile);
+  const spawnThread = vi.fn(async () => JSON.stringify({ id: "thread-probe-liveness" }));
+  const { readBbThreadAlive } = await import("../server");
+  const service = createHarnessService({
+    store: createHarnessStore(memoryKv()), spawnThread, isThreadAlive: readBbThreadAlive,
+  });
+  const manifest = { ...dispatchManifest, units: dispatchManifest.units.slice(0, 1) };
+  expect(await service.dispatch_execute({ manifest })).toMatchObject({ status: "executed" });
+  exec.mockImplementationOnce((_bin, _argv, _options, callback) => {
+    callback?.(new Error("Timed out"), "", "");
+    return {} as ReturnType<typeof execFile>;
+  });
+  expect(await service.dispatch_execute({ manifest })).toMatchObject({
+    status: "blocked", executed: false, duplicateDispatch: false,
+    prepared: { ready: false, blockedBy: "thread-probe-unavailable" },
+  });
+  exec.mockImplementationOnce((_bin, _argv, _options, callback) => {
+    callback?.(null, JSON.stringify({ status: "idle" }), "");
+    return {} as ReturnType<typeof execFile>;
+  });
+  expect(await service.dispatch_execute({ manifest })).toMatchObject({ status: "duplicate-dispatch" });
+  expect(spawnThread).toHaveBeenCalledTimes(1);
+});
+
+it("requires reconciliation for a live legacy receipt that fingerprints only the prompt file path", async () => {
+  const dir = await mkdtemp(join(tmpdir(), "bb-harness-legacy-prompt-"));
+  try {
+    const promptFile = join(dir, "unit.md");
+    const original = Buffer.from("Original synthetic prompt\n");
+    await writeFile(promptFile, original);
+    const store = createHarnessStore(memoryKv());
+    const spawnThread = vi.fn(async () => JSON.stringify({ id: "thread-new" }));
+    const service = createHarnessService({ store, spawnThread, promptRoots: [dir] });
+    const manifest = { ...dispatchManifest, units: [{ ...dispatchManifest.units[0], promptFile }] };
+    const prepared = await service.dispatch_prepare({ manifest });
+    if (!prepared.ready) throw new Error("Expected a ready dispatch");
+    const [receipt] = await store.getDispatchReceipts();
+    const seedLegacy = async (promptBytes?: Buffer) => {
+      const receiptHash = legacyDispatchHash(manifest, prepared, promptBytes);
+      await store.setDispatchReceipts([{
+        ...receipt, id: `dsp-${receiptHash.slice(0, 12)}`, receiptHash, executed: true,
+        units: receipt.units.map((unit) => ({ ...unit, spawnedThreadId: "thread-visible-legacy" })),
+      }]);
+    };
+    await seedLegacy();
+    await writeFile(promptFile, "Updated synthetic prompt\n");
+    expect(await service.dispatch_execute({ manifest })).toMatchObject({
+      status: "blocked", duplicateDispatch: false, prepared: { blockedBy: "legacy-reconciliation" },
+    });
+    expect(spawnThread).not.toHaveBeenCalled();
+    expect(await store.getDispatchIdempotencyRecords()).toEqual([]);
+
+    await seedLegacy(original);
+    await writeFile(promptFile, original);
+    expect(await service.dispatch_execute({ manifest })).toMatchObject({
+      status: "duplicate-dispatch", unitThreads: { report: "thread-visible-legacy" },
+    });
+    expect(spawnThread).not.toHaveBeenCalled();
+  } finally {
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
+it("repairs an invalid on-disk harvest and refuses mismatched disk-only replay contents", async () => {
+  const dir = await mkdtemp(join(tmpdir(), "bb-harness-invalid-harvest-"));
+  try {
+    const request = { taskKey: "EX-413", replayKey: "evt-check-disk", outDir: dir, status: "failed" as const };
+    const service = createHarnessService({ store: createHarnessStore(memoryKv()) });
+    const first = await service.dispatch_harvest(request);
+    if (!first.receiptPath) throw new Error("Expected a harvest file");
+    const { receiptPath } = first;
+    await writeFile(receiptPath, "{partial");
+    expect(await service.dispatch_harvest(request)).toMatchObject({ deduplicated: true, receiptPath });
+    expect(JSON.parse(await readFile(receiptPath, "utf8"))).toEqual(first.receipt);
+
+    const emptyKv = createHarnessService({ store: createHarnessStore(memoryKv()) });
+    await writeFile(receiptPath, JSON.stringify({ ...first.receipt, taskKey: "EX-414" }));
+    expect(await emptyKv.dispatch_harvest(request)).toMatchObject({
+      deduplicated: false, receipt: { taskKey: request.taskKey, replayKey: request.replayKey },
+    });
+    expect(JSON.parse(await readFile(receiptPath, "utf8"))).toMatchObject({ taskKey: request.taskKey });
+
+    const diskOnly = createHarnessService({ store: createHarnessStore(memoryKv()) });
+    expect(await diskOnly.dispatch_harvest(request)).toMatchObject({ deduplicated: true, receiptPath });
+    const fromDisk = JSON.parse(await readFile(receiptPath, "utf8"));
+    await writeFile(receiptPath, JSON.stringify({ ...fromDisk, reason: "Altered without updating the checksum" }));
+    const diskOnlyAfterCorruption = createHarnessService({ store: createHarnessStore(memoryKv()) });
+    expect(await diskOnlyAfterCorruption.dispatch_harvest(request)).toMatchObject({
+      deduplicated: false, receipt: { status: "failed", reason: null },
+    });
+  } finally {
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
+it("keeps independent receipt IDs and harvest lookups for distinct logical requests on the same route", async () => {
+  const kv = memoryKv();
+  const spawnThread = vi.fn()
+    .mockResolvedValueOnce(JSON.stringify({ id: "thread-receipt-first" }))
+    .mockResolvedValueOnce(JSON.stringify({ id: "thread-receipt-second" }));
+  const service = createHarnessService({ store: createHarnessStore(kv), spawnThread });
+  const manifest = { ...dispatchManifest, units: dispatchManifest.units.slice(0, 1) };
+  const first = await service.dispatch_execute({ manifest });
+  const second = await service.dispatch_execute({ manifest: { ...manifest, request: "Implement the revised report contract" } });
+  if (!first.prepared.ready || !second.prepared.ready) throw new Error("Expected both dispatches to be ready");
+  expect(first.idempotencyKey).not.toBe(second.idempotencyKey);
+  expect(first.prepared.receiptId).not.toBe(second.prepared.receiptId);
+
+  const restarted = createHarnessService({ store: createHarnessStore(kv), spawnThread });
+  for (const [result, replayKey, threadId] of [
+    [first, "evt-first-distinct", "thread-receipt-first"],
+    [second, "evt-second-distinct", "thread-receipt-second"],
+  ] as const) {
+    if (!result.prepared.ready) throw new Error("Expected a ready dispatch");
+    expect(await restarted.dispatch_harvest({ taskKey: manifest.taskKey, replayKey, execId: result.prepared.receiptId })).toMatchObject({
+      receipt: { receiptId: result.prepared.receiptId, idempotencyKey: result.idempotencyKey, unitThreads: { report: threadId } },
+    });
+  }
+  expect(spawnThread).toHaveBeenCalledTimes(2);
+});
+
+it("accepts prompt files only inside server-authorized roots and denies sensitive names and escaped targets", async () => {
+  const dir = await mkdtemp(join(tmpdir(), "bb-harness-prompt-boundary-"));
+  try {
+    const root = join(dir, "prompts");
+    const outside = join(dir, "prompts-other");
+    await mkdir(root);
+    await mkdir(outside);
+    await writeFile(join(root, "unit.md"), "Authorized synthetic prompt");
+    await writeFile(join(outside, "outside.md"), "Unapproved synthetic prompt");
+    await symlink(join(outside, "outside.md"), join(root, "escaped.md"));
+    await link(join(outside, "outside.md"), join(root, "linked.md"));
+    for (const name of [".credentials.json", "auth.json", "hosts.yml", "id_ecdsa_demo"]) {
+      await writeFile(join(root, name), "Synthetic fixture only");
+    }
+    const spawnThread = vi.fn(async () => JSON.stringify({ id: "thread-authorized-prompt" }));
+    const store = createHarnessStore(memoryKv());
+    const closed = createHarnessService({ store, spawnThread });
+    const authorized = createHarnessService({ store, spawnThread, promptRoots: [root] });
+    const request = (promptFile: string, cwd = root) => ({
+      cwd, manifest: { ...dispatchManifest, units: [{ ...dispatchManifest.units[0], promptFile }] },
+    });
+    await expect(closed.dispatch_prepare(request("unit.md"))).rejects.toThrow(/authorized/i);
+    await expect(authorized.dispatch_execute(request("outside.md", outside))).rejects.toThrow(/authorized/i);
+    await expect(authorized.dispatch_prepare(request("../prompts-other/outside.md"))).rejects.toThrow(/authorized/i);
+    await expect(authorized.dispatch_execute(request("escaped.md"))).rejects.toThrow(/authorized/i);
+    await expect(authorized.dispatch_execute(request("linked.md"))).rejects.toThrow(/authorized/i);
+    for (const name of [".credentials.json", "auth.json", "hosts.yml", "id_ecdsa_demo"]) {
+      await expect(authorized.dispatch_execute(request(name))).rejects.toThrow(/sensitive/i);
+    }
+    expect(spawnThread).not.toHaveBeenCalled();
+    expect(await authorized.dispatch_execute(request("unit.md"))).toMatchObject({ status: "executed" });
+    expect(spawnThread).toHaveBeenCalledTimes(1);
   } finally {
     await rm(dir, { recursive: true, force: true });
   }

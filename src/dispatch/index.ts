@@ -145,6 +145,7 @@ function canonicalize(value: unknown): unknown {
 
 export function computeDispatchReceiptHash(payload: DispatchReceiptPayload): string {
   const normalized: DispatchReceiptPayload = {
+    idempotencyKey: payload.idempotencyKey,
     mode: payload.mode,
     operationKind: payload.operationKind,
     taskKey: payload.taskKey,
@@ -502,6 +503,7 @@ export function prepareDispatch(
     promptFileContents: deps.promptFileContents,
   });
   const receiptHash = computeDispatchReceiptHash({
+    idempotencyKey,
     mode: manifest.mode,
     operationKind: manifest.operationKind,
     taskKey,

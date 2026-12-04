@@ -35,6 +35,8 @@ export const DispatchBlockedReasonSchema = z.enum([
   "context-budget",
   "rework-churn",
   "budget-unavailable",
+  "thread-probe-unavailable",
+  "legacy-reconciliation",
   "triage-approval",
   "missing-task-key",
   "invalid-owned-paths",
@@ -175,6 +177,7 @@ export type DispatchReceiptUnitPayload = {
 };
 
 export type DispatchReceiptPayload = {
+  idempotencyKey?: string;
   mode: DispatchMode;
   operationKind: DispatchOperationKind;
   taskKey: string | null;

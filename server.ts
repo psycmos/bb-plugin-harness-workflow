@@ -3,8 +3,9 @@ import { execFile } from "node:child_process";
 import { constants, existsSync } from "node:fs";
 import { mkdir, mkdtemp, open, readFile, realpath, rename, rm, stat, unlink, writeFile } from "node:fs/promises";
 import { homedir, tmpdir } from "node:os";
-import { basename, dirname, isAbsolute, join, resolve } from "node:path";
+import { basename, delimiter, dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
 import { fileURLToPath } from "node:url";
+import { isDeepStrictEqual } from "node:util";
 import { defineRpcContract, type BbPluginApi } from "@get-bb/plugin-sdk";
 import { z } from "zod";
 import { YAMLParseError } from "yaml";
@@ -863,6 +864,7 @@ type CombinedBudgetContext = {
   maxReworkRounds: number;
   manifestProjectId: string | undefined;
   unitProjectIds: ReadonlyMap<string, string>;
+  manifestUnitCount: number;
   manifestPriorRoundsUsed: DispatchManifest["priorRoundsUsed"];
   taskComments: readonly { body?: string | null }[] | null;
   currentIdempotencyKey?: string;
@@ -943,7 +945,7 @@ function evaluateCombinedReworkBudget(
     const { totalPriorVisits, matchedReceiptIds } = computeCombinedUnitPriorVisits(
       args.taskKey,
       unit.id,
-      args.units.length,
+      context.manifestUnitCount,
       context,
     );
     if (totalPriorVisits >= maxBusinessVisits && !exceededByUnit.has(unit.id)) {
@@ -988,11 +990,24 @@ function isSensitiveFilePath(path: string): boolean {
     || /^\/proc\/(?:[^/]+\/)+environ$/.test(portable);
 }
 
+function isSensitivePromptPath(path: string): boolean {
+  const portable = path.replaceAll("\\", "/");
+  return isSensitiveFilePath(portable)
+    || /(?:^|\/)(?:\.credentials\.json|auth\.json|hosts\.yml|id_(?:rsa|dsa|ecdsa|ed25519)(?:_[\w-]+)?)(?:\/|$)/i.test(portable)
+    || /(?:^|\/)(?:\.ssh|\.gnupg|\.aws)(?:\/|$)/i.test(portable);
+}
+
+function insidePromptRoot(path: string, root: string): boolean {
+  const suffix = relative(root, path);
+  return suffix !== "" && suffix !== ".." && !suffix.startsWith(`..${sep}`) && !isAbsolute(suffix);
+}
+
 async function loadPromptFileContents(
   manifest: Pick<DispatchManifest, "units">,
-  baseDir?: string,
+  promptRoots: readonly string[],
+  baseDir: string | undefined,
 ): Promise<Record<string, Buffer>> {
-  const contents: Record<string, Buffer> = {};
+  const contents: Record<string, Buffer> = Object.create(null);
   for (const unit of manifest.units) {
     const file = unit.promptFile?.trim();
     if (!file) continue;
@@ -1003,9 +1018,15 @@ async function loadPromptFileContents(
       continue;
     }
     const candidate = isAbsolute(file) ? file : (baseDir ? resolve(baseDir, file) : resolve(file));
-    if (isSensitiveFilePath(file) || isSensitiveFilePath(candidate)) {
+    if (isSensitivePromptPath(file) || isSensitivePromptPath(candidate)) {
       throw new Error("Refusing to read a sensitive promptFile path.");
     }
+    const candidateRoots = promptRoots.filter((root) => isAbsolute(root) && insidePromptRoot(candidate, root));
+    const unauthorized = () => new Error("promptFile must be inside a server-authorized prompt root.");
+    if (candidateRoots.length === 0) throw unauthorized();
+    const realRoots = (await Promise.all(candidateRoots.map((root) => realpath(root).catch(() => null))))
+      .filter((root): root is string => root !== null);
+    if (realRoots.length === 0) throw unauthorized();
     let resolvedTarget: string;
     try {
       resolvedTarget = await realpath(candidate);
@@ -1015,17 +1036,24 @@ async function loadPromptFileContents(
       }
       throw error;
     }
-    if (isSensitiveFilePath(resolvedTarget)) {
+    if (isSensitivePromptPath(resolvedTarget)) {
       throw new Error("Refusing to read a sensitive promptFile path.");
     }
-    const info = await stat(resolvedTarget);
-    if (!info.isFile()) throw new Error("promptFile must be a regular file.");
-    if (info.size > MAX_PLAN_SIZE) throw new Error(`promptFile must be at most ${MAX_PLAN_SIZE} bytes.`);
+    if (!realRoots.some((root) => insidePromptRoot(resolvedTarget, root))) throw unauthorized();
     const handle = await open(resolvedTarget, constants.O_RDONLY | constants.O_NONBLOCK | constants.O_NOFOLLOW);
     try {
       const handleStat = await handle.stat();
       if (!handleStat.isFile()) throw new Error("promptFile must be a regular file.");
+      if (handleStat.nlink !== 1) throw unauthorized();
       if (handleStat.size > MAX_PLAN_SIZE) throw new Error(`promptFile must be at most ${MAX_PLAN_SIZE} bytes.`);
+      // Check the opened file before reading bytes, not only the path examined before open().
+      if (process.platform === "linux") {
+        if (await realpath(`/proc/self/fd/${handle.fd}`) !== resolvedTarget) throw unauthorized();
+      } else {
+        const current = await stat(resolvedTarget);
+        if (current.dev !== handleStat.dev || current.ino !== handleStat.ino ||
+            await realpath(resolvedTarget) !== resolvedTarget) throw unauthorized();
+      }
       const bytes = Buffer.alloc(MAX_PLAN_SIZE + 1);
       let size = 0;
       while (size < bytes.length) {
@@ -1046,31 +1074,31 @@ async function loadPromptFileContents(
   return contents;
 }
 
-export async function readBbThreadAlive(threadId: string): Promise<boolean> {
-  if (!SafeThreadIdSchema.safeParse(threadId).success) return false;
+export async function readBbThreadAlive(threadId: string): Promise<boolean | null> {
+  if (!SafeThreadIdSchema.safeParse(threadId).success) return null;
   try {
-    const stdout = await new Promise<string>((resolveOutput, reject) => {
+    const { stdout, error, stderr } = await new Promise<{ stdout: string; error: Error | null; stderr: string }>((resolveOutput) => {
       execFile(resolveBbCli(), ["thread", "show", threadId, "--json"], { timeout: 10_000 }, (error, output, stderr) => {
-        if (error) reject(new Error(stderr || error.message));
-        else resolveOutput(output);
+        resolveOutput({ stdout: output, error, stderr });
       });
     });
+    if (error && /^Error: HTTP 404: Thread not found\s*$/i.test(stderr)) return false;
     const parsed = JSON.parse(stdout) as {
       thread?: { status?: string | null; archivedAt?: string | null; deletedAt?: string | null };
       status?: string | null;
       archivedAt?: string | null;
       deletedAt?: string | null;
+      error?: { code?: string };
     };
+    if (parsed.error?.code === "thread_not_found") return false;
+    if (error || parsed.error) return null;
     const record = parsed.thread ?? parsed;
     if (record.archivedAt != null || record.deletedAt != null) return false;
     const status = typeof record.status === "string" ? record.status.toLowerCase() : "";
     if (status === "archived" || status === "deleted" || status === "dead") return false;
-    return true;
-  } catch (error) {
-    const message = error instanceof Error ? error.message : String(error);
-    if (/not[_\s-]?found|404|does not exist|no such thread/i.test(message)) return false;
-    // Fail closed against duplicate spawns if thread probe had a transient error.
-    return true;
+    return ["active", "error", "idle", "pending", "starting", "stopping"].includes(status) ? true : null;
+  } catch {
+    return null;
   }
 }
 
@@ -1151,6 +1179,7 @@ export function createHarnessService({
   isThreadAlive,
   taskRoundStore = null,
   harvestDir = null,
+  promptRoots = [],
   now = () => Date.now(),
 }: {
   store: ReturnType<typeof createHarnessStore>;
@@ -1163,9 +1192,10 @@ export function createHarnessService({
   pluginDir?: string;
   readThreadContext?: (threadId: string) => Promise<LiveThreadContext | null>;
   roleCatalogPath?: string | null;
-  isThreadAlive?: (threadId: string) => Promise<boolean>;
+  isThreadAlive?: (threadId: string) => Promise<boolean | null>;
   taskRoundStore?: TaskRoundStore | null;
   harvestDir?: string | null;
+  promptRoots?: readonly string[];
   now?: () => number;
 }) {
   async function readTeamSynced() {
@@ -1438,6 +1468,16 @@ export function createHarnessService({
     return store.setDispatchReceipts([...receipts, validated]);
   }
 
+  function withConfirmedUnits(receipt: DispatchReceipt, threads: ReadonlyMap<string, string>): DispatchReceipt {
+    return {
+      ...receipt, executed: true,
+      units: receipt.units.map((unit) => {
+        const spawnedThreadId = threads.get(unit.id);
+        return spawnedThreadId ? { ...unit, spawnedThreadId } : unit;
+      }),
+    };
+  }
+
   const isoNow = () => new Date(now()).toISOString();
 
   async function saveIdempotencyRecord(record: DispatchIdempotencyRecord) {
@@ -1450,6 +1490,14 @@ export function createHarnessService({
       if (existing.some((entry) => entry.visitKey === visit.visitKey)) return;
       await store.setPendingTaskVisits(visit.taskKey, [...existing, visit]);
     });
+  }
+
+  async function resolvePendingTaskVisit(entry: PendingTaskVisit) {
+    if (!entry.confirmationKey) return { visit: entry, waiting: false };
+    const record = await store.getDispatchIdempotencyRecord(entry.confirmationKey);
+    const unit = record?.units[entry.unitId];
+    const visit = unit?.taskVisit?.visitKey === entry.visitKey ? unit.taskVisit : undefined;
+    return { visit, waiting: !visit && unit?.status === "uncertain" };
   }
 
   async function syncPendingTaskVisits(
@@ -1473,7 +1521,12 @@ export function createHarnessService({
     const remaining: PendingTaskVisit[] = [];
     let synced = 0;
     let failed = false;
-    for (const visit of pendingVisits) {
+    for (const entry of pendingVisits) {
+      const { visit, waiting } = await resolvePendingTaskVisit(entry);
+      if (!visit) {
+        if (waiting) remaining.push(entry);
+        continue;
+      }
       const existing = parseTaskRoundRecords(liveComments, visit.service)
         .filter((record) => record.unitId === visit.unitId && (record.phase === undefined || record.phase === "executed"));
       if (existing.some((record) => record.visitKey === visit.visitKey)) {
@@ -1481,7 +1534,7 @@ export function createHarnessService({
         continue;
       }
       if (failed) {
-        remaining.push(visit);
+        remaining.push(entry);
         continue;
       }
       const currentMax = existing.reduce((max, record) => Math.max(max, record.roundsUsed), 0);
@@ -1502,7 +1555,7 @@ export function createHarnessService({
         synced += 1;
       } catch {
         failed = true;
-        remaining.push(visit);
+        remaining.push(entry);
       }
     }
     if (remaining.length !== pendingVisits.length) {
@@ -1551,7 +1604,7 @@ export function createHarnessService({
     manifest: DispatchManifest,
     promptFileContents: Readonly<Record<string, Buffer>>,
     requestThreadId: string | undefined,
-  ): boolean {
+  ): "verified" | "path-only" | "none" {
     const manifestUnitsById = new Map(manifest.units.map((unit) => [unit.id, unit]));
     const projectIds = [...new Set([manifest.projectId ?? null, null])];
     const parentThreadIds = [...new Set([requestThreadId ?? null, null])];
@@ -1575,9 +1628,11 @@ export function createHarnessService({
         : [mu.prompt?.trim() ?? "", file];
       return createHash("sha256").update(JSON.stringify(parts)).digest("hex");
     });
-    const promptHashVariants = legacyPromptHashes.every((hash, i) => hash === contentPromptHashes[i])
-      ? [legacyPromptHashes]
-      : [legacyPromptHashes, contentPromptHashes];
+    const hasFilePrompt = manifest.units.some((unit) => Boolean(unit.promptFile));
+    const promptHashVariants = [
+      { hashes: contentPromptHashes, result: "verified" as const },
+      ...(hasFilePrompt ? [{ hashes: legacyPromptHashes, result: "path-only" as const }] : []),
+    ];
 
     for (const scopeProjectId of projectIds) {
       const units: DispatchReceiptPayload["units"] = [];
@@ -1613,7 +1668,7 @@ export function createHarnessService({
       if (!validModelIds) continue;
       for (const parentThreadId of parentThreadIds) {
         for (const coordinator of coordinatorVariants) {
-          for (const promptHashes of promptHashVariants) {
+          for (const { hashes: promptHashes, result } of promptHashVariants) {
             const candidateHash = computeDispatchReceiptHash({
               mode: receipt.mode,
               operationKind: receipt.operationKind,
@@ -1628,12 +1683,12 @@ export function createHarnessService({
                 promptHashes,
               },
             });
-            if (candidateHash === receipt.receiptHash) return true;
+            if (candidateHash === receipt.receiptHash) return result;
           }
         }
       }
     }
-    return false;
+    return "none";
   }
 
   async function findMatchingLegacyReceipt(
@@ -1641,7 +1696,8 @@ export function createHarnessService({
     existingReceipts: readonly DispatchReceipt[],
     promptFileContents: Readonly<Record<string, Buffer>>,
     requestThreadId: string | undefined,
-  ): Promise<DispatchReceipt | undefined> {
+    probeThread: typeof checkThreadAlive,
+  ) {
     for (let i = existingReceipts.length - 1; i >= 0; i--) {
       const receipt = existingReceipts[i];
       const hasSpawned = receipt.executed || receipt.coordinatorThreadId !== null ||
@@ -1652,18 +1708,21 @@ export function createHarnessService({
       if (await store.getDispatchIdempotencyRecordByReceiptId(receipt.id)) continue;
       // Do not treat an already-superseded rework/churn receipt as an active replay target.
       if (receipt.units.some((u) => u.reviewVerdict === "REWORK" || u.reviewVerdict === "CHURN")) continue;
-      if (!legacyReceiptMatchesCryptographically(receipt, manifest, promptFileContents, requestThreadId)) continue;
+      const identity = legacyReceiptMatchesCryptographically(receipt, manifest, promptFileContents, requestThreadId);
+      if (identity === "none") continue;
+      const threadIds = [...receipt.units.map((unit) => unit.spawnedThreadId), receipt.coordinatorThreadId];
       let anyLive = false;
-      for (const unit of receipt.units) {
-        if (unit.spawnedThreadId && await checkThreadAlive(unit.spawnedThreadId, receipt)) {
-          anyLive = true;
-          break;
-        }
+      for (const threadId of threadIds) {
+        if (!threadId) continue;
+        const alive = await probeThread(threadId, receipt);
+        if (alive === null) return { blockedBy: "thread-probe-unavailable" as const };
+        anyLive ||= alive;
       }
-      if (!anyLive && receipt.coordinatorThreadId && await checkThreadAlive(receipt.coordinatorThreadId, receipt)) {
-        anyLive = true;
+      if (anyLive) {
+        return identity === "path-only"
+          ? { blockedBy: "legacy-reconciliation" as const, receiptId: receipt.id }
+          : { receipt };
       }
-      if (anyLive) return receipt;
     }
     return undefined;
   }
@@ -1674,8 +1733,8 @@ export function createHarnessService({
     return Number.isFinite(timestamp) && (now() - timestamp) < UNCERTAIN_DISPATCH_WINDOW_MS;
   }
 
-  async function checkThreadAlive(threadId: string, receipt?: DispatchReceipt): Promise<boolean> {
-    if (isThreadAlive) return isThreadAlive(threadId);
+  async function checkThreadAlive(threadId: string, receipt?: DispatchReceipt): Promise<boolean | null> {
+    if (isThreadAlive) return isThreadAlive(threadId).catch(() => null);
     return !(receipt?.archivedThreadIds?.includes(threadId));
   }
 
@@ -1686,6 +1745,7 @@ export function createHarnessService({
       promptFileContents,
       resumeReceiptId,
       confirmedLiveByUnitId,
+      activeUncertainByUnitId,
       liveCoordinatorThreadId,
       deadCoordinatorThreadId,
       admittedRecordPriorVisits,
@@ -1696,6 +1756,7 @@ export function createHarnessService({
       promptFileContents?: Record<string, Buffer>;
       resumeReceiptId?: string;
       confirmedLiveByUnitId?: ReadonlyMap<string, string>;
+      activeUncertainByUnitId?: ReadonlyMap<string, string>;
       liveCoordinatorThreadId?: string | null;
       deadCoordinatorThreadId?: string | null;
       admittedRecordPriorVisits?: Readonly<Record<string, number>>;
@@ -1704,7 +1765,7 @@ export function createHarnessService({
     } = {},
   ) {
     const { manifest, pluginDir: skillsDir, cwd: requestCwd, ...metrics } = dispatchInput.parse(input);
-    const resolvedPromptContents = promptFileContents ?? await loadPromptFileContents(manifest, requestCwd);
+    const resolvedPromptContents = promptFileContents ?? await loadPromptFileContents(manifest, promptRoots, requestCwd);
     const taskComments = prefetchedTaskComments !== undefined
       ? prefetchedTaskComments
       : (taskRoundStore && manifest.taskKey
@@ -1715,12 +1776,14 @@ export function createHarnessService({
     );
     const [{ assignmentModels: models, capacity, catalog, liveCodingModels }, team] = await Promise.all([runtime(), readTeamSynced()]);
     return mutate(async () => {
-      const [config, receipts, idempRecords, pendingVisits] = await Promise.all([
+      const [config, receipts, idempRecords, pendingEntries] = await Promise.all([
         store.getWatchdogConfig(),
         store.getDispatchReceipts(),
         store.getDispatchIdempotencyRecords(),
         manifest.taskKey ? store.getPendingTaskVisits(manifest.taskKey) : Promise.resolve([]),
       ]);
+      const pendingVisits = (await Promise.all(pendingEntries.map(resolvePendingTaskVisit)))
+        .flatMap(({ visit }) => visit ? [visit] : []);
       const snapshot = await contextSnapshot(metrics, config, true);
       const evaluation = snapshot && evaluateContextBudget(snapshot, config, {
         operationKind: manifest.operationKind, overrideReason: manifest.overrideContextLimit,
@@ -1753,7 +1816,8 @@ export function createHarnessService({
         manifest.taskKey &&
         (manifest.operationKind === "new-wave" || manifest.operationKind === "rework"),
       );
-      const unitsToAdmit = manifest.units.filter((unit) => !confirmedLiveByUnitId?.has(unit.id));
+      const unitsToAdmit = manifest.units.filter(({ id }) =>
+        !confirmedLiveByUnitId?.has(id) && !activeUncertainByUnitId?.has(id));
       const hasReliableAdmittedBudget = unitsToAdmit.length === 0 || (
         admittedRecordPriorVisits !== undefined &&
         unitsToAdmit.every((unit) => typeof admittedRecordPriorVisits[unit.id] === "number")
@@ -1785,6 +1849,7 @@ export function createHarnessService({
         maxReworkRounds: config.maxReworkRounds,
         manifestProjectId: manifest.projectId,
         unitProjectIds,
+        manifestUnitCount: manifest.units.length,
         manifestPriorRoundsUsed: manifest.priorRoundsUsed,
         taskComments,
         currentIdempotencyKey,
@@ -1799,7 +1864,7 @@ export function createHarnessService({
         roleOverrides: availableOverrides(team, models),
         promptFileContents: resolvedPromptContents,
         contextCheck: contextDecision ? () => contextDecision : undefined,
-        reworkCheck: (args) => evaluateCombinedReworkBudget(args, reworkCheckContext),
+        reworkCheck: (args) => evaluateCombinedReworkBudget({ ...args, units: unitsToAdmit }, reworkCheckContext),
         parentThreadId: metrics.threadId ?? null,
       });
       const timestamp = isoNow();
@@ -1841,7 +1906,7 @@ export function createHarnessService({
         }
         if (overrideApprovalId === null) {
           const blockDecision = evaluateCombinedReworkBudget({
-            taskKey, operationKind: manifest.operationKind, units: manifest.units,
+            taskKey, operationKind: manifest.operationKind, units: unitsToAdmit,
           }, reworkCheckContext);
           const item = await recordReworkFinding(blockDecision, { ...findingContext, receiptId: null });
           const reason = reworkApprovalRequired(item.id);
@@ -1877,10 +1942,10 @@ export function createHarnessService({
         return { prepared, receipt: null, overrideApprovalId: null };
       }
 
+      const previous = receipts.find(({ id }) => id === effectiveReceiptId);
       const finalPrepared: PrepareDispatchReady = effectiveReceiptId && effectiveReceiptId !== prepared.receiptId
-        ? { ...prepared, receiptId: effectiveReceiptId }
+        ? { ...prepared, receiptId: effectiveReceiptId, receiptHash: previous?.receiptHash ?? prepared.receiptHash }
         : prepared;
-      const previous = receipts.find(({ id }) => id === finalPrepared.receiptId);
       const previousByUnitId = new Map((previous?.units ?? []).map((entry) => [entry.id, entry]));
       const explicitCoordinatorThreadId = manifest.coordinator?.enabled &&
         manifest.coordinator.threadId &&
@@ -1951,7 +2016,7 @@ export function createHarnessService({
       }
       const admittedPriorVisits: Record<string, number> = {};
       if (manifest.operationKind === "new-wave" || manifest.operationKind === "rework") {
-        for (const unit of finalPrepared.units) {
+        for (const unit of unitsToAdmit) {
           admittedPriorVisits[unit.id] = computeCombinedUnitPriorVisits(
             taskKey,
             unit.id,
@@ -2048,7 +2113,10 @@ export function createHarnessService({
       await mutate(() => saveIdempotencyRecord(idempRecord));
     }
 
-    async function setUnitIdempState(unitId: string, status: "pending" | "confirmed" | "uncertain", threadId: string | null) {
+    async function setUnitIdempState(
+      unitId: string, status: "pending" | "confirmed" | "uncertain", threadId: string | null,
+      taskVisit?: PendingTaskVisit,
+    ) {
       const ts = isoNow();
       idempRecord = {
         ...idempRecord,
@@ -2060,6 +2128,7 @@ export function createHarnessService({
             threadId,
             status,
             updatedAt: ts,
+            taskVisit: idempRecord.units[unitId]?.taskVisit ?? taskVisit,
           },
         },
         updatedAt: ts,
@@ -2067,7 +2136,7 @@ export function createHarnessService({
       await mutate(() => saveIdempotencyRecord(idempRecord));
     }
 
-    async function recordNativeTaskVisit(unitId: string) {
+    function nativeTaskVisit(unitId: string): PendingTaskVisit | undefined {
       if (!taskRoundStore || !receipt.taskKey) return;
       if (receipt.operationKind !== "new-wave" && receipt.operationKind !== "rework") return;
       const service = idempotency.unitProjectIds.get(unitId) ?? idempotency.projectId ?? "default";
@@ -2075,20 +2144,10 @@ export function createHarnessService({
       const cap = Math.max(1, idempotency.maxReworkRounds + 1);
       const admittedPrior = mergedAdmittedPriorVisits[unitId] ?? 0;
       const roundsUsed = Math.min(cap, admittedPrior + 1);
-      try {
-        await enqueuePendingTaskVisit({
-          visitKey,
-          taskKey: receipt.taskKey,
-          service,
-          unitId,
-          roundsUsed,
-          maxBusinessVisits: cap,
-          createdAt: isoNow(),
-        });
-        await syncPendingTaskVisits(receipt.taskKey);
-      } catch {
-        // Pending visit stays persisted for idempotent replay reconciliation if Tasks CLI fails transiently.
-      }
+      return {
+        visitKey, taskKey: receipt.taskKey, service, unitId, roundsUsed,
+        maxBusinessVisits: cap, createdAt: isoNow(), confirmationKey: prepared.idempotencyKey,
+      };
     }
 
     async function reportUntrackedSpawn(
@@ -2205,6 +2264,9 @@ export function createHarnessService({
             continue;
           }
 
+          const taskVisit = nativeTaskVisit(unit.id);
+          // Index the visit before spawning. Only the atomic confirmation makes it publishable.
+          if (taskVisit) await enqueuePendingTaskVisit(taskVisit);
           await setUnitIdempState(unit.id, "uncertain", null);
           let response: Awaited<ReturnType<typeof spawnThread>>;
           try {
@@ -2226,26 +2288,28 @@ export function createHarnessService({
           }
           const confirmedId = threadId;
           try {
+            // Keep consumption after the bounded receipt history rotates.
+            if (approvalToConsume !== null) {
+              const approval = approvalToConsume;
+              await mutate(() => store.markReworkApprovalConsumed(approval));
+              approvalToConsume = null;
+            }
+            // Confirm the thread and its Task visit together before projecting it into the receipt.
+            await setUnitIdempState(unit.id, "confirmed", confirmedId, taskVisit);
             receipt = await mutate(async () => {
               const latest = (await store.getDispatchReceipts()).find(({ id }) => id === receipt.id) ?? receipt;
-              // Keep consumption after the bounded receipt history rotates.
-              if (approvalToConsume !== null) {
-                await store.markReworkApprovalConsumed(approvalToConsume);
-                approvalToConsume = null;
-              }
               const updated = {
-                ...latest, executed: true, overrideApprovalId: overrideApprovalId ?? receipt.overrideApprovalId,
-                units: latest.units.map((entry) => entry.id === unit.id ? { ...entry, spawnedThreadId: confirmedId } : entry),
+                ...withConfirmedUnits(latest, new Map([[unit.id, confirmedId]])),
+                overrideApprovalId: overrideApprovalId ?? receipt.overrideApprovalId,
               };
               await saveReceipt(updated);
               return updated;
             });
-            await setUnitIdempState(unit.id, "confirmed", confirmedId);
           } catch {
             await reportUntrackedSpawn(dedupeKey, unit.id, confirmedId);
             continue;
           }
-          await recordNativeTaskVisit(unit.id);
+          if (taskVisit) await syncPendingTaskVisits(taskVisit.taskKey).catch(() => undefined);
         }
         spawned.push({ unitId: unit.id, threadId });
       }
@@ -2498,7 +2562,7 @@ export function createHarnessService({
     async dispatch_execute(input: RpcInput<"dispatch_execute">): Promise<z.output<typeof rpcContract.dispatch_execute.output>> {
       const { dryRun, ...request } = rpcContract.dispatch_execute.input.parse(input);
       return executeDispatch(async () => {
-        const promptFileContents = await loadPromptFileContents(request.manifest, request.cwd);
+        const promptFileContents = await loadPromptFileContents(request.manifest, promptRoots, request.cwd);
         const idempotencyKey = computeDispatchIdempotencyKey(request.manifest, { promptFileContents });
         if (dryRun === true) {
           const { prepared } = await prepare(request, { auditDryStreak: true, promptFileContents });
@@ -2510,10 +2574,33 @@ export function createHarnessService({
         const [storedRecord, existingReceipts] = await Promise.all([
           store.getDispatchIdempotencyRecord(idempotencyKey), store.getDispatchReceipts(),
         ]);
+        const probeCache = new Map<string, Promise<boolean | null>>();
+        const probeThread: typeof checkThreadAlive = (threadId, receipt) => {
+          const cached = probeCache.get(threadId) ?? checkThreadAlive(threadId, receipt);
+          probeCache.set(threadId, cached);
+          return cached;
+        };
+        function reconciliationBlocked(blockedBy: "thread-probe-unavailable" | "legacy-reconciliation", reason: string) {
+          return {
+            prepared: {
+              ready: false as const, blockedBy, reason, triage: null, validation: null, contextDecision: null,
+              excludedProviders: normalizeExcludedProviders(request.manifest.excludeProviders), warnings: [reason],
+            },
+            executed: false, spawned: [], idempotencyKey, duplicateDispatch: false, status: "blocked" as const,
+          };
+        }
+        const probeUnavailable = () => reconciliationBlocked("thread-probe-unavailable",
+          "BB could not verify an earlier dispatch thread. Retry when thread status is available.");
         let existingRecord = storedRecord;
-        const legacyReceipt = !existingRecord
-          ? await findMatchingLegacyReceipt(request.manifest, existingReceipts, promptFileContents, request.threadId)
+        const legacy = !existingRecord
+          ? await findMatchingLegacyReceipt(request.manifest, existingReceipts, promptFileContents, request.threadId, probeThread)
           : undefined;
+        if (legacy?.blockedBy === "thread-probe-unavailable") return probeUnavailable();
+        if (legacy?.blockedBy === "legacy-reconciliation") {
+          return reconciliationBlocked(legacy.blockedBy,
+            `Legacy dispatch ${legacy.receiptId} did not record the prompt file content. Reconcile its threads before retrying.`);
+        }
+        const legacyReceipt = legacy?.receipt;
         const previousReceipt = existingRecord
           ? existingReceipts.find((entry) => entry.id === existingRecord!.receiptId)
           : legacyReceipt;
@@ -2530,7 +2617,9 @@ export function createHarnessService({
             const state = existingRecord.units[unit.id];
             if (!state) continue;
             if (state.status === "confirmed" && state.threadId) {
-              if (await checkThreadAlive(state.threadId, previousReceipt)) {
+              const alive = await probeThread(state.threadId, previousReceipt);
+              if (alive === null) return probeUnavailable();
+              if (alive) {
                 confirmedLiveByUnitId.set(unit.id, state.threadId);
               }
             } else if (state.status === "uncertain") {
@@ -2545,7 +2634,7 @@ export function createHarnessService({
           const legacyByUnitId = new Map(legacyReceipt.units.map((unit) => [unit.id, unit]));
           for (const unit of request.manifest.units) {
             const legacyUnit = legacyByUnitId.get(unit.id);
-            if (legacyUnit?.spawnedThreadId && await checkThreadAlive(legacyUnit.spawnedThreadId, legacyReceipt)) {
+            if (legacyUnit?.spawnedThreadId && await probeThread(legacyUnit.spawnedThreadId, legacyReceipt) === true) {
               confirmedLiveByUnitId.set(unit.id, legacyUnit.spawnedThreadId);
             }
           }
@@ -2555,7 +2644,9 @@ export function createHarnessService({
         let liveCoordinatorThreadId: string | null | undefined = undefined;
         let deadCoordinatorThreadId: string | null = null;
         if (candidateCoordinatorThreadId !== null) {
-          if (await checkThreadAlive(candidateCoordinatorThreadId, previousReceipt)) {
+          const alive = await probeThread(candidateCoordinatorThreadId, previousReceipt);
+          if (alive === null) return probeUnavailable();
+          if (alive) {
             liveCoordinatorThreadId = candidateCoordinatorThreadId;
           } else {
             liveCoordinatorThreadId = null;
@@ -2611,8 +2702,26 @@ export function createHarnessService({
             parentThreadId: request.threadId ?? null,
           });
           const preparedForReply = duplicatePrepared.ready
-            ? { ...duplicatePrepared, receiptId: existingRecord.receiptId, idempotencyKey }
+            ? { ...duplicatePrepared, receiptId: existingRecord.receiptId,
+              receiptHash: previousReceipt?.receiptHash ?? duplicatePrepared.receiptHash, idempotencyKey }
             : duplicatePrepared;
+          const unsavedUnits = previousReceipt?.units.filter((unit) =>
+            confirmedLiveByUnitId.has(unit.id) &&
+            (!previousReceipt.executed || confirmedLiveByUnitId.get(unit.id) !== unit.spawnedThreadId)) ?? [];
+          if (previousReceipt && unsavedUnits.length > 0) {
+            try {
+              await mutate(() => saveReceipt(withConfirmedUnits(previousReceipt, confirmedLiveByUnitId)));
+            } catch {
+              return {
+                prepared: preparedForReply, idempotencyKey, status: "failed" as const,
+                executed: false, spawned: [], duplicateDispatch: false,
+                failures: unsavedUnits.map(({ id }) => ({
+                  unitId: id, code: "untracked-spawn" as const,
+                  error: "The thread is confirmed but its dispatch receipt could not be repaired. Retry when storage is available.",
+                })),
+              };
+            }
+          }
           const unitThreads = Object.fromEntries(
             request.manifest.units.map((unit) => [unit.id, confirmedLiveByUnitId.get(unit.id)!]),
           );
@@ -2639,6 +2748,7 @@ export function createHarnessService({
           promptFileContents,
           resumeReceiptId: existingRecord?.receiptId,
           confirmedLiveByUnitId,
+          activeUncertainByUnitId,
           liveCoordinatorThreadId,
           deadCoordinatorThreadId,
           admittedRecordPriorVisits: existingRecord?.admittedPriorVisits,
@@ -2692,14 +2802,49 @@ export function createHarnessService({
           const normalizedTask = taskKey.toLowerCase();
           const harvestId = `hrv-${createHash("sha256").update(JSON.stringify([normalizedTask, replayKey])).digest("hex").slice(0, 12)}`;
 
-          async function writeHarvestFile(receipt: NativeHarvestReceipt): Promise<string | null> {
-            if (!targetOutDir) return null;
-            await mkdir(targetOutDir, { recursive: true });
-            const targetPath = join(targetOutDir, `${receipt.harvestId}.json`);
-            if (existsSync(targetPath)) return targetPath;
-            const tmpPath = `${targetPath}.${randomUUID()}.tmp`;
-            await writeFile(tmpPath, JSON.stringify(receipt, null, 2) + "\n", { encoding: "utf8", mode: 0o600 });
+          function legacyHarvestDigest({ harvestId, execId, taskKey, replayKey, status, preBundle, receiptId,
+            idempotencyKey, unitThreads, findings }: Omit<NativeHarvestReceipt, "cursor">) {
+            return createHash("sha256").update(JSON.stringify({
+              harvestId, execId, taskKey, replayKey, status, preBundle, receiptId, idempotencyKey,
+              unitThreads: Object.fromEntries(Object.entries(unitThreads).sort(([a], [b]) => a.localeCompare(b))),
+              findingIds: findings.map(({ id }) => id),
+            })).digest("hex");
+          }
+          const harvestBodySchema = NativeHarvestReceiptSchema.omit({ cursor: true });
+          function harvestDigest(input: Omit<NativeHarvestReceipt, "cursor">) {
+            const body = harvestBodySchema.parse(input);
+            const unitThreads = Object.fromEntries(Object.entries(body.unitThreads).sort(([a], [b]) => a.localeCompare(b)));
+            return createHash("sha256").update(JSON.stringify({ ...body, unitThreads })).digest("hex");
+          }
+
+          const targetPath = targetOutDir ? join(targetOutDir, `${harvestId}.json`) : null;
+          async function readHarvestFile(path: string): Promise<NativeHarvestReceipt | null> {
             try {
+              const handle = await open(path, constants.O_RDONLY | constants.O_NONBLOCK | constants.O_NOFOLLOW);
+              try {
+                if (!(await handle.stat()).isFile()) return null;
+                const raw: unknown = JSON.parse(await handle.readFile("utf8"));
+                const receipt = NativeHarvestReceiptSchema.parse(raw);
+                const total = Math.max(1, receipt.findings.length);
+                return receipt.harvestId === harvestId && receipt.taskKey.toLowerCase() === normalizedTask &&
+                  receipt.replayKey === replayKey && receipt.cursor.total === total && receipt.cursor.next === total &&
+                  isDeepStrictEqual(raw, receipt) ? receipt : null;
+              } finally {
+                await handle.close();
+              }
+            } catch {
+              return null;
+            }
+          }
+
+          const fromDisk = targetPath ? await readHarvestFile(targetPath) : null;
+          async function writeHarvestFile(receipt: NativeHarvestReceipt): Promise<string | null> {
+            if (!targetPath || !targetOutDir) return null;
+            if (isDeepStrictEqual(fromDisk, receipt)) return targetPath;
+            await mkdir(targetOutDir, { recursive: true });
+            const tmpPath = `${targetPath}.${randomUUID()}.tmp`;
+            try {
+              await writeFile(tmpPath, JSON.stringify(receipt, null, 2) + "\n", { encoding: "utf8", mode: 0o600, flag: "wx" });
               await rename(tmpPath, targetPath);
             } catch (error) {
               await unlink(tmpPath).catch(() => undefined);
@@ -2710,23 +2855,19 @@ export function createHarnessService({
 
           const existing = await store.getDispatchHarvest(harvestId);
           if (existing) {
+            if (existing.harvestId !== harvestId || existing.taskKey.toLowerCase() !== normalizedTask || existing.replayKey !== replayKey) {
+              throw new Error("Harvest receipt identity does not match the requested replay.");
+            }
             const receiptPath = await writeHarvestFile(existing);
             return { receipt: existing, deduplicated: true, receiptPath };
           }
           const existingHarvests = await store.getDispatchHarvests();
-          if (targetOutDir) {
-            const existingDiskPath = join(targetOutDir, `${harvestId}.json`);
-            if (existsSync(existingDiskPath)) {
-              try {
-                const fromDisk = NativeHarvestReceiptSchema.parse(JSON.parse(await readFile(existingDiskPath, "utf8")));
-                if (fromDisk.harvestId === harvestId) {
-                  await store.setDispatchHarvests([...existingHarvests, fromDisk]);
-                  return { receipt: fromDisk, deduplicated: true, receiptPath: existingDiskPath };
-                }
-              } catch {
-                // Rewrite malformed or partial file below.
-              }
-            }
+          if (fromDisk && fromDisk.cursor.digest === harvestDigest(fromDisk)) {
+            await store.setDispatchHarvests([...existingHarvests, fromDisk]);
+            return { receipt: fromDisk, deduplicated: true, receiptPath: targetPath };
+          }
+          if (fromDisk && fromDisk.cursor.digest === legacyHarvestDigest(fromDisk)) {
+            throw new Error("Legacy harvest receipt content cannot be verified without its stored record.");
           }
 
           const [receipts, idempRecords, findings] = await Promise.all([
@@ -2788,11 +2929,7 @@ export function createHarnessService({
           const resolvedReceiptId = matchedReceipt?.id ?? matchedIdemp?.receiptId ?? null;
           const resolvedIdempotencyKey = matchedIdemp?.idempotencyKey ?? null;
           const hasConfirmedUnits = Object.keys(unitThreads).length > 0;
-          const preBundle = matchedReceipt
-            ? !matchedReceipt.executed
-            : matchedIdemp
-              ? !hasConfirmedUnits
-              : true;
+          const preBundle = !hasConfirmedUnits && !matchedReceipt?.executed;
           const execId = parsed.execId ?? resolvedReceiptId ?? replayKey;
           const executionFindings = findings.filter((entry) => {
             if (entry.taskKey?.trim().toLowerCase() !== normalizedTask) return false;
@@ -2802,20 +2939,7 @@ export function createHarnessService({
           const status = parsed.status ?? "failed";
           const reason = parsed.reason ? sanitizeAttentionText(parsed.reason, 500) : null;
           const total = Math.max(1, executionFindings.length);
-          const digest = createHash("sha256").update(JSON.stringify({
-            harvestId,
-            execId,
-            taskKey,
-            replayKey,
-            status,
-            preBundle,
-            receiptId: resolvedReceiptId,
-            idempotencyKey: resolvedIdempotencyKey,
-            unitThreads: Object.fromEntries(Object.entries(unitThreads).sort(([a], [b]) => a.localeCompare(b))),
-            findingIds: executionFindings.map(({ id }) => id),
-          })).digest("hex");
-
-          const receipt = NativeHarvestReceiptSchema.parse({
+          const body = {
             version: 2,
             via: "nativa",
             harvestId,
@@ -2829,8 +2953,10 @@ export function createHarnessService({
             harvestedAt: isoNow(),
             unitThreads,
             findings: executionFindings,
-            cursor: { digest, next: total, total },
             reason,
+          } as const;
+          const receipt = NativeHarvestReceiptSchema.parse({
+            ...body, cursor: { digest: harvestDigest(body), next: total, total },
           });
           await store.setDispatchHarvests([...existingHarvests, receipt]);
           const receiptPath = await writeHarvestFile(receipt);
@@ -3042,12 +3168,16 @@ export default async function plugin(bb: BbPluginApi) {
   const pluginDir = resolvePluginDir();
   const roleCatalogPath = process.env.BB_ROLE_CATALOG_PATH
     ?? (process.env.VITEST ? null : join(homedir(), ".agents", "locais", "fluxo", "model-catalog.json"));
+  // Host configuration only. An RPC caller's cwd locates relative files but never authorizes them.
+  const promptRoots = (process.env.BB_HARNESS_PROMPT_ROOTS ?? join(homedir(), "handoffs"))
+    .split(delimiter).map((root) => root.trim()).filter(isAbsolute);
   const { checkGuard, diagnostics, ...handlers } = createHarnessService({
     store, pluginDir, probe: createBbRuntimeProbe(bb), defaultLocale: localeSchema.safeParse(defaultLocale).data,
     readThreadContext: readBbThreadContext, archiveThread: archiveBbThread,
     isThreadAlive: readBbThreadAlive,
     taskRoundStore: process.env.VITEST ? null : createBbTaskRoundStore(),
     harvestDir: process.env.BB_HARNESS_HARVEST_DIR ?? null,
+    promptRoots,
     listGraphStudioGraphs: cacheGraphStudioReader(readBbGraphStudioGraphs),
     roleCatalogPath,
   });
