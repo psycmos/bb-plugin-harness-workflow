@@ -118,3 +118,58 @@ describe("tdd skill judgment", () => {
     expect(text).toMatch(/green|verde/i);
   });
 });
+
+// Systematic-debugging skill: the two shipped paragraphs stay verbatim; the body gains
+// the four phases, the red-command gate, the definition of «tight» and the three-fix rule.
+const debuggingFrozenParagraphs = [
+  "Capture the inputs, environment and exact failure. Reduce the reproduction to repeatable steps. Trace the failing path, test one hypothesis at a time and record evidence that confirms or rules it out.",
+  "Write a regression test that reproduces the failure. Correct the first point where behaviour departs from the expected invariant. Rerun the reproduction, the new test and nearby behaviour tests.",
+];
+
+describe("systematic-debugging skill judgment", () => {
+  it("keeps the two shipped paragraphs verbatim", async () => {
+    const text = body(await read("skills/systematic-debugging/SKILL.md"));
+    for (const paragraph of debuggingFrozenParagraphs) {
+      expect(text, `missing frozen paragraph: ${paragraph}`).toContain(paragraph);
+    }
+  });
+
+  it("stays between 1 024 and 2 560 bytes", async () => {
+    const bytes = Buffer.byteLength(await read("skills/systematic-debugging/SKILL.md"), "utf8");
+    expect(bytes).toBeGreaterThanOrEqual(1024);
+    expect(bytes).toBeLessThanOrEqual(2560);
+  });
+
+  it("lists the four phases in order: root-cause investigation, pattern analysis, hypothesis and test, implementation", async () => {
+    const text = body(await read("skills/systematic-debugging/SKILL.md"));
+    const phases = [/root-cause investigation|investigação da causa-raiz/i, /pattern analysis|análise de padrão/i, /hypothesis and test|hipótese e teste/i, /implementation|implementação/i];
+    const positions = phases.map((phase) => {
+      const match = text.match(phase);
+      expect(match, `missing phase: ${phase}`).not.toBeNull();
+      return match!.index!;
+    });
+    expect(positions, "phases out of order").toEqual([...positions].sort((a, b) => a - b));
+    expect(new Set(positions).size).toBe(4);
+  });
+
+  it("gates hypotheses: no hypothesis before a command that already failed red on this bug", async () => {
+    const text = body(await read("skills/systematic-debugging/SKILL.md"));
+    expect(text).toMatch(/no hypothesis before|nenhuma hipótese antes/i);
+    expect(text).toMatch(/already (failed|fails|went) red|already red|já (ficou|falhou) vermelho/i);
+  });
+
+  it("defines «tight»: fast, deterministic, asserts the exact symptom, runs without a human", async () => {
+    const text = body(await read("skills/systematic-debugging/SKILL.md"));
+    expect(text).toMatch(/\btight\b/i);
+    expect(text).toMatch(/fast/i);
+    expect(text).toMatch(/deterministic/i);
+    expect(text).toMatch(/exact symptom|sintoma exacto/i);
+    expect(text).toMatch(/without a human|no human|sem humano/i);
+  });
+
+  it("states the three-fix rule: three failed fixes → stop and question the architecture", async () => {
+    const text = body(await read("skills/systematic-debugging/SKILL.md"));
+    expect(text).toMatch(/three (failed )?fixes|3 (failed )?fixes|três (correcções|fixes)/i);
+    expect(text).toMatch(/question the architecture|questionar a arquitectura/i);
+  });
+});
