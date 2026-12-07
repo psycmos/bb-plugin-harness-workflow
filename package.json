@@ -1,6 +1,6 @@
 {
   "name": "bb-plugin-harness-workflow",
-  "version": "0.3.8",
+  "version": "0.3.9",
   "description": "Keep multi-agent BB teams from drifting, looping forever, or burning the wrong quota: Context Watchdog, 3-round CHURN breaker, Unified Dispatch (bb harness dispatch), Compliance Auditor, 6 Guard Rule Packs, Attention & Decisions inbox with 1-click reply, and 15 curated MIT skills (EN/PT).",
   "license": "MIT",
   "type": "module",
@@ -24,11 +24,12 @@
     "bbPluginSdk": ">=0.6.157"
   },
   "scripts": {
-    "build": "bb plugin build .",
+    "build": "bb plugin build . && node -e \"const fs=require('node:fs');for(const f of ['dist/server.js.map','dist/app.js.map'])fs.rmSync(f,{force:true})\"",
     "typecheck": "tsc --noEmit",
     "test": "vitest run",
-    "verify:all": "tsc --noEmit && bb plugin build . && vitest run",
-    "check:leaks": "node scripts/check-zero-leaks.mjs"
+    "verify:all": "tsc --noEmit && npm run build && vitest run",
+    "check:leaks": "node scripts/check-zero-leaks.mjs",
+    "verify:release": "npm run verify:all && npm run check:leaks && node scripts/check-zero-leaks.mjs --include-dist"
   },
   "bb": {
     "name": "Harness Workflow",
