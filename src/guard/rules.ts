@@ -553,15 +553,23 @@ const SQL_CLIENTS = new Set([
 ]);
 
 const SQL_RUNNERS = new Set(["npx", "pnpx", "pnpm", "bunx", "yarn", "npm"]);
+const SCRIPT_RUNNERS = new Set(["node", "nodejs", "bun", "tsx", "ts-node", "deno"]);
 /** Programs that run another command given as arguments (containers, remote shells, xargs). */
 const EXEC_FORWARDERS = new Set(["docker", "podman", "kubectl", "ssh", "xargs", "timeout", "nsenter"]);
+const WRANGLER_TOKEN_RE = /^(?:.*\/)?wrangler(?:@[^\s/]+)?(?:\.c?js|\.mjs)?$/;
+
+function isWranglerToken(token: string): boolean {
+  return WRANGLER_TOKEN_RE.test(token);
+}
 
 function isSqlClientInvocation(program: string, args: readonly string[]): boolean {
   if (SQL_CLIENTS.has(program)) return true;
-  if (program === "wrangler") return args.includes("d1");
-  if (SQL_RUNNERS.has(program)) return args.includes("wrangler") && args.includes("d1");
+  if (isWranglerToken(program)) return args.includes("d1");
+  if (SQL_RUNNERS.has(program) || SCRIPT_RUNNERS.has(program)) {
+    return args.some(isWranglerToken) && args.includes("d1");
+  }
   if (EXEC_FORWARDERS.has(program)) {
-    return args.some((a) => SQL_CLIENTS.has(baseName(a))) || (args.includes("wrangler") && args.includes("d1"));
+    return args.some((a) => SQL_CLIENTS.has(baseName(a))) || (args.some(isWranglerToken) && args.includes("d1"));
   }
   return false;
 }

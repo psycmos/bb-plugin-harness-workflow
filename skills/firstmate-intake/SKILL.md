@@ -1,6 +1,6 @@
 ---
 name: firstmate-intake
-description: Align scope, authority and acceptance before assigning engineering work.
+description: Align scope, authority and acceptance before assigning engineering work. Use when receiving an owner request, when a new task arrives, or when a delegation lacks acceptance criteria.
 ---
 
 # Firstmate Intake

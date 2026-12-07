@@ -103,7 +103,7 @@ describe("portable distribution", () => {
       category: "tasks-and-workflows",
       secondaryCategories: ["agents-and-providers", "code-and-reviews", "security"],
     });
-    expect(pkg.version).toBe("0.3.8");
+    expect(pkg.version).toBe("0.3.9");
     expect(lock.version).toBe(pkg.version);
     expect(lock.packages[""].version).toBe(pkg.version);
     expect(pkg.description).toContain("15 curated MIT skills");
@@ -123,7 +123,7 @@ describe("portable distribution", () => {
       id: "harness-workflow", displayName: pkg.bb.name, description: pkg.bb.description,
       icon: { url: "./assets/icon.svg" }, tags: ["workflow", "multi-agent", "guardrails", "tdd", "cross-review"],
       author: { name: "BB Harness Workflow Contributors" },
-      source: { git: { url: pkg.repository.url, range: "^0.3.8" } },
+      source: { git: { url: pkg.repository.url, range: "^0.3.9" } },
       category: "tasks-and-workflows",
       secondaryCategories: ["agents-and-providers", "code-and-reviews", "security"],
       screenshots: screenshotFiles.map((name) => screenshotBase + name),
@@ -203,4 +203,79 @@ describe("portable distribution", () => {
       expect(validatePlanContract(parsePlanContract(await read(path))).valid).toBe(true);
     },
   );
+});
+
+// Frozen on the base README (9302da7): every command and flag below must survive the move.
+const frozenCommandsAndFlags = [
+  "bb harness status", "bb harness triage", "bb harness plan validate", "bb harness plan assign",
+  "bb harness watchdog status\\|config\\|check", "bb harness watchdog status", "bb harness watchdog config --max-rework-rounds N",
+  "bb harness dispatch dispatch.json --json", "bb harness dispatch dispatch.json --execute --coordinator",
+  "bb harness compliance status\\|review\\|close\\|archive", "bb harness compliance status",
+  "bb harness compliance review", "bb harness compliance archive",
+  "bb harness templates", "bb harness attention list\\|add\\|resolve\\|clear", "bb harness attention list",
+  "bb harness attention add --kind decision --severity high", "bb harness attention resolve <id> --option a",
+  "bb harness guard check", "bb harness doctor", "bb harness --help",
+  "bb plugin install harness-workflow@bb-community", "bb plugin config harness-workflow", "bb plugin build .",
+  "bb plugin install .", "bb plugin install git:https://github.com/psycmos/bb-plugin-harness-workflow.git@semver:^0.3.0",
+  "--approval-id", "--approved-by-owner", "--blocks", "--coordinator", "--coordinator-thread", "--dedupe",
+  "--exclude-provider", "--execute", "--help", "--include-dist", "--json", "--keep-superseded", "--kind", "--lab",
+  "--max-rework-rounds", "--no-archive", "--option", "--override-context-limit", "--override-rework-limit",
+  "--reply-self", "--reply-thread", "--reviewer-thread", "--scope", "--severity", "--task", "--thread", "--title",
+  "--unit", "--verdict",
+];
+
+describe("first screen, glossary and zero-deletion move", () => {
+  it("opens in plain language with the four failure modes, 60-second install, working signals and glossary link", async () => {
+    const text = await read("README.md");
+    for (const sentence of [
+      "The agent drifts off the task.",
+      "It gets stuck in a loop.",
+      "It burns the wrong account's quota.",
+      "It hides work inside subagents you cannot see.",
+    ]) {
+      expect(text).toContain(sentence);
+    }
+    expect(text).toContain("In 60 seconds");
+    expect(text).toContain("It's working if");
+    expect(text).toContain("](GLOSSARY.md)");
+    expect(text).toContain("docs/HOW-IT-WORKS.md");
+    expect(text).toContain("docs/HOW-IT-WORKS.pt.md");
+  });
+
+  it("moves the technical sections to the guides instead of the first screen", async () => {
+    const text = await read("README.md");
+    expect(text).not.toContain("## CLI Quick Reference");
+    expect(text).not.toContain("## Development & Verification");
+    expect(text).not.toContain('"taskKey": "EX-42"');
+    expect(text).not.toContain("| `bb harness status` | Runtime and integration status |");
+    expect(text).toContain("](docs/HOW-IT-WORKS.md#dispatch-and-review)");
+    const en = await read("docs/HOW-IT-WORKS.md");
+    const pt = await read("docs/HOW-IT-WORKS.pt.md");
+    for (const heading of ["## Dispatch and review", "## CLI Quick Reference", "## Development & Verification"]) {
+      expect(en).toContain(heading);
+    }
+    for (const heading of ["## Despacho e revisão", "## Referência rápida da CLI", "## Desenvolvimento e verificação"]) {
+      expect(pt).toContain(heading);
+    }
+  });
+
+  it("ships a glossary with at least ten plain-language terms mapped to internal names", async () => {
+    const glossary = await read("GLOSSARY.md");
+    const entries = glossary.split("\n").filter((line) => line.startsWith("- **"));
+    expect(entries.length).toBeGreaterThanOrEqual(10);
+    for (const internal of ["Peixe", "Elefante", "ownedPaths", "verifyCmd", "CHURN", "receipt", "shadow triage", "Attention"]) {
+      expect(glossary).toContain(internal);
+    }
+  });
+
+  it.each(frozenCommandsAndFlags)("keeps %s in the README or a guide", async (entry) => {
+    const combined = [await read("README.md"), await read("docs/HOW-IT-WORKS.md"), await read("docs/HOW-IT-WORKS.pt.md")].join("\n");
+    expect(combined).toContain(entry);
+  });
+
+  it("keeps the overview within budget and links the glossary over https", async () => {
+    const overview = await read("PLUGIN_OVERVIEW.md");
+    expect(overview.length).toBeLessThanOrEqual(4000);
+    expect(overview).toContain("https://github.com/psycmos/bb-plugin-harness-workflow/blob/main/GLOSSARY.md");
+  });
 });

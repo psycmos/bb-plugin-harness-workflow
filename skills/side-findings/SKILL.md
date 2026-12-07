@@ -1,6 +1,6 @@
 ---
 name: side-findings
-description: Decide in seconds what to do with any bug, tech debt, risk or decision you notice outside the current task focus. Use it automatically whenever you spot something out of scope or off-focus, before editing an unrelated file, before leaving a risk in chat, or before pausing work for a decision. Fix in-scope blockers now, note cosmetic issues, record real out-of-scope bugs as durable tasks with evidence, and escalate structural or product decisions as visible Attention items without stopping independent work. Delegate background investigation through visible BB child threads only.
+description: Decide what to do with out-of-scope bugs, risks or decisions. Use when something off-focus appears, before editing an unrelated file, or when a risk is left in chat. Fires automatically — fix in-scope, record tasks, escalate Attention items.
 ---
 
 # Side Findings
