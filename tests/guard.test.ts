@@ -412,9 +412,10 @@ describe("sanitizeCommandPreview", () => {
   it("masks prefixed names, CLI flags, URL credentials and well-known token shapes", () => {
     const syntheticGhToken = ["ghp", "abcdefghijklmnopqrstuvwxyz0123"].join("_");
     const syntheticApiKey = ["sk", "abcdefghijklmnopqrstuv"].join("-");
+    const syntheticUrlCreds = ["https://user", "s3cret@example.test/r.git"].join(":");
     const out = sanitizeCommandPreview(
       `GITHUB_TOKEN=${syntheticGhToken} mycli --password hunter2 --token=abc123 ` +
-        `git clone https://user:s3cret@example.test/r.git ${syntheticApiKey}`,
+        `git clone ${syntheticUrlCreds} ${syntheticApiKey}`,
     );
     expect(out).toContain("GITHUB_TOKEN=***");
     expect(out).toContain("--password ***");
@@ -832,5 +833,65 @@ describe("harness discipline", () => {
     expect(evaluateCommand(command, {
       enabledPacks: { ...DEFAULT_GUARD_CONFIG.enabledPacks, "harness-discipline": false },
     }).action).toBe("allow");
+  });
+});
+
+describe("db-drop-truncate: wrangler path, extension, version and script runners", () => {
+  const ids = (command: string, mode: "advisory" | "enforce" = "enforce") =>
+    evaluateCommand(command, { mode }).matches.map((m) => m.ruleId);
+  const blocked = (command: string) => evaluateCommand(command, { mode: "enforce" }).action === "block";
+
+  it.each([
+    'node ./node_modules/wrangler/bin/wrangler.js d1 execute db --remote --command "DROP TABLE users"',
+    'node /usr/lib/node_modules/wrangler/bin/wrangler.js d1 execute db --command "DELETE FROM sessions"',
+    'bun ./node_modules/wrangler/bin/wrangler.js d1 execute db --command "DROP DATABASE app"',
+    'tsx node_modules/wrangler/bin/wrangler.js d1 execute db --command "TRUNCATE users"',
+    'node node_modules/wrangler/bin/wrangler.mjs d1 execute db --command "DROP TABLE users"',
+    'node node_modules/wrangler/bin/wrangler.cjs d1 execute db --command "DROP TABLE users"',
+    './node_modules/.bin/wrangler.js d1 execute db --remote --command "DROP TABLE users"',
+    'npx --yes wrangler@4 d1 execute db --remote --command "DROP TABLE users"',
+    'pnpm dlx wrangler@latest d1 execute db --remote --command "DROP TABLE users"',
+    'env FOO=1 node ./node_modules/wrangler/bin/wrangler.js d1 execute db --command "DROP TABLE users"',
+    'timeout 120 node ./node_modules/wrangler/bin/wrangler.js d1 execute db --command "DROP TABLE users"',
+    'nodejs ./node_modules/wrangler/bin/wrangler.js d1 execute db --command "DROP TABLE users"',
+    'ts-node ./node_modules/wrangler/bin/wrangler.js d1 execute db --command "DROP TABLE users"',
+    'deno run ./node_modules/wrangler/bin/wrangler.js d1 execute db --command "DROP TABLE users"',
+    'docker exec app node ./node_modules/wrangler/bin/wrangler.js d1 execute db --command "DROP TABLE users"',
+  ])("blocks in enforce and warns in advisory: %s", (command) => {
+    const enforce = evaluateCommand(command, { mode: "enforce" });
+    expect(ids(command, "enforce")).toContain("db-drop-truncate");
+    expect(blocked(command)).toBe(true);
+    expect(enforce.allowed).toBe(false);
+
+    const advisory = evaluateCommand(command, { mode: "advisory" });
+    expect(ids(command, "advisory")).toContain("db-drop-truncate");
+    expect(advisory.action).toBe("warn");
+    expect(advisory.allowed).toBe(true);
+  });
+
+  it.each([
+    'node ./node_modules/wrangler/bin/wrangler.js d1 execute db --remote --command "SELECT 1"',
+    'node ./node_modules/wrangler/bin/wrangler.js d1 execute db --remote --json --command "SELECT * FROM t WHERE updated_at > \'2020\'"',
+    "node ./node_modules/wrangler/bin/wrangler.js d1 execute db --local --file=seed.sql",
+    "node ./node_modules/wrangler/bin/wrangler.js d1 migrations list db --remote",
+    "node ./node_modules/wrangler/bin/wrangler.js --version",
+    './node_modules/.bin/wrangler d1 execute db --remote --command "SELECT count(*) FROM audit_log WHERE created = 1"',
+    "node ./scripts/wrangler-check.mjs d1 execute",
+    "node ./scripts/renamed-wrangler-helper.mjs d1",
+    "cat docs/wrangler.md",
+    'grep -rn "wrangler d1 execute" docs/',
+    'git commit -m "wrangler d1 execute --remote --file=x.sql"',
+    "npm run build:d1-execute",
+    "node scripts/build.mjs",
+    'echo "wrangler.js d1 delete"',
+    'node ./node_modules/wrangler/bin/WRANGLER.js d1 execute db --command "DROP TABLE users"',
+    'node ./node_modules/wrangler/bin/helper.js d1 execute db --command "DROP TABLE users"',
+  ])("allows in both modes: %s", (command) => {
+    for (const mode of ["advisory", "enforce"] as const) {
+      const decision = evaluateCommand(command, { mode });
+      expect(decision.matches).toEqual([]);
+      expect(decision.action).toBe("allow");
+      expect(decision.allowed).toBe(true);
+    }
   });
 });
