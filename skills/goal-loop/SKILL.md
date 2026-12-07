@@ -1,6 +1,6 @@
 ---
 name: goal-loop
-description: Run an iterative goal with measurable completion and bounded effort.
+description: Run an iterative goal with measurable completion and bounded effort. Use when a goal needs verifiable completion criteria, when a loop stalls, or when effort must stay bounded.
 ---
 
 # Goal Loop

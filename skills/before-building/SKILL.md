@@ -1,6 +1,6 @@
 ---
 name: before-building
-description: Check constraints, invariants, critical paths and acceptance before implementation.
+description: Surface the consequential choices hidden in a proposed build before any code. Use when the user proposes a feature or refactor, when a plan is about to start, or before a risky change. Do not invoke it on your own.
 ---
 
 # Before Building

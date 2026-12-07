@@ -1,6 +1,6 @@
 ---
 name: tdd
-description: Build a change in small Red, Green and Refactor cycles.
+description: Build a change in small Red, Green and Refactor cycles. Use when building a feature or fixing a bug test-first, or when a plan mandates TDD.
 ---
 
 # Tdd

@@ -1,6 +1,6 @@
 ---
 name: retro
-description: Finish delivery with a short evidence-based retrospective.
+description: Finish delivery with a short evidence-based retrospective. Use when the user asks for a retro, after a delivery that hit friction, or when the same mistake repeats. Never run it on a schedule.
 ---
 
 # Retro

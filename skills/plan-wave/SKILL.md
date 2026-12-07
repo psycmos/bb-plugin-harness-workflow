@@ -1,6 +1,6 @@
 ---
 name: plan-wave
-description: Write and validate a portable version 1 planContract for sequential waves.
+description: Write and validate a portable version 1 planContract for sequential waves. Use when planning multi-wave delivery, when splitting work into tiers, or before dispatching a plan.
 ---
 
 # Plan Wave

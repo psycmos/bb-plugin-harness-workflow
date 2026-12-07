@@ -1,6 +1,6 @@
 ---
 name: cross-review
-description: Review a lot blindly with independent labs and a bounded correction cycle.
+description: Review a lot blindly with independent labs and a bounded correction cycle. Use when a lot or wave is ready for review, when all fish have reported receipts, or before a merge gate.
 ---
 
 # Cross Review

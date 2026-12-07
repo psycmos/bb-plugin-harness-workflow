@@ -1,6 +1,6 @@
 ---
 name: occams-razor
-description: Choose the smallest engineering change that preserves every invariant.
+description: Choose the smallest engineering change that preserves every invariant. Use when a design feels overbuilt, before adding a dependency, or when estimating effort. For a quick answer, do not invoke.
 ---
 
 # Occams Razor

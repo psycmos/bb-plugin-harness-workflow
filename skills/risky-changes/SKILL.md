@@ -1,6 +1,6 @@
 ---
 name: risky-changes
-description: Prepare a defence and recoverable rollout for T3 or irreversible changes.
+description: Prepare a defence and recoverable rollout for T3 or irreversible changes. Use when a mistake could affect customers, when touching billing or stored data, or before shipping a risky default.
 ---
 
 # Risky Changes

@@ -1,6 +1,6 @@
 ---
 name: global-agent-guardrails
-description: Check shell commands using portable safeguards before execution.
+description: Check shell commands using portable safeguards before execution. Use when a command is blocked, when reviewing dangerous patterns, or when tuning block rules.
 ---
 
 # Global Agent Guardrails

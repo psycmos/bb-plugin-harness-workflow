@@ -1,6 +1,6 @@
 ---
 name: systematic-debugging
-description: Find the root cause with a deterministic reproduction and a regression check.
+description: Find the root cause with a deterministic reproduction and a regression check. Use when a test fails unexpectedly, when a fix did not work, or when a user reports a bug.
 ---
 
 # Systematic Debugging

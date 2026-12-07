@@ -1,6 +1,6 @@
 ---
 name: dispatch-wave
-description: Assign models and run independent work in isolated worktrees.
+description: Assign models and run independent work in isolated worktrees. Use when dispatching a wave or lot, when tasks need isolated checkouts, or when scheduling bounded parallel work.
 ---
 
 # Dispatch Wave

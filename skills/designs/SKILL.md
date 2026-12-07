@@ -1,6 +1,6 @@
 ---
 name: designs
-description: Design accessible, theme-aware BB plugin interfaces.
+description: Design accessible, theme-aware interfaces for the plugin. Use when creating or changing plugin UI, when picking layouts or components, or when accessibility or theming is at stake.
 ---
 
 # Designs
