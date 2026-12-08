@@ -27,7 +27,7 @@ You should see the plugin in BB's plugin list, a **Harness Workflow** entry in t
 - The sidebar shows four tabs: Overview, Team & Templates, Shadow Decider and Capacity & Guard.
 - `bb harness dispatch <file> --json` prints assignments and warnings and spawns no threads.
 - `bb harness compliance status` lists pending blind reviews, and it is empty on a fresh install.
-- The install reports 15 skills, 6 command guard rule packs, 4 tabs and 32 typed RPC methods.
+- The install reports 15 skills, 6 command guard rule packs, 4 tabs and 33 typed RPC methods.
 
 ## What you get
 

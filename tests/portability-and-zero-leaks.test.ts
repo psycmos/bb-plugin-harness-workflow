@@ -152,9 +152,10 @@ describe("portable distribution", () => {
     }
   });
 
-  it("documents the Attention inbox, 32 RPC methods and 15 skills in the crawler overview", async () => {
+  it("documents the Attention inbox, 33 RPC methods and 15 skills in the crawler overview", async () => {
     const overview = await read("PLUGIN_OVERVIEW.md");
-    expect(overview).toContain("32 typed RPC methods");
+    expect(overview).toContain("33 typed RPC methods");
+    expect(await read("README.md")).toContain("33 typed RPC methods");
     expect(overview).toContain("--coordinator");
     expect(overview).toContain("bb harness compliance review");
     expect(overview).toContain("bb harness compliance archive");
