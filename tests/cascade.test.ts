@@ -117,6 +117,10 @@ describe("effectiveCascades", () => {
     expect(result).toMatchObject({ source: "seed", revision: 3 });
     expect(result.cascades).toEqual(seedCascades(template, arbitrary, scheduling));
   });
+  it("reports invalid stored cascades without falling back to the seed", () => {
+    const result = effectiveCascades({ cascadesInvalid: true, cascadeRevision: 2 }, template, arbitrary, scheduling);
+    expect(result).toEqual({ cascades: null, source: "invalid", revision: 2 });
+  });
   it("uses stored cascades and flags unknown ids for the view only", () => {
     const stored = {
       workerCascade: [{ modelId: "p/w-open", enabled: true }, { modelId: "gone/x", enabled: true }],

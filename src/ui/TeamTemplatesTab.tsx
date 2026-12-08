@@ -26,7 +26,7 @@ const roleCellClass = "block min-w-0 p-0 @3xl:table-cell @3xl:px-4 @3xl:py-2.5 @
 const cardLabelClass = "mb-1 block text-[11px] font-medium uppercase tracking-wide text-muted-foreground @3xl:hidden";
 const numericPolicyFields = ["maxSlots", "batchMinTasks", "batchMaxTasks", "batchMaxWaitMinutes", "maxReworkAttempts"] as const;
 const intakePolicyFields = ["intakeBatchSize", "intakeMaxWaitMinutes"] as const;
-interface CascadeState { cascades: ViewCascades; cascadeRevision: number; cascadeSource: "stored" | "seed" }
+interface CascadeState { cascades: ViewCascades | null; cascadeRevision: number; cascadeSource: "stored" | "seed" | "invalid" }
 type CascadeRpc = Pick<typeof rpcContract, "team_set_cascade" | "team_reset_cascades">;
 
 export function TeamTemplatesTab() {
@@ -44,11 +44,14 @@ export function TeamTemplatesTab() {
   const policy = { ...(executionPolicySchema.safeParse(storedPolicy).data ?? DEFAULT_EXECUTION_POLICY), ...policyPatch };
   const invalidBatch = policy.batchMaxTasks < policy.batchMinTasks;
 
-  const run = async <T,>(key: string, call: Promise<T>, apply: (value: T) => void) => {
+  // `reload` re-reads the team after a write that does not return the cascade revision,
+  // so the next cascade edit never carries a stale expectedRevision.
+  const run = async <T,>(key: string, call: Promise<T>, apply: (value: T) => void, reload = false) => {
     if (busy !== null) return;
     setBusy(key);
     try {
       apply(await call);
+      if (reload) setTeam(await rpc.call("team_get"));
     } catch (cause) {
       report(cause);
     } finally {
@@ -56,15 +59,15 @@ export function TeamTemplatesTab() {
     }
   };
   const applyTemplate = (templateId: string) =>
-    run(`template:${templateId}`, rpc.call("team_apply_template", { templateId }), (value) => setTeam({ ...(team as NonNullable<typeof team>), ...value }));
+    run(`template:${templateId}`, rpc.call("team_apply_template", { templateId }), (value) => setTeam({ ...(team as NonNullable<typeof team>), ...value }), true);
   const setOverride = (role: OverrideRoleId, modelId: string | null) =>
-    run(`override:${role}`, rpc.call("team_set_override", { role, modelId }), (value) => setTeam({ ...(team as NonNullable<typeof team>), ...value }));
+    run(`override:${role}`, rpc.call("team_set_override", { role, modelId }), (value) => setTeam({ ...(team as NonNullable<typeof team>), ...value }), true);
   const updateExecutionPolicy = (input: Partial<ExecutionPolicy> | { reset: true }) => {
     if (team === null || busy !== null) return;
     return run("execution-policy", policyRpc.call("team_set_execution_policy", input), (value) => {
       setTeam({ ...team, ...value });
       setPolicyPatch({});
-    });
+    }, true);
   };
 
   const cascadeState = team !== null && "cascades" in team ? (team as unknown as CascadeState) : null;
@@ -201,10 +204,20 @@ export function TeamTemplatesTab() {
           </fieldset>
         </form>
       </Panel>
-      {cascadeState !== null && team !== null ? (
+      {cascadeState !== null && cascadeState.cascadeSource === "invalid" ? (
+        <Panel
+          title={m.teamAndTemplates.cascade.title}
+          action={<Button type="button" variant="outline" size="sm" disabled={busy !== null} onClick={() => void resetCascades()}>
+            {m.teamAndTemplates.cascade.resetSeed}
+          </Button>}
+        >
+          <p role="alert" className="text-sm text-destructive">{m.teamAndTemplates.cascade.invalidNotice}</p>
+        </Panel>
+      ) : null}
+      {cascadeState !== null && cascadeState.cascades !== null && team !== null ? (
         <CascadeEditor
           cascades={cascadeState.cascades}
-          source={cascadeState.cascadeSource}
+          source={cascadeState.cascadeSource === "stored" ? "stored" : "seed"}
           models={team.models}
           labels={m.teamAndTemplates.cascade}
           busy={busy !== null}

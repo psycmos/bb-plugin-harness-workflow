@@ -487,7 +487,8 @@ export async function runHarnessCli(
           activeTemplateId, roleOverrides, templates, dualReview, executionPolicy,
           cascadeVersion, cascadeRevision, cascadeSource, cascades, triager,
         } = await service.team_get(null);
-        const exported = Object.fromEntries(Object.entries(cascades).map(([list, entries]) => [
+        // "invalid" carries no cascades at all: consumers must not fall back to a seed.
+        const exported = cascades === null ? null : Object.fromEntries(Object.entries(cascades).map(([list, entries]) => [
           list, entries.map(({ modelId, enabled }) => ({ modelId, enabled })),
         ]));
         return reply({

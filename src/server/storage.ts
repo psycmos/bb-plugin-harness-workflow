@@ -43,13 +43,15 @@ const teamSelectionSchema = z.object({
 const persistedTeamSchema = teamSelectionSchema.extend({
   executionPolicy: executionPolicySchema,
   cascades: cascadesSchema.optional(),
+  // Raw stored value that failed validation; written back untouched so other saves never launder it.
+  cascadesInvalid: z.unknown().optional(),
   cascadeRevision: z.int().min(0).default(0),
 });
 
 export const teamSchema = teamSelectionSchema.extend({
   dualReview: z.boolean().optional().catch(undefined),
   executionPolicy: executionPolicyFields.partial().catch({}).default({}),
-  cascades: cascadesSchema.optional().catch(undefined),
+  cascades: z.unknown().optional(),
   cascadeRevision: z.int().min(0).catch(0).default(0),
 }).catch(() => ({ activeTemplateId: "balanced", roleOverrides: {}, executionPolicy: {}, cascades: undefined, cascadeRevision: 0 }))
   .transform(({ dualReview, executionPolicy, cascades, cascadeRevision, ...team }) => {
@@ -62,10 +64,16 @@ export const teamSchema = teamSelectionSchema.extend({
         batchMinTasks: DEFAULT_EXECUTION_POLICY.batchMinTasks,
         batchMaxTasks: DEFAULT_EXECUTION_POLICY.batchMaxTasks,
       },
-      ...(cascades ? { cascades } : {}),
+      ...cascadesState(cascades),
       cascadeRevision,
     };
   });
+
+function cascadesState(raw: unknown): { cascades?: z.infer<typeof cascadesSchema>; cascadesInvalid?: unknown } {
+  if (raw === undefined || raw === null) return {};
+  const parsed = cascadesSchema.safeParse(raw);
+  return parsed.success ? { cascades: parsed.data } : { cascadesInvalid: raw };
+}
 
 export type HarnessTeam = z.infer<typeof persistedTeamSchema>;
 
@@ -353,11 +361,14 @@ export function createHarnessStore(kv: KvLike, onChanged?: (topic: string) => vo
     async getTeam() {
       return teamSchema.parse(await kv.get("harness:team"));
     },
-    setTeam(team: HarnessTeam) {
-      // cascadeRevision is bumped by the caller only when the cascades change.
-      const parsed = persistedTeamSchema.parse(team);
+    async setTeam(team: HarnessTeam) {
+      // Every harness:team write bumps the revision so edits based on an older view are rejected.
+      const current = teamSchema.parse(await kv.get("harness:team"));
+      const { cascadesInvalid, ...parsed } = persistedTeamSchema.parse({ ...team, cascadeRevision: current.cascadeRevision + 1 });
       if (!parsed.cascades) delete parsed.cascades;
-      return write("harness:team", "team", parsed);
+      const stored = cascadesInvalid !== undefined && !parsed.cascades ? { ...parsed, cascades: cascadesInvalid } : parsed;
+      await write("harness:team", "team", stored as never);
+      return { ...parsed, ...(cascadesInvalid !== undefined && !parsed.cascades ? { cascadesInvalid } : {}) } as HarnessTeam;
     },
     async getGuardConfig() {
       return guardConfigSchema.parse(await kv.get("harness:guard:config"));

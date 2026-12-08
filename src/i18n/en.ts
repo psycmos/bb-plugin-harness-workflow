@@ -93,6 +93,7 @@ export const en = {
       addModel: "Add model",
       addModelSelect: "Model to add",
       chooseModel: "Choose a model",
+      invalidNotice: "The stored cascades are invalid and were not replaced by the seed. Reset them to continue.",
       resetSeed: "Reset to seed",
     },
     roleGuideButton: "(i)",

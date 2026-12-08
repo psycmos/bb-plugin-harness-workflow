@@ -93,6 +93,7 @@ export const pt: Messages = {
       addModel: "Adicionar modelo",
       addModelSelect: "Modelo a adicionar",
       chooseModel: "Escolher um modelo",
+      invalidNotice: "As cascatas gravadas são inválidas e não foram substituídas pela semente. Repõe-nas para continuar.",
       resetSeed: "Repor semente",
     },
     roleGuideButton: "(i)",

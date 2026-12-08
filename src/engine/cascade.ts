@@ -83,9 +83,11 @@ export function toggleEntry(list: readonly CascadeEntry[], index: number): Casca
 }
 
 export function effectiveCascades(
-  stored: { cascades?: Cascades; cascadeRevision: number },
+  stored: { cascades?: Cascades; cascadesInvalid?: unknown; cascadeRevision: number },
   template: SeedTemplate, models: readonly SeedModel[], scheduling: SeedScheduling,
-): { cascades: ViewCascades; source: "stored" | "seed"; revision: number } {
+): { cascades: ViewCascades | null; source: "stored" | "seed" | "invalid"; revision: number } {
+  // A stored-but-invalid value is never replaced by the seed: the caller must see it.
+  if (stored.cascadesInvalid !== undefined) return { cascades: null, source: "invalid", revision: stored.cascadeRevision };
   const source = stored.cascades ? "stored" : "seed";
   const base = stored.cascades ?? seedCascades(template, models, scheduling);
   const known = new Set(models.map(({ id }) => id));
