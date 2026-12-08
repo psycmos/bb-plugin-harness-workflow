@@ -23,9 +23,9 @@ import {
 } from "./src/attention";
 import {
   assignWave, catalogModelSchema, DEFAULT_MODELS, DEFAULT_ROLE_GUIDE, DEFAULT_TEAM_TEMPLATES,
-  getEffectiveRolePolicy, localeSchema, matchesExcludedProvider, mergeDynamicModels, normalizeExcludedProviders,
+  getEffectiveRolePolicy, H4_SCHEDULING_DEFAULTS, isCodingCatalogModel, localeSchema, matchesExcludedProvider, mergeDynamicModels, normalizeExcludedProviders,
   parsePlanContract, planContractSchema, selectCoordinatorFallback,
-  profileIdSchema, resolveTeamTemplates, roleGuideEntrySchema, summarizeTriageTelemetry, teamTemplateSchema,
+  profileIdSchema, resolveTeamTemplates, roleGuideEntrySchema, summarizeTriageTelemetry, schedulingTemplateSchema, withSchedulingPolicy,
   triageRecordSchema, triageRequest, triageVariantSchema, validatePlanContract,
   taskAssignmentSchema, tierSchema, validationResultSchema, waveAssignmentResultSchema,
 } from "./src/engine";
@@ -258,7 +258,7 @@ export const rpcContract = defineRpcContract({
     input: z.null(),
     output: teamStateSchema.extend({
       models: z.array(catalogModelSchema),
-      templates: z.array(teamTemplateSchema),
+      templates: z.array(schedulingTemplateSchema),
       roleGuide: z.array(roleGuideEntrySchema),
     }),
   },
@@ -1603,7 +1603,7 @@ export function createHarnessService({
     const catalog = mergeDynamicModels(DEFAULT_MODELS, state.models);
     const liveIds = new Set(state.models.map(({ id }) => id));
     const liveModels = catalog.filter(({ id }) => liveIds.has(id));
-    const liveCodingModels = liveModels.filter(({ tiers }) => tiers.length > 0);
+    const liveCodingModels = liveModels.filter(isCodingCatalogModel);
     return {
       ...state, catalog, liveModels, liveCodingModels,
       assignmentModels: liveCodingModels.length > 0 ? liveCodingModels : catalog,
@@ -2326,9 +2326,17 @@ export function createHarnessService({
       if (manifest.coordinator?.enabled && !receipt.coordinatorThreadId) {
         const { state: { effectivePolicy } } = teamState(team, catalog, liveCodingModels);
         const preferred = effectivePolicy.coordinator;
-        const coord = matchesExcludedProvider(preferred, finalPrepared.excludedProviders)
-          ? selectCoordinatorFallback(liveCodingModels, finalPrepared.profile, capacity.usageMap, finalPrepared.excludedProviders)
-          : preferred;
+        // The default integrator is also planner-capable, even with no worker tiers.
+        const plannerFallback = DEFAULT_TEAM_TEMPLATES[0].roles.integrator;
+        const fallback = () => {
+          const select = (models: typeof DEFAULT_MODELS) =>
+            selectCoordinatorFallback(models, finalPrepared.profile, capacity.usageMap, finalPrepared.excludedProviders);
+          return select(liveCodingModels.filter(({ id }) => id === plannerFallback)
+            .map((model) => ({ ...model, tiers: ["T2"] })))
+            ?? select(liveCodingModels);
+        };
+        const coord = matchesExcludedProvider(preferred, finalPrepared.excludedProviders) ? fallback() : preferred;
+        const reasoning = coord && H4_SCHEDULING_DEFAULTS.reasoningByModel[coord.id];
         const title = manifest.coordinator.title ?? `[${taskKey ?? finalPrepared.receiptId}] Coordinator: ${manifest.request}`.slice(0, 160);
         const prompt = [
           `This thread coordinates dispatch receipt ${finalPrepared.receiptId}.`,
@@ -2336,7 +2344,8 @@ export function createHarnessService({
           "The dispatcher launches the units. Do not spawn threads or perform unit work. End this turn so child units can run.",
         ].join("\n");
         coordinatorArgs = coord ? [
-          "thread", "spawn", "--provider", coord.provider, "--model", coord.model, "--title", title,
+          "thread", "spawn", "--provider", coord.provider, "--model", coord.model,
+          ...(reasoning ? ["--reasoning-level", reasoning] : []), "--title", title,
           "--prompt", prompt, "--json", ...(metrics.threadId ? ["--parent-thread", metrics.threadId] : ["--parent-self"]),
         ] : null;
       }
@@ -2767,7 +2776,7 @@ export function createHarnessService({
       const [{ catalog, liveCodingModels }, { team, catalog: roleCatalog }] = await Promise.all([runtime(), readTeamWithCatalog()]);
       const { state, templates } = teamState(team, catalog, liveCodingModels);
       return {
-        ...state, catalog: roleCatalog.status, models: catalog, templates, roleGuide: [...DEFAULT_ROLE_GUIDE],
+        ...state, catalog: roleCatalog.status, models: catalog, templates: templates.map(withSchedulingPolicy), roleGuide: [...DEFAULT_ROLE_GUIDE],
       };
     },
     async team_apply_template(input: RpcInput<"team_apply_template">) {

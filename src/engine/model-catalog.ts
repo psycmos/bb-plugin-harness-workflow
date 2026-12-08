@@ -1,5 +1,40 @@
-import { DEFAULT_MODELS, DEFAULT_TEAM_TEMPLATES } from "./catalog-data";
-import { roleIdSchema, type CatalogModel, type ModelClass, type RoleId, type TeamTemplate } from "./types";
+import { z } from "zod";
+import { DEFAULT_MODELS, DEFAULT_TEAM_TEMPLATES, H4_SCHEDULING_DEFAULTS } from "./catalog-data";
+import { reasoningLevelSchema, roleIdSchema, teamTemplateSchema, type CatalogModel, type ModelClass, type RoleId, type TeamTemplate } from "./types";
+
+export const schedulingTemplateSchema = teamTemplateSchema.extend({
+  scheduling: z.strictObject({
+    peixe: z.string().min(1),
+    revisor: z.string().min(1),
+    coordenador: z.string().min(1),
+    integrador: z.string().min(1),
+    executorReserveOnly: z.array(z.string().min(1)),
+    reasoningByModel: z.record(z.string(), reasoningLevelSchema),
+    serviceTierByProvider: z.record(z.string(), z.literal("fast")),
+  }),
+});
+
+export function withSchedulingPolicy(template: TeamTemplate): z.infer<typeof schedulingTemplateSchema> {
+  const { worker, reviewer, coordinator, integrator } = template.roles;
+  return {
+    ...template,
+    scheduling: {
+      peixe: worker, revisor: reviewer, coordenador: coordinator, integrador: integrator,
+      ...H4_SCHEDULING_DEFAULTS,
+      executorReserveOnly: [...H4_SCHEDULING_DEFAULTS.executorReserveOnly],
+    },
+  };
+}
+
+const legacyTemplateModels = new Set([
+  "codex/gpt-5.4-mini", "codex/gpt-5.4", "claude-code/claude-sonnet-4-6", "claude-code/claude-opus-4-6",
+  "acp-opencode/google/gemini-3-flash-preview", "acp-opencode/google/gemini-3.1-pro-preview",
+  "acp-opencode/ollama/qwen3-coder",
+]);
+
+export function isCodingCatalogModel(model: CatalogModel): boolean {
+  return model.tiers.length > 0 || model.reviewerTiers.length > 0;
+}
 
 export type DiscoveredModel = string | ({
   model: string;
@@ -81,6 +116,10 @@ const codingEligibility: Record<ModelClass, ModelEligibility> = {
   frontier: { tiers: ["T1", "T2", "T3"], reviewerTiers: ["T1", "T2", "T3"], qualityScore: 90, quotaBurn: 6 },
 };
 
+// Keep discovery provenance separate from the public model schema. A bundled
+// entry can be live without becoming an inferred (dynamic) model.
+const discoveredBundledModels = new WeakSet<CatalogModel>();
+
 export function mergeDynamicModels(
   baseModels: readonly CatalogModel[],
   discovered: readonly DiscoveredModel[],
@@ -100,7 +139,15 @@ export function mergeDynamicModels(
     if (!/^[a-z0-9][a-z0-9._-]*$/i.test(provider) || !model || /\s|^\/|\/$/.test(model)) continue;
 
     const id = `${provider}/${model}`;
-    if (merged.has(id)) continue;
+    const bundled = merged.get(id);
+    if (bundled) {
+      if (!bundled.dynamic && !discoveredBundledModels.has(bundled)) {
+        const live = { ...bundled };
+        discoveredBundledModels.add(live);
+        merged.set(id, live);
+      }
+      continue;
+    }
 
     const nonCoding = isNonCodingMediaModel(model);
     const lab = nonCoding ? "unknown" : modelLab(provider, model);
@@ -147,8 +194,9 @@ export function resolveTeamTemplates(
   liveModels?: readonly CatalogModel[],
   baseTemplates: readonly TeamTemplate[] = DEFAULT_TEAM_TEMPLATES,
 ): TeamTemplate[] {
-  const liveCoding = (liveModels ?? catalog.filter((m) => m.dynamic))
-    .filter((m) => m.tiers.length > 0 && m.lab !== "unknown");
+  const liveCoding = (liveModels ?? catalog.filter((m) => m.dynamic || discoveredBundledModels.has(m)))
+    .filter((m) => isCodingCatalogModel(m) && m.lab !== "unknown" && !legacyTemplateModels.has(m.id)
+      && !/(?:^|\/)claude-fable-/i.test(m.model));
   const templates = structuredClone([...baseTemplates]);
   if (!liveCoding.length) return templates;
 
@@ -169,6 +217,7 @@ export function resolveTeamTemplates(
         (classes[0] === "fast" || template.profile === "economy" ? a.quotaBurn - b.quotaBurn
           : classes[0] === "frontier" ? b.qualityScore - a.qualityScore : 0);
       const [best] = [...candidates].sort((a, b) =>
+        Number(b.id === intent?.id) - Number(a.id === intent?.id) ||
         classes.indexOf(a.modelClass) - classes.indexOf(b.modelClass) ||
         (crossLab ? crossLabRank(a, b) : 0) ||
         familyMatch(b) - familyMatch(a) ||
@@ -181,14 +230,28 @@ export function resolveTeamTemplates(
       usedLabs.add(best.lab);
     }
 
-    // Reserve all same-lab choices before filling any cross-lab slots.
+    function candidatesFor(role: typeof teamRoles[number]) {
+      return liveCoding.filter((m) => {
+        if (role === "reviewer") return m.reviewerTiers.length > 0;
+        if (H4_SCHEDULING_DEFAULTS.executorReserveOnly.includes(m.id)) return false;
+        if ((role === "integrator" || role === "arbiter") && m.id === template.roles[role]) return true;
+        return m.tiers.length > 0;
+      });
+    }
+
+    // Coordination is a fixed policy. Other roles prefer eligible live models.
+    usedLabs.add(models.get(template.roles.coordinator)?.lab ?? "");
     for (const role of teamRoles) {
+      if (role === "coordinator") continue;
       const lab = models.get(template.roles[role])?.lab;
-      const sameLab = liveCoding.filter((m) => m.lab === lab);
+      const sameLab = candidatesFor(role).filter((m) => m.lab === lab);
       if (sameLab.length) select(role, sameLab, false);
       else crossLabRoles.push(role);
     }
-    for (const role of crossLabRoles) select(role, liveCoding, true);
+    for (const role of crossLabRoles) {
+      const candidates = candidatesFor(role);
+      if (candidates.length) select(role, candidates, true);
+    }
     return template;
   });
 }

@@ -571,7 +571,7 @@ it("assigns waves with the requested profile and reports invalid waves", async (
 
 it("assigns a dynamic worker override from the catalog unless its pool usage excludes the model", async () => {
   let usage = 0;
-  const liveAlternative = { id: "codex/gpt-6.2-sol", provider: "codex", model: "gpt-6.2-sol" };
+  const liveAlternative = { id: "codex/gpt-6-luna", provider: "codex", model: "gpt-6-luna" };
   await withTempCatalog(buildRoleCatalogDocument({
     peixe: { modelo: mockModel.id, origem: "dono", desde: "2026-12-08", task: null },
   }), async (catalogPath) => {
@@ -868,7 +868,7 @@ it("registers 33 RPCs and one CLI with the SDK, honors defaults and broadcasts m
 });
 
 function cliFixture(discovered = [mockModel]) {
-  const { service } = setup({ listPlugins: async () => [], listProviderModels: async () => discovered });
+  const { kv, service } = setup({ listPlugins: async () => [], listProviderModels: async () => discovered });
   const files = new Map([
     ["/workspace/plan.yml", plan],
     ["/workspace/invalid.yml", plan.replace("src/core.ts", "'src/*'")],
@@ -889,7 +889,7 @@ function cliFixture(discovered = [mockModel]) {
   };
   const run = (args: string[], json = false) =>
     runHarnessCli([...args, ...(json ? ["--json"] : [])], { service, fs: io, cwd: "/workspace", pluginDir: "/bundled" });
-  return { run, service };
+  return { kv, run, service };
 }
 
 it("lists Attention CLI operations in help", async () => {
@@ -999,12 +999,50 @@ it("clears closed attention in text and JSON", async () => {
   expect((await service.attention_list(null)).items).toEqual([item]);
 });
 
+it("exports the H4 scheduling policy through the templates CLI and typed RPC", async () => {
+  const { run, service } = cliFixture([]);
+  const result = await run(["templates"], true);
+  expect(result.exitCode).toBe(0);
+  const cli = JSON.parse(result.stdout!);
+  const rpc = rpcContract.team_get.output.parse(await service.team_get(null));
+  expect(cli.templates).toEqual(rpc.templates);
+  expect(cli.templates.find(({ id }: { id: string }) => id === cli.activeTemplateId)).toMatchObject({
+    scheduling: {
+      peixe: "claude-code/claude-sonnet-5-5",
+      revisor: "acp-antigravity/gemini-4-neon",
+      coordenador: "claude-code/claude-opus-5-5",
+      integrador: "codex/gpt-6.2-astra",
+      executorReserveOnly: ["acp-antigravity/gemini-4-neon"],
+      reasoningByModel: { "claude-code/claude-opus-5-5": "medium" },
+      serviceTierByProvider: { codex: "fast" },
+    },
+  });
+});
+
+it("retains the selected template but retires legacy KV overrides even when old models are discovered", async () => {
+  const old = [
+    { id: "codex/gpt-5.4", provider: "codex", model: "gpt-5.4", label: "Legacy GPT" },
+    { id: "claude-code/claude-sonnet-4-6", provider: "claude-code", model: "claude-sonnet-4-6", label: "Legacy Sonnet" },
+  ];
+  const { kv, run } = cliFixture(old);
+  await kv.set("harness:team", { activeTemplateId: "quality", roleOverrides: { worker: old[1].id, integrator: old[0].id } });
+  const result = await run(["templates"], true);
+  expect(result.exitCode).toBe(0);
+  const cli = JSON.parse(result.stdout!);
+  expect(cli.activeTemplateId).toBe("quality");
+  expect(cli.roleOverrides).toEqual({});
+  expect(cli.templates.find(({ id }: { id: string }) => id === "quality").roles).toMatchObject({
+    worker: "claude-code/claude-opus-5-5", integrator: "codex/gpt-6.2-astra",
+  });
+  expect(await kv.get("harness:team")).toEqual({ activeTemplateId: "quality", roleOverrides: {} });
+});
+
 it("serves live templates and consistent effective policies to CLI and team RPCs", async () => {
   const ids = [
     "claude-code/claude-sonnet-5-5", "claude-code/claude-sonnet-5-1",
     "claude-code/claude-opus-5-5", "codex/gpt-6.2-sol",
     "codex/gpt-6.2-astra", "codex/gpt-6-luna",
-    "acp-antigravity/gemini-4-neon", "acp-antigravity/gemini-4-hydrogen",
+    "acp-antigravity/gemini-4-neon", "acp-antigravity/gemini-4-hydrogen", "claude-code/claude-haiku-5-5",
   ];
   const discovered = ids.map((id) => {
     const [provider, model] = id.split("/");
@@ -1017,7 +1055,7 @@ it("serves live templates and consistent effective policies to CLI and team RPCs
   expect(JSON.parse(result.stdout!)).toMatchObject({
     activeTemplateId: "balanced",
     templates: [expect.objectContaining({ roles: {
-      coordinator: ids[2], integrator: ids[4], reviewer: ids[4], worker: ids[0], triager: ids[0], arbiter: ids[0],
+      coordinator: ids[2], integrator: ids[4], reviewer: ids[6], worker: ids[0], triager: ids[0], arbiter: ids[0],
     } }), ...team.templates.slice(1)],
   });
   expect(JSON.parse(result.stdout!).templates).toEqual(team.templates);
@@ -1033,7 +1071,9 @@ it("serves live templates and consistent effective policies to CLI and team RPCs
   await expect(service.team_set_override({ role: "worker", modelId: null })).rejects.toThrow(/CATALOG_OVERRIDE_READONLY/);
   const offline = await cliFixture([]).run(["templates"], true);
   expect(offline.exitCode).toBe(0);
-  expect(JSON.parse(offline.stdout!).templates).toEqual(DEFAULT_TEAM_TEMPLATES);
+  expect(JSON.parse(offline.stdout!).templates).toEqual(
+    DEFAULT_TEAM_TEMPLATES.map((template) => ({ ...template, scheduling: expect.any(Object) })),
+  );
 });
 
 it.each([
@@ -1340,7 +1380,7 @@ it("assigns and prepares live coding models from distinct labs with only live ov
     { providerId: "nvidia", model: "openai/whisper-large-v3" },
   ];
   const bb = { sdk: { providers: { models: async () => discovered } } } as unknown as Parameters<typeof plugin>[0];
-  const phantomReviewer = "acp-opencode/google/gemini-3.1-pro-preview";
+  const phantomReviewer = "codex/gpt-6.2-astra";
   const author = {
     modelId: "acp-opencode-zai/zai-coding-plan/glm-5.4", lab: "zai",
     provider: "acp-opencode-zai", model: "zai-coding-plan/glm-5.4",
@@ -1354,7 +1394,8 @@ it("assigns and prepares live coding models from distinct labs with only live ov
       listProviderModels: createBbRuntimeProbe(bb).listProviderModels,
     }, { roleCatalogPath: catalogPath });
     const team = await service.team_get(null);
-    expect(team.models.some(({ id }) => id === "codex/gpt-5.4")).toBe(true);
+    expect(team.models.some(({ id }) => id === "codex/gpt-5.4")).toBe(false);
+    expect(team.models.some(({ id }) => id === phantomReviewer)).toBe(true);
     expect(team.models.find(({ id }) => id === "nvidia/openai/whisper-large-v3")?.tiers).toEqual([]);
     expect(team.effectivePolicy.reviewer.id).toBe(phantomReviewer);
 
@@ -2049,7 +2090,7 @@ it("spawns one Coordinator under the orchestrator and durably reuses it on parti
   ], { service: currentService, fs: { readFile: async () => JSON.stringify(dispatchManifest) } });
   expect(await cli()).toMatchObject({ exitCode: 1, stdout: expect.stringContaining("thread-coordinator") });
   expect(spawnThread.mock.calls[0][0]).toEqual([
-    "thread", "spawn", "--provider", "claude-code", "--model", "claude-opus-4-6",
+    "thread", "spawn", "--provider", "claude-code", "--model", "claude-opus-5-5", "--reasoning-level", "medium",
     "--title", "[EX-42] Coordinator: Implement the report", "--prompt", expect.any(String),
     "--json", "--parent-thread", "thread-orchestrator",
   ]);
@@ -2087,6 +2128,7 @@ it("selects an eligible live Coordinator when its policy provider is excluded", 
     probe: { listPlugins: async () => [], listProviderModels: async () => [
       { id: "claude-code/claude-opus-5-5", provider: "claude-code", model: "claude-opus-5-5" },
       { id: "codex/gpt-6.2-astra", provider: "codex", model: "gpt-6.2-astra" },
+      { id: "codex/gpt-6.2-sol", provider: "codex", model: "gpt-6.2-sol" },
     ] },
   });
   const result = await service.dispatch_execute({ manifest: {

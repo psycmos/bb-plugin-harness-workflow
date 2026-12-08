@@ -6,69 +6,101 @@ function model(data: Omit<CatalogModel, "id">): CatalogModel {
   return { id: `${data.provider}/${data.model}`, ...data };
 }
 
-const standard: Tier[] = ["T1", "T2"];
-const critical: Tier[] = ["T1", "T2", "T3"];
+const t1: Tier[] = ["T1"];
+const execution: Tier[] = ["T2", "T3"];
+const all: Tier[] = ["T1", "T2", "T3"];
 
-// Relative scheduling weights. Availability and quota come from each installation.
-const codexMini = model({
-  provider: "codex", model: "gpt-5.4-mini", lab: "openai", modelClass: "fast",
-  tiers: standard, reviewerTiers: ["T1"], quotaBurn: 2, qualityScore: 6, label: "GPT-5.4 mini",
-  usageNote: text("Low-cost coding and verification.", "Programação e verificação de baixo custo."),
-  whenToUse: text("Small patches or independent tests with clear acceptance criteria.", "Pequenas alterações ou testes independentes com critérios claros."),
-  whenNotToUse: text("Critical changes requiring broad architectural judgment.", "Alterações críticas que exijam avaliar a arquitectura de forma abrangente."),
+const luna = model({
+  provider: "codex", model: "gpt-6-luna", lab: "openai", modelClass: "fast",
+  tiers: t1, reviewerTiers: t1, quotaBurn: 2, qualityScore: 76, label: "GPT-6 Luna",
+  usageNote: text("Fast Codex route for T1.", "Via rápida Codex para T1."),
+  whenToUse: text("Small patches or independent tests.", "Pequenas alterações ou testes independentes."),
+  whenNotToUse: text("T2 or T3 work.", "Trabalho T2 ou T3."),
 });
 
-const codex = model({
-  provider: "codex", model: "gpt-5.4", lab: "openai", modelClass: "frontier",
-  tiers: critical, reviewerTiers: critical, quotaBurn: 7, qualityScore: 9, label: "GPT-5.4",
-  usageNote: text("Complex coding and integration work.", "Programação complexa e trabalho de integração."),
-  whenToUse: text("Changes that cross modules or require careful invariants.", "Alterações entre módulos ou com invariantes que exigem atenção."),
-  whenNotToUse: text("Routine batches where quota is the main constraint.", "Lotes de rotina em que a quota é a principal limitação."),
+const sol = model({
+  provider: "codex", model: "gpt-6.2-sol", lab: "openai", modelClass: "frontier",
+  tiers: execution, reviewerTiers: execution, quotaBurn: 6, qualityScore: 96, label: "GPT-6.2 Sol",
+  usageNote: text("Fast Codex route for demanding implementation.", "Via rápida Codex para implementação exigente."),
+  whenToUse: text("Complex code and infrastructure work.", "Código e infra-estrutura complexos."),
+  whenNotToUse: text("Routine T1 work.", "Trabalho corrente T1."),
 });
 
 const sonnet = model({
-  provider: "claude-code", model: "claude-sonnet-4-6", lab: "anthropic", modelClass: "balanced",
-  tiers: standard, reviewerTiers: standard, quotaBurn: 4, qualityScore: 8, label: "Claude Sonnet 4.6",
-  usageNote: text("General-purpose implementation and review.", "Implementação e revisão de propósito geral."),
-  whenToUse: text("Scoped multi-file work with a clear validation path.", "Trabalho delimitado em vários ficheiros com uma forma clara de validar."),
-  whenNotToUse: text("Independent review of work from the same lab.", "Revisão independente de trabalho do mesmo laboratório."),
+  provider: "claude-code", model: "claude-sonnet-5-5", lab: "anthropic", modelClass: "balanced",
+  tiers: execution, reviewerTiers: all, quotaBurn: 4, qualityScore: 93, label: "Claude Sonnet 5.5",
+  usageNote: text("Primary balanced implementation model.", "Modelo equilibrado principal para implementação."),
+  whenToUse: text("Scoped T2/T3 work and independent review.", "Trabalho T2/T3 delimitado e revisão independente."),
+  whenNotToUse: text("Review of work from the same lab.", "Revisão de trabalho do mesmo laboratório."),
 });
 
 const opus = model({
-  provider: "claude-code", model: "claude-opus-4-6", lab: "anthropic", modelClass: "frontier",
-  tiers: critical, reviewerTiers: critical, quotaBurn: 9, qualityScore: 10, label: "Claude Opus 4.6",
-  usageNote: text("High-assurance reasoning and complex reviews.", "Raciocínio exigente e revisões complexas."),
-  whenToUse: text("Sensitive invariants, difficult trade-offs and critical reviews.", "Invariantes sensíveis, decisões difíceis e revisões críticas."),
-  whenNotToUse: text("Repeatable changes with narrow, mechanical checks.", "Alterações repetitivas com verificações mecânicas e circunscritas."),
+  provider: "claude-code", model: "claude-opus-5-5", lab: "anthropic", modelClass: "frontier",
+  tiers: execution, reviewerTiers: execution, quotaBurn: 10, qualityScore: 97, label: "Claude Opus 5.5",
+  usageNote: text("Coordination and demanding implementation with medium reasoning.", "Coordenação e implementação exigente com raciocínio médio."),
+  whenToUse: text("Sensitive invariants and difficult trade-offs.", "Invariantes sensíveis e decisões difíceis."),
+  whenNotToUse: text("Small, routine T1 changes.", "Pequenas alterações de rotina T1."),
 });
 
-const geminiFlash = model({
-  provider: "acp-opencode", model: "google/gemini-3-flash-preview", lab: "google", modelClass: "fast",
-  tiers: standard, reviewerTiers: standard, quotaBurn: 2, qualityScore: 7, label: "Gemini 3 Flash",
-  usageNote: text("Fast implementation or review through a configured ACP provider.", "Implementação ou revisão rápida através de um fornecedor ACP configurado."),
-  whenToUse: text("Independent checks and changes with quick feedback.", "Verificações independentes e alterações com retorno rápido."),
-  whenNotToUse: text("Critical work or installations without access to the preview.", "Trabalho crítico ou instalações sem acesso à versão de pré-visualização."),
+const haiku = model({
+  provider: "claude-code", model: "claude-haiku-5-5", lab: "anthropic", modelClass: "fast",
+  tiers: t1, reviewerTiers: t1, quotaBurn: 2, qualityScore: 78, label: "Claude Haiku 5.5",
+  usageNote: text("Low-cost T1 implementation.", "Implementação T1 de baixo custo."),
+  whenToUse: text("Scoped changes with quick feedback.", "Alterações delimitadas com retorno rápido."),
+  whenNotToUse: text("T2 or T3 work.", "Trabalho T2 ou T3."),
 });
 
-const geminiPro = model({
-  provider: "acp-opencode", model: "google/gemini-3.1-pro-preview", lab: "google", modelClass: "frontier",
-  tiers: critical, reviewerTiers: critical, quotaBurn: 7, qualityScore: 9, label: "Gemini 3.1 Pro",
-  usageNote: text("High-tier implementation and cross-lab review through ACP.", "Implementação de exigência elevada e revisão entre laboratórios através de ACP."),
-  whenToUse: text("A critical lot needs another independent reviewer.", "Um lote crítico precisa de outro revisor independente."),
-  whenNotToUse: text("The preview is unavailable or the change can use a cheaper model.", "A pré-visualização está indisponível ou a alteração admite um modelo mais económico."),
+const astra = model({
+  provider: "codex", model: "gpt-6.2-astra", lab: "openai", modelClass: "balanced",
+  tiers: [], reviewerTiers: all, quotaBurn: 3, qualityScore: 87, label: "GPT-6.2 Astra",
+  usageNote: text("Planning, integration and independent review.", "Planeamento, integração e revisão independente."),
+  whenToUse: text("Integration or cross-lab review at any tier.", "Integração ou revisão entre laboratórios em qualquer grau."),
+  whenNotToUse: text("Task authorship.", "Autoria de tarefas."),
 });
 
-const qwen = model({
-  provider: "acp-opencode", model: "ollama/qwen3-coder", lab: "open-weights", modelClass: "balanced",
-  tiers: standard, reviewerTiers: ["T1"], quotaBurn: 1, qualityScore: 6, label: "Qwen3-Coder",
-  usageNote: text("Open-weight coding through a configured local model provider.", "Programação com pesos abertos através de um fornecedor local configurado."),
-  whenToUse: text("Contained work where hosted quota is scarce.", "Trabalho circunscrito quando a quota dos serviços alojados é escassa."),
-  whenNotToUse: text("Critical reviews that require an explicitly qualified reviewer.", "Revisões críticas que exigem um revisor com qualificação explícita."),
+const neon = model({
+  provider: "acp-antigravity", model: "gemini-4-neon", lab: "google", modelClass: "balanced",
+  // The slot-aware bridge can promote this reviewer to reserve execution.
+  // The plugin's own selector has no reserve-only state.
+  tiers: [], reviewerTiers: all, quotaBurn: 3, qualityScore: 91, label: "Gemini 4 Neon",
+  usageNote: text("Primary cross-lab reviewer. Reserve executor only.", "Revisor principal entre laboratórios. Executor apenas em reserva."),
+  whenToUse: text("Independent review, or T2/T3 execution when primary worker pools are exhausted.", "Revisão independente ou execução T2/T3 se as pools primárias de execução se esgotarem."),
+  whenNotToUse: text("Primary execution or review of work from the same lab.", "Execução primária ou revisão de trabalho do mesmo laboratório."),
+});
+
+const glm = model({
+  provider: "acp-opencode-zai", model: "zai-coding-plan/glm-5.4", lab: "zai", modelClass: "balanced",
+  tiers: execution, reviewerTiers: all, quotaBurn: 2, qualityScore: 80, label: "GLM-5.4",
+  usageNote: text("Optional worker when Z.AI has quota.", "Executor opcional quando a Z.AI tem quota."),
+  whenToUse: text("T2/T3 work when this route is available.", "Trabalho T2/T3 quando esta via está disponível."),
+  whenNotToUse: text("Required coordination or mandatory execution capacity.", "Coordenação ou capacidade de execução obrigatória."),
+});
+
+const glmFlash = model({
+  provider: "acp-opencode-zai", model: "zai-coding-plan/glm-5.3-flash", lab: "zai", modelClass: "fast",
+  tiers: t1, reviewerTiers: t1, quotaBurn: 1, qualityScore: 70, label: "GLM-5.3 Flash",
+  usageNote: text("Optional low-cost worker for T1.", "Executor económico opcional para T1."),
+  whenToUse: text("Documentation and small changes.", "Documentação e pequenas alterações."),
+  whenNotToUse: text("T2 or T3 work.", "Trabalho T2 ou T3."),
+});
+
+const ifm = model({
+  provider: "acp-opencode-ifm", model: "ifm/IFM/K2-Horizon-375B-A23B", lab: "ifm", modelClass: "fast",
+  tiers: t1, reviewerTiers: t1, quotaBurn: 1, qualityScore: 74, label: "IFM K2 Horizon",
+  usageNote: text("Additional low-cost worker for T1.", "Executor económico adicional para T1."),
+  whenToUse: text("Scoped documentation or verification.", "Documentação ou verificação delimitada."),
+  whenNotToUse: text("T2 or T3 work.", "Trabalho T2 ou T3."),
 });
 
 export const DEFAULT_MODELS: readonly CatalogModel[] = [
-  codexMini, codex, sonnet, opus, geminiFlash, geminiPro, qwen,
+  luna, sol, sonnet, opus, haiku, astra, neon, glm, glmFlash, ifm,
 ];
+
+export const H4_SCHEDULING_DEFAULTS = {
+  executorReserveOnly: [neon.id],
+  reasoningByModel: { [opus.id]: "medium" },
+  serviceTierByProvider: { codex: "fast" },
+} as const;
 
 export const DEFAULT_TEAM_TEMPLATES: readonly TeamTemplate[] = [
   {
@@ -78,7 +110,7 @@ export const DEFAULT_TEAM_TEMPLATES: readonly TeamTemplate[] = [
     description: text("Implementation and review for routine work across several providers.", "Implementação e revisão para trabalho corrente com vários fornecedores."),
     profile: "balanced",
     roles: {
-      coordinator: opus.id, integrator: codex.id, reviewer: codex.id,
+      coordinator: opus.id, integrator: astra.id, reviewer: neon.id,
       worker: sonnet.id, triager: sonnet.id, arbiter: sonnet.id,
     },
   },
@@ -89,8 +121,8 @@ export const DEFAULT_TEAM_TEMPLATES: readonly TeamTemplate[] = [
     description: text("Complex work with two independent reviewer labs available in the catalog.", "Trabalho complexo com dois laboratórios de revisão independentes disponíveis no catálogo."),
     profile: "quality",
     roles: {
-      coordinator: codex.id, integrator: opus.id, reviewer: geminiPro.id,
-      worker: opus.id, triager: sonnet.id, arbiter: codex.id,
+      coordinator: opus.id, integrator: astra.id, reviewer: neon.id,
+      worker: opus.id, triager: sonnet.id, arbiter: astra.id,
     },
   },
   {
@@ -100,8 +132,8 @@ export const DEFAULT_TEAM_TEMPLATES: readonly TeamTemplate[] = [
     description: text("Large batches of scoped changes with low quota consumption.", "Lotes grandes de alterações delimitadas com baixo consumo de quota."),
     profile: "economy",
     roles: {
-      coordinator: sonnet.id, integrator: codex.id, reviewer: geminiFlash.id,
-      worker: qwen.id, triager: codexMini.id, arbiter: sonnet.id,
+      coordinator: opus.id, integrator: astra.id, reviewer: neon.id,
+      worker: haiku.id, triager: luna.id, arbiter: sonnet.id,
     },
   },
   {
@@ -111,8 +143,8 @@ export const DEFAULT_TEAM_TEMPLATES: readonly TeamTemplate[] = [
     description: text("Focused changes with one worker and a cross-lab reviewer.", "Alterações focadas com um executor e um revisor de outro laboratório."),
     profile: "economy",
     roles: {
-      coordinator: geminiFlash.id, integrator: sonnet.id, reviewer: geminiFlash.id,
-      worker: codexMini.id, triager: codexMini.id, arbiter: sonnet.id,
+      coordinator: opus.id, integrator: astra.id, reviewer: neon.id,
+      worker: luna.id, triager: luna.id, arbiter: sonnet.id,
     },
   },
 ];
