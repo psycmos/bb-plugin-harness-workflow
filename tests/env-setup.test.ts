@@ -1,4 +1,5 @@
 import { spawnSync } from "node:child_process";
+import { existsSync } from "node:fs";
 import {
   chmod,
   copyFile,
@@ -28,6 +29,7 @@ interface RecordedCall {
   args: string[];
   nodeEnv: string | null;
   npmConfigOmit: string | null;
+  npmConfigOnly: string | null;
   npmConfigProduction: string | null;
   npmConfigCache: string | null;
 }
@@ -49,7 +51,8 @@ const record = {
   cwd: process.cwd(),
   args: process.argv.slice(2),
   nodeEnv: process.env.NODE_ENV ?? null,
-  npmConfigOmit: process.env.npm_config_omit ?? null,
+  npmConfigOmit: process.env.NPM_CONFIG_OMIT ?? process.env.npm_config_omit ?? null,
+  npmConfigOnly: process.env.NPM_CONFIG_ONLY ?? process.env.npm_config_only ?? null,
   npmConfigProduction: process.env.NPM_CONFIG_PRODUCTION ?? process.env.npm_config_production ?? null,
   npmConfigCache: process.env.npm_config_cache ?? null,
 };
@@ -159,17 +162,19 @@ describe(".bb-env-setup.sh contract", () => {
       expect(calls).toHaveLength(2);
       expect(calls[0]).toEqual({
         cwd: await realpath(dirA),
-        args: ["ci", "--prefer-offline", "--no-audit", "--no-fund"],
+        args: ["ci", "--prefer-offline", "--no-audit", "--no-fund", "--include=dev"],
         nodeEnv: null,
         npmConfigOmit: null,
+        npmConfigOnly: null,
         npmConfigProduction: null,
         npmConfigCache: null,
       });
       expect(calls[1]).toEqual({
         cwd: await realpath(dirB),
-        args: ["ci", "--prefer-offline", "--no-audit", "--no-fund"],
+        args: ["ci", "--prefer-offline", "--no-audit", "--no-fund", "--include=dev"],
         nodeEnv: null,
         npmConfigOmit: null,
+        npmConfigOnly: null,
         npmConfigProduction: null,
         npmConfigCache: null,
       });
@@ -219,6 +224,7 @@ describe(".bb-env-setup.sh contract", () => {
         extraEnv: {
           NODE_ENV: "production",
           npm_config_omit: "dev",
+          NPM_CONFIG_ONLY: "prod",
           NPM_CONFIG_PRODUCTION: "true",
           npm_config_cache: sharedCache,
         },
@@ -228,8 +234,10 @@ describe(".bb-env-setup.sh contract", () => {
       const calls = await readNpmCalls(npmLogPath);
       expect(calls).toHaveLength(1);
       expect(calls[0]).toMatchObject({
+        args: ["ci", "--prefer-offline", "--no-audit", "--no-fund", "--include=dev"],
         nodeEnv: null,
         npmConfigOmit: null,
+        npmConfigOnly: null,
         npmConfigProduction: null,
         npmConfigCache: sharedCache,
       });
@@ -238,6 +246,113 @@ describe(".bb-env-setup.sh contract", () => {
       await rm(sandbox, { recursive: true, force: true });
     }
   });
+
+  it.each([
+    ["omit=dev", "omit=dev\n"],
+    ["only=prod and production=true", "only=prod\nproduction=true\n"],
+  ])(
+    "installs local devDependencies via real npm even when user npmrc sets %s",
+    async (_label, npmrcContent) => {
+      const sandbox = await mkdtemp(join(tmpdir(), "harness-env-omit-dev-"));
+      try {
+        const devToolDir = join(sandbox, "dev-tool");
+        const workDir = join(sandbox, "worktree");
+        const npmCacheDir = join(sandbox, "npm-cache");
+        const userNpmrcPath = join(sandbox, "user.npmrc");
+        const globalNpmrcPath = join(sandbox, "global.npmrc");
+        const pnpmGuardBin = join(sandbox, "pnpm-guard-bin");
+        const pnpmLogPath = join(sandbox, "pnpm-calls.log");
+
+        await Promise.all([
+          mkdir(devToolDir, { recursive: true }),
+          mkdir(workDir, { recursive: true }),
+          mkdir(npmCacheDir, { recursive: true }),
+          mkdir(pnpmGuardBin, { recursive: true }),
+        ]);
+
+        const devToolPkg = JSON.stringify({ name: "dev-tool", version: "1.0.0" }, null, 2) + "\n";
+        const projectPkg =
+          JSON.stringify(
+            {
+              name: "fixture-omit-dev",
+              version: "1.0.0",
+              devDependencies: { "dev-tool": "file:../dev-tool" },
+            },
+            null,
+            2,
+          ) + "\n";
+        const projectLock =
+          JSON.stringify(
+            {
+              name: "fixture-omit-dev",
+              version: "1.0.0",
+              lockfileVersion: 3,
+              requires: true,
+              packages: {
+                "": {
+                  name: "fixture-omit-dev",
+                  version: "1.0.0",
+                  devDependencies: { "dev-tool": "file:../dev-tool" },
+                },
+                "../dev-tool": {
+                  version: "1.0.0",
+                  dev: true,
+                },
+                "node_modules/dev-tool": {
+                  resolved: "../dev-tool",
+                  link: true,
+                },
+              },
+            },
+            null,
+            2,
+          ) + "\n";
+
+        const fakePnpm = `#!/usr/bin/env node
+const fs = require("node:fs");
+fs.appendFileSync(process.env.FAKE_PNPM_LOG, process.argv.slice(2).join(" ") + "\\n");
+process.stderr.write("unexpected pnpm invocation\\n");
+process.exit(99);
+`;
+
+        await Promise.all([
+          writeFile(join(devToolDir, "package.json"), devToolPkg, "utf8"),
+          writeFile(join(workDir, "package.json"), projectPkg, "utf8"),
+          writeFile(join(workDir, "package-lock.json"), projectLock, "utf8"),
+          writeFile(userNpmrcPath, npmrcContent, "utf8"),
+          writeFile(globalNpmrcPath, "", "utf8"),
+          writeFile(join(pnpmGuardBin, "pnpm"), fakePnpm, "utf8"),
+        ]);
+        await chmod(join(pnpmGuardBin, "pnpm"), 0o755);
+
+        const res = runHook(workDir, {
+          binDir: pnpmGuardBin,
+          npmLogPath: join(sandbox, "unused-npm.jsonl"),
+          pnpmLogPath,
+          extraEnv: {
+            NPM_CONFIG_USERCONFIG: userNpmrcPath,
+            NPM_CONFIG_GLOBALCONFIG: globalNpmrcPath,
+            NPM_CONFIG_CACHE: npmCacheDir,
+            npm_config_offline: "true",
+          },
+        });
+
+        expect(res.status).toBe(0);
+        expect(await readPnpmLog(pnpmLogPath)).toBe("");
+
+        const devToolInstalledPkgPath = join(workDir, "node_modules", "dev-tool", "package.json");
+        expect(existsSync(devToolInstalledPkgPath)).toBe(true);
+        const installedDevPkg = JSON.parse(await readFile(devToolInstalledPkgPath, "utf8")) as {
+          name: string;
+          version: string;
+        };
+        expect(installedDevPkg).toEqual({ name: "dev-tool", version: "1.0.0" });
+        expect(await readFile(join(workDir, "package-lock.json"), "utf8")).toBe(projectLock);
+      } finally {
+        await rm(sandbox, { recursive: true, force: true });
+      }
+    },
+  );
 
   it("rejects missing package.json before invoking npm", async () => {
     const sandbox = await mkdtemp(join(tmpdir(), "harness-env-no-pkg-"));

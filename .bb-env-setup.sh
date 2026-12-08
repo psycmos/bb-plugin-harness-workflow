@@ -32,7 +32,7 @@ if ! command -v npm >/dev/null 2>&1; then
   fail "npm executable not found in PATH"
 fi
 
-# Preserve local devDependencies and plugin SDK even if production env flags are set.
-unset NODE_ENV npm_config_production NPM_CONFIG_PRODUCTION npm_config_omit NPM_CONFIG_OMIT
+# Preserve local devDependencies and plugin SDK even if production env or npmrc flags are set.
+unset NODE_ENV npm_config_production NPM_CONFIG_PRODUCTION npm_config_omit NPM_CONFIG_OMIT npm_config_only NPM_CONFIG_ONLY
 
-exec npm ci --prefer-offline --no-audit --no-fund
+exec npm ci --prefer-offline --no-audit --no-fund --include=dev
