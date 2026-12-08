@@ -10,6 +10,8 @@ export const executionPolicyFields = z.strictObject({
   batchMaxTasks: z.int().min(1).max(12),
   batchMaxWaitMinutes: z.int().min(1).max(30),
   maxReworkAttempts: z.int().min(1).max(5),
+  intakeBatchSize: z.int().min(1).max(12),
+  intakeMaxWaitMinutes: z.int().min(1).max(30),
 });
 
 export const executionPolicySchema = executionPolicyFields.refine(
@@ -27,6 +29,8 @@ export const DEFAULT_EXECUTION_POLICY: Readonly<ExecutionPolicy> = {
   batchMaxTasks: 6,
   batchMaxWaitMinutes: 6,
   maxReworkAttempts: 2,
+  intakeBatchSize: 4,
+  intakeMaxWaitMinutes: 5,
 };
 
 export const schedulingTemplateSchema = teamTemplateSchema.extend({

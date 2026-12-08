@@ -1,6 +1,7 @@
 import { z } from "zod";
 import { AttentionItemSchema, HISTORY_LIMIT, SafeThreadIdSchema, sanitizeAttentionItem, type AttentionItem } from "../attention";
 import { DEFAULT_TEAM_TEMPLATES, localeSchema, roleIdSchema, triageRecordSchema } from "../engine";
+import { cascadesSchema } from "../engine/cascade";
 import { DEFAULT_EXECUTION_POLICY, executionPolicyFields, executionPolicySchema } from "../engine/model-catalog";
 import {
   DEFAULT_GUARD_CONFIG, GuardAuditEventSchema, GuardConfigSchema,
@@ -39,13 +40,19 @@ const teamSelectionSchema = z.object({
     .default("balanced").catch("balanced"),
   roleOverrides: storedOverridesSchema.default(() => ({})),
 });
-const persistedTeamSchema = teamSelectionSchema.extend({ executionPolicy: executionPolicySchema });
+const persistedTeamSchema = teamSelectionSchema.extend({
+  executionPolicy: executionPolicySchema,
+  cascades: cascadesSchema.optional(),
+  cascadeRevision: z.int().min(0).default(0),
+});
 
 export const teamSchema = teamSelectionSchema.extend({
   dualReview: z.boolean().optional().catch(undefined),
   executionPolicy: executionPolicyFields.partial().catch({}).default({}),
-}).catch(() => ({ activeTemplateId: "balanced", roleOverrides: {}, executionPolicy: {} }))
-  .transform(({ dualReview, executionPolicy, ...team }) => {
+  cascades: cascadesSchema.optional().catch(undefined),
+  cascadeRevision: z.int().min(0).catch(0).default(0),
+}).catch(() => ({ activeTemplateId: "balanced", roleOverrides: {}, executionPolicy: {}, cascades: undefined, cascadeRevision: 0 }))
+  .transform(({ dualReview, executionPolicy, cascades, cascadeRevision, ...team }) => {
     const policy = { ...DEFAULT_EXECUTION_POLICY, dualReview: dualReview ?? DEFAULT_EXECUTION_POLICY.dualReview, ...executionPolicy };
     const validated = executionPolicySchema.safeParse(policy);
     return {
@@ -55,6 +62,8 @@ export const teamSchema = teamSelectionSchema.extend({
         batchMinTasks: DEFAULT_EXECUTION_POLICY.batchMinTasks,
         batchMaxTasks: DEFAULT_EXECUTION_POLICY.batchMaxTasks,
       },
+      ...(cascades ? { cascades } : {}),
+      cascadeRevision,
     };
   });
 
@@ -345,7 +354,10 @@ export function createHarnessStore(kv: KvLike, onChanged?: (topic: string) => vo
       return teamSchema.parse(await kv.get("harness:team"));
     },
     setTeam(team: HarnessTeam) {
-      return write("harness:team", "team", persistedTeamSchema.parse(team));
+      // cascadeRevision is bumped by the caller only when the cascades change.
+      const parsed = persistedTeamSchema.parse(team);
+      if (!parsed.cascades) delete parsed.cascades;
+      return write("harness:team", "team", parsed);
     },
     async getGuardConfig() {
       return guardConfigSchema.parse(await kv.get("harness:guard:config"));

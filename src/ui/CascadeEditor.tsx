@@ -1,0 +1,91 @@
+import { useState } from "react";
+import { Button } from "../../components/ui/button";
+import { moveEntry, toggleEntry, type CascadeList, type ViewCascadeEntry, type ViewCascades } from "../engine/cascade";
+import { Badge, Panel, selectClass, type CatalogModelLike } from "./shared";
+import type { Messages } from "../i18n/types";
+
+const LISTS: ReadonlyArray<{ list: CascadeList; title: "workerTitle" | "reserveTitle" | "reviewerTitle" }> = [
+  { list: "workerCascade", title: "workerTitle" },
+  { list: "reserveCascade", title: "reserveTitle" },
+  { list: "reviewerCascade", title: "reviewerTitle" },
+];
+
+export interface CascadeEditorProps {
+  cascades: ViewCascades;
+  source: "stored" | "seed";
+  models: readonly CatalogModelLike[];
+  labels: Messages["teamAndTemplates"]["cascade"];
+  busy: boolean;
+  onSave: (list: CascadeList, entries: Array<{ modelId: string; enabled: boolean }>) => void;
+  onReset: () => void;
+}
+
+const exportable = (entries: readonly ViewCascadeEntry[]) => entries.map(({ modelId, enabled }) => ({ modelId, enabled }));
+
+export function CascadeEditor({ cascades, source, models, labels, busy, onSave, onReset }: CascadeEditorProps) {
+  const [chosen, setChosen] = useState<Partial<Record<CascadeList, string>>>({});
+  const byId = new Map(models.map((model) => [model.id, model]));
+  // A model may live in the worker or the reserve list, never both.
+  const exclusive = (list: CascadeList) => list === "workerCascade" ? "reserveCascade" : list === "reserveCascade" ? "workerCascade" : null;
+
+  return (
+    <Panel
+      title={<span className="flex items-center gap-2">{labels.title}{source === "seed" ? <Badge>{labels.seed}</Badge> : null}</span>}
+      description={labels.description}
+      action={<Button type="button" variant="outline" size="sm" disabled={busy} onClick={onReset}>{labels.resetSeed}</Button>}
+    >
+      <div className="grid gap-4 @3xl:grid-cols-3" data-testid="cascade-editor">
+        {LISTS.map(({ list, title }) => {
+          const entries = cascades[list];
+          const present = new Set(entries.map(({ modelId }) => modelId));
+          const other = exclusive(list);
+          const blocked = other ? new Set(cascades[other].map(({ modelId }) => modelId)) : new Set<string>();
+          const addable = models.filter((model) => !present.has(model.id) && !blocked.has(model.id));
+          const picked = chosen[list] ?? "";
+          const heading = labels[title];
+          return (
+            <section key={list} aria-label={heading} className="flex min-w-0 flex-col gap-2">
+              <h4 className="text-sm font-semibold">{heading}</h4>
+              {!entries.some(({ enabled }) => enabled) ? (
+                <p role="status" className="text-xs text-destructive">{labels.noActive}</p>
+              ) : null}
+              <ol className="flex flex-col gap-1.5">
+                {entries.map((entry, index) => {
+                  const model = byId.get(entry.modelId);
+                  const name = model?.label ?? entry.modelId;
+                  return (
+                    <li key={entry.modelId} className="flex min-w-0 items-center gap-2 rounded-md border border-border bg-card/50 px-2 py-1.5 text-sm">
+                      <span className="w-5 shrink-0 text-xs text-muted-foreground">{index + 1}</span>
+                      <span className="min-w-0 flex-1 break-words [overflow-wrap:anywhere]">{name}</span>
+                      {model ? <Badge>{model.lab}</Badge> : <Badge tone="high">{labels.unknownModel}</Badge>}
+                      <input type="checkbox" role="switch" className="size-4 shrink-0 accent-primary"
+                        aria-label={`${labels.enable}: ${name}`} checked={entry.enabled} disabled={busy}
+                        onChange={() => onSave(list, exportable(toggleEntry(entries, index)))} />
+                      <Button type="button" variant="ghost" size="sm" aria-label={`${labels.moveUp}: ${name}`}
+                        disabled={busy || index === 0} onClick={() => onSave(list, exportable(moveEntry(entries, index, -1)))}>▲</Button>
+                      <Button type="button" variant="ghost" size="sm" aria-label={`${labels.moveDown}: ${name}`}
+                        disabled={busy || index === entries.length - 1} onClick={() => onSave(list, exportable(moveEntry(entries, index, 1)))}>▼</Button>
+                    </li>
+                  );
+                })}
+              </ol>
+              <div className="flex flex-wrap gap-2">
+                <select aria-label={`${labels.addModelSelect}: ${heading}`} className={selectClass} value={picked} disabled={busy}
+                  onChange={(event) => setChosen((state) => ({ ...state, [list]: event.target.value }))}>
+                  <option value="">{labels.chooseModel}</option>
+                  {addable.map((model) => <option key={model.id} value={model.id}>{model.label} · {model.lab}</option>)}
+                </select>
+                <Button type="button" variant="outline" size="sm" disabled={busy || picked === "" || entries.length >= 24}
+                  aria-label={`${labels.addModel}: ${heading}`}
+                  onClick={() => {
+                    onSave(list, [...exportable(entries), { modelId: picked, enabled: true }]);
+                    setChosen((state) => ({ ...state, [list]: "" }));
+                  }}>{labels.addModel}</Button>
+              </div>
+            </section>
+          );
+        })}
+      </div>
+    </Panel>
+  );
+}
