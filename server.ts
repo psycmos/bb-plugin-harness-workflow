@@ -109,10 +109,20 @@ const guardSummarySchema = z.object({
   bySeverity: z.record(GuardSeveritySchema, z.number()),
 });
 const guardHistoryFields = { events: z.array(GuardAuditEventSchema), summary: guardSummarySchema };
+const catalogStatusSchema = z.object({
+  state: z.string(),
+  error: z.string().nullable(),
+});
+const pendingCatalogOverrideSchema = z.object({
+  role: overrideRoleSchema,
+  modelId: z.string().min(1),
+});
 const teamStateSchema = z.object({
   activeTemplateId: z.string(),
   roleOverrides: roleOverridesSchema,
   effectivePolicy: z.record(overrideRoleSchema, catalogModelSchema),
+  catalog: catalogStatusSchema.optional(),
+  pendingCatalogOverrides: z.array(pendingCatalogOverrideSchema).optional(),
 });
 const assignmentInput = z.object({
   content: z.string().min(1).max(MAX_PLAN_SIZE),
@@ -237,6 +247,7 @@ export const rpcContract = defineRpcContract({
       watchdogSummary: watchdogSummarySchema,
       complianceSummary: ComplianceSummarySchema,
       alerts: z.array(alertSchema).max(20),
+      catalog: catalogStatusSchema.optional(),
     }),
   },
   set_locale: {
@@ -1164,10 +1175,333 @@ const ROLE_TO_CATALOG_PAPEL: Readonly<Record<string, string>> = {
   arbiter: "arbitro",
 };
 
-function todayLisbonIso(): string {
-  return new Intl.DateTimeFormat("en-CA", {
-    timeZone: "Europe/Lisbon", year: "numeric", month: "2-digit", day: "2-digit",
-  }).format(new Date());
+const ROLE_POLICY_PAPEL_SET = new Set<string>(Object.values(ROLE_TO_CATALOG_PAPEL));
+const DECISOR_CATALOG_PAPEIS = new Set<string>(["triador", "arbitro"]);
+const REASONING_LADDER = new Set<string>(["low", "medium", "high", "xhigh", "max", "ultra"]);
+const PROMPT_DIR_PREFIX = "locais/fluxo/prompts/";
+const CLASSIFICATION_STATUSES = new Set<string>(["approved", "pending", "rejected"]);
+const BB_TASK_KEY_RE = /^[A-Z][A-Z0-9]*-[0-9]+$/;
+
+type OverrideRole = z.infer<typeof overrideRoleSchema>;
+type RoleCatalogStatus = z.infer<typeof catalogStatusSchema>;
+type RawCatalogModel = {
+  id?: unknown;
+  model?: unknown;
+  lab?: unknown;
+  roles?: unknown;
+  tiers?: unknown;
+  reviewerTiers?: unknown;
+  classificationStatus?: unknown;
+  optInOnly?: unknown;
+  optInPapeis?: unknown;
+  optInDispensadoPapeis?: unknown;
+  efficiency?: unknown;
+};
+type RoleCatalogReadResult =
+  | { ok: true; status: { state: "ok"; error: null }; overrides: Partial<Record<OverrideRole, string>> }
+  | { ok: false; status: RoleCatalogStatus; overrides: Partial<Record<OverrideRole, string>> };
+
+export function resolveDefaultRoleCatalogPath(env: NodeJS.ProcessEnv = process.env): string | null {
+  if (env.BB_ROLE_CATALOG_PATH !== undefined) return env.BB_ROLE_CATALOG_PATH;
+  if (env.VITEST) return null;
+  return join(homedir(), ".agents", "locais", "fluxo", "model-catalog.json");
+}
+
+function isValidPromptPath(value: unknown): value is string {
+  if (typeof value !== "string" || !value.startsWith(PROMPT_DIR_PREFIX) || !value.endsWith(".md")) return false;
+  if (value.length <= PROMPT_DIR_PREFIX.length + ".md".length) return false;
+  if (value.startsWith("/") || value.includes("\\") || value.split("/").includes("..")) return false;
+  return true;
+}
+
+function isClaudeEntry(model: RawCatalogModel): boolean {
+  const modelName = typeof model.model === "string" ? model.model.trim() : "";
+  const idName = typeof model.id === "string" ? model.id.trim() : "";
+  return /(?:^|\/)claude-/i.test(modelName) || /(?:^|\/)claude-/i.test(idName);
+}
+
+function isValidIsoDateYmd(value: unknown): value is string {
+  if (typeof value !== "string" || !/^\d{4}-\d{2}-\d{2}$/.test(value)) return false;
+  const parsed = new Date(`${value}T00:00:00Z`);
+  return !Number.isNaN(parsed.getTime()) && parsed.toISOString().slice(0, 10) === value;
+}
+
+function isModelPlannerReviewerOnly(model: RawCatalogModel | undefined): boolean {
+  return Array.isArray(model?.roles) && model.roles.length > 0 && !model.roles.includes("executor");
+}
+
+function canActAsIntegrator(model: RawCatalogModel | undefined): boolean {
+  if (!Array.isArray(model?.roles) || model.roles.length === 0) return true;
+  return model.roles.includes("executor") || model.roles.includes("integrator");
+}
+
+function expandRolePermitidos(permitidos: unknown, models: readonly RawCatalogModel[]): string[] {
+  if (permitidos === "@revisoresDoGrau") {
+    return models
+      .filter((model) =>
+        typeof model.id === "string"
+        && Array.isArray(model.reviewerTiers) && model.reviewerTiers.length > 0
+        && (!Array.isArray(model.roles) || model.roles.includes("reviewer")),
+      )
+      .map((model) => model.id as string);
+  }
+  if (permitidos === "@executoresDoGrau") {
+    return models
+      .filter((model) =>
+        typeof model.id === "string"
+        && Array.isArray(model.tiers) && model.tiers.length > 0
+        && !isModelPlannerReviewerOnly(model),
+      )
+      .map((model) => model.id as string);
+  }
+  if (Array.isArray(permitidos)) {
+    return permitidos.filter((id): id is string => typeof id === "string");
+  }
+  return [];
+}
+
+function stripMappedRoleOverrides(
+  overrides: Partial<Record<OverrideRole, string>>,
+): Partial<Record<OverrideRole, string>> {
+  const unmapped: Partial<Record<OverrideRole, string>> = {};
+  for (const [role, modelId] of Object.entries(overrides)) {
+    if (!Object.hasOwn(ROLE_TO_CATALOG_PAPEL, role) && typeof modelId === "string" && modelId.length > 0) {
+      unmapped[role as OverrideRole] = modelId;
+    }
+  }
+  return unmapped;
+}
+
+function catalogUnavailableError(status: RoleCatalogStatus): Error {
+  const detail = status.error ? `${status.state} — ${status.error}` : status.state;
+  return new Error(`CATALOG_UNAVAILABLE: ${detail}`);
+}
+
+async function readAndValidateRoleCatalog(roleCatalogPath: string | null): Promise<RoleCatalogReadResult> {
+  if (roleCatalogPath === null || roleCatalogPath === undefined) {
+    return { ok: false, status: { state: "unconfigured", error: "Role catalog path is not configured." }, overrides: {} };
+  }
+  if (typeof roleCatalogPath !== "string" || !isAbsolute(roleCatalogPath)) {
+    return { ok: false, status: { state: "invalid_path", error: "Role catalog path must be an absolute path." }, overrides: {} };
+  }
+  let raw: string;
+  try {
+    raw = await readFile(roleCatalogPath, "utf8");
+  } catch (error) {
+    const code = (error as NodeJS.ErrnoException | null)?.code;
+    if (code === "ENOENT") {
+      return { ok: false, status: { state: "missing", error: "Role catalog file does not exist." }, overrides: {} };
+    }
+    return { ok: false, status: { state: "unreadable", error: `Role catalog file could not be read (${code ?? "error"}).` }, overrides: {} };
+  }
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(raw);
+  } catch {
+    return { ok: false, status: { state: "invalid_json", error: "Role catalog contains invalid JSON." }, overrides: {} };
+  }
+  if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
+    return { ok: false, status: { state: "invalid_policy", error: "Role catalog root must be a JSON object." }, overrides: {} };
+  }
+  const catalogObj = parsed as Record<string, unknown>;
+  if (!Array.isArray(catalogObj.models)) {
+    return { ok: false, status: { state: "invalid_policy", error: "Role catalog models array is missing or invalid." }, overrides: {} };
+  }
+  const rawModels: RawCatalogModel[] = [];
+  const modelById = new Map<string, RawCatalogModel>();
+  for (const entry of catalogObj.models) {
+    if (entry === null || entry === undefined) {
+      return { ok: false, status: { state: "invalid_policy", error: "Role catalog model entry cannot be null or undefined." }, overrides: {} };
+    }
+    if (typeof entry !== "object" || Array.isArray(entry)) continue;
+    const model = entry as RawCatalogModel;
+    rawModels.push(model);
+    if (typeof model.id === "string") modelById.set(model.id, model);
+    const modelLabel = String(model.id ?? model.model ?? "unknown");
+    if (isClaudeEntry(model) && model.lab !== "anthropic") {
+      return { ok: false, status: { state: "invalid_policy", error: `${modelLabel}: Claude model requires lab "anthropic".` }, overrides: {} };
+    }
+    if (model.classificationStatus !== undefined
+      && (typeof model.classificationStatus !== "string" || !CLASSIFICATION_STATUSES.has(model.classificationStatus))) {
+      return { ok: false, status: { state: "invalid_policy", error: `${modelLabel}: invalid classificationStatus.` }, overrides: {} };
+    }
+    if (model.optInPapeis !== undefined) {
+      if (!Array.isArray(model.optInPapeis) || model.optInPapeis.length === 0
+        || model.optInPapeis.some((p) => typeof p !== "string" || !ROLE_POLICY_PAPEL_SET.has(p))) {
+        return { ok: false, status: { state: "invalid_policy", error: `${modelLabel}: invalid optInPapeis.` }, overrides: {} };
+      }
+      if (model.optInOnly !== true) {
+        return { ok: false, status: { state: "invalid_policy", error: `${modelLabel}: optInPapeis requires optInOnly true.` }, overrides: {} };
+      }
+    }
+    if (model.optInDispensadoPapeis !== undefined) {
+      if (!Array.isArray(model.optInDispensadoPapeis) || model.optInDispensadoPapeis.length === 0
+        || model.optInDispensadoPapeis.some((p) => typeof p !== "string" || !ROLE_POLICY_PAPEL_SET.has(p))) {
+        return { ok: false, status: { state: "invalid_policy", error: `${modelLabel}: invalid optInDispensadoPapeis.` }, overrides: {} };
+      }
+      if (model.optInOnly !== true) {
+        return { ok: false, status: { state: "invalid_policy", error: `${modelLabel}: optInDispensadoPapeis requires optInOnly true.` }, overrides: {} };
+      }
+      if (Array.isArray(model.optInPapeis)
+        && model.optInDispensadoPapeis.some((p) => !(model.optInPapeis as unknown[]).includes(p))) {
+        return { ok: false, status: { state: "invalid_policy", error: `${modelLabel}: optInDispensadoPapeis must be a subset of optInPapeis.` }, overrides: {} };
+      }
+    }
+    const efficiency = model.efficiency;
+    if (efficiency != null) {
+      if (typeof efficiency !== "object" || Array.isArray(efficiency)) {
+        return { ok: false, status: { state: "invalid_policy", error: `${modelLabel}: invalid efficiency.` }, overrides: {} };
+      }
+      const eff = efficiency as Record<string, unknown>;
+      for (const key of ["family", "predecessor", "source", "approvedBy"] as const) {
+        const val = eff[key];
+        if (val != null && (typeof val !== "string" || !val.trim())) {
+          return { ok: false, status: { state: "invalid_policy", error: `${modelLabel}: invalid efficiency.${key}.` }, overrides: {} };
+        }
+      }
+      if (!Array.isArray(eff.domains) || eff.domains.some((d) => typeof d !== "string" || !d.trim())) {
+        return { ok: false, status: { state: "invalid_policy", error: `${modelLabel}: invalid efficiency.domains.` }, overrides: {} };
+      }
+      if (eff.cost != null) {
+        if (typeof eff.cost !== "object" || Array.isArray(eff.cost)) {
+          return { ok: false, status: { state: "invalid_policy", error: `${modelLabel}: invalid efficiency.cost.` }, overrides: {} };
+        }
+        const cost = eff.cost as Record<string, unknown>;
+        for (const key of ["route", "currency", "unit", "conditions"] as const) {
+          const val = cost[key];
+          if (val != null && (typeof val !== "string" || !val.trim())) {
+            return { ok: false, status: { state: "invalid_policy", error: `${modelLabel}: invalid efficiency.cost.${key}.` }, overrides: {} };
+          }
+        }
+        if (cost.amount != null && (typeof cost.amount !== "number" || !Number.isFinite(cost.amount) || cost.amount < 0)) {
+          return { ok: false, status: { state: "invalid_policy", error: `${modelLabel}: invalid efficiency.cost.amount.` }, overrides: {} };
+        }
+      }
+    }
+  }
+  const rp = catalogObj.rolePolicy;
+  if (!rp || typeof rp !== "object" || Array.isArray(rp)) {
+    return { ok: false, status: { state: "invalid_policy", error: "Role catalog rolePolicy is missing or invalid." }, overrides: {} };
+  }
+  const rpObj = rp as Record<string, unknown>;
+  if (rpObj.version !== 1) {
+    return { ok: false, status: { state: "invalid_policy", error: `Role catalog rolePolicy.version must be 1 (got ${String(rpObj.version)}).` }, overrides: {} };
+  }
+  for (const papel of Object.values(ROLE_TO_CATALOG_PAPEL)) {
+    if (!Object.hasOwn(rpObj, papel)) {
+      return { ok: false, status: { state: `role_missing:${papel}`, error: `Role catalog rolePolicy is missing required role "${papel}".` }, overrides: {} };
+    }
+  }
+  for (const key of Object.keys(rpObj)) {
+    if (key === "version") continue;
+    if (!ROLE_POLICY_PAPEL_SET.has(key)) {
+      return { ok: false, status: { state: "invalid_policy", error: `Role catalog rolePolicy has unknown role "${key}".` }, overrides: {} };
+    }
+  }
+  const overrides: Partial<Record<OverrideRole, string>> = {};
+  for (const [role, papel] of Object.entries(ROLE_TO_CATALOG_PAPEL)) {
+    const cfgRaw = rpObj[papel];
+    if (!cfgRaw || typeof cfgRaw !== "object" || Array.isArray(cfgRaw)) {
+      return { ok: false, status: { state: "invalid_policy", error: `rolePolicy.${papel} must be an object.` }, overrides: {} };
+    }
+    const cfg = cfgRaw as Record<string, unknown>;
+    if (!Object.hasOwn(cfg, "prompt")) {
+      if (DECISOR_CATALOG_PAPEIS.has(papel)) {
+        return { ok: false, status: { state: "invalid_policy", error: `rolePolicy.${papel}.prompt is required.` }, overrides: {} };
+      }
+    } else if (!isValidPromptPath(cfg.prompt)) {
+      return { ok: false, status: { state: "invalid_policy", error: `rolePolicy.${papel}.prompt must be a valid relative prompt path.` }, overrides: {} };
+    }
+    const validPermitidosRef = cfg.permitidos === "@revisoresDoGrau" || cfg.permitidos === "@executoresDoGrau";
+    if (!Object.hasOwn(cfg, "permitidos") || (!validPermitidosRef && !Array.isArray(cfg.permitidos))) {
+      return { ok: false, status: { state: "invalid_policy", error: `rolePolicy.${papel}.permitidos is missing or invalid.` }, overrides: {} };
+    }
+    if (Array.isArray(cfg.permitidos)) {
+      if (cfg.permitidos.length === 0) {
+        return { ok: false, status: { state: "invalid_policy", error: `rolePolicy.${papel}.permitidos cannot be empty.` }, overrides: {} };
+      }
+      for (const pid of cfg.permitidos) {
+        if (typeof pid !== "string" || !modelById.has(pid)) {
+          return { ok: false, status: { state: "invalid_policy", error: `rolePolicy.${papel}.permitidos contains unknown model (${String(pid)}).` }, overrides: {} };
+        }
+      }
+    }
+    const permitidosSet = new Set(expandRolePermitidos(cfg.permitidos, rawModels));
+    if (!Object.hasOwn(cfg, "template")) {
+      return { ok: false, status: { state: "invalid_policy", error: `rolePolicy.${papel}.template is required (string or null).` }, overrides: {} };
+    }
+    if (cfg.template !== null) {
+      if (typeof cfg.template !== "string" || !modelById.has(cfg.template)) {
+        return { ok: false, status: { state: "invalid_policy", error: `rolePolicy.${papel}.template must exist in catalog models (${String(cfg.template)}).` }, overrides: {} };
+      }
+      if (!permitidosSet.has(cfg.template)) {
+        return { ok: false, status: { state: "invalid_policy", error: `rolePolicy.${papel}.template is not in permitidos (${cfg.template}).` }, overrides: {} };
+      }
+    }
+    if (!Object.hasOwn(cfg, "suplentes") || !Array.isArray(cfg.suplentes)) {
+      return { ok: false, status: { state: "invalid_policy", error: `rolePolicy.${papel}.suplentes must be an array.` }, overrides: {} };
+    }
+    const seenSup = new Set<string>();
+    for (const sid of cfg.suplentes) {
+      if (typeof sid !== "string" || !modelById.has(sid)) {
+        return { ok: false, status: { state: "invalid_policy", error: `rolePolicy.${papel}.suplentes contains unknown model (${String(sid)}).` }, overrides: {} };
+      }
+      if (seenSup.has(sid)) {
+        return { ok: false, status: { state: "invalid_policy", error: `rolePolicy.${papel}.suplentes contains duplicate model (${sid}).` }, overrides: {} };
+      }
+      seenSup.add(sid);
+      if (!permitidosSet.has(sid)) {
+        return { ok: false, status: { state: "invalid_policy", error: `rolePolicy.${papel}.suplentes contains model outside permitidos (${sid}).` }, overrides: {} };
+      }
+    }
+    if (!Object.hasOwn(cfg, "raciocinio") || typeof cfg.raciocinio !== "string"
+      || (cfg.raciocinio !== "@perfil" && !REASONING_LADDER.has(cfg.raciocinio))) {
+      return { ok: false, status: { state: "invalid_policy", error: `rolePolicy.${papel}.raciocinio is missing or invalid (${String(cfg.raciocinio)}).` }, overrides: {} };
+    }
+    if (!Object.hasOwn(cfg, "override")) {
+      return { ok: false, status: { state: "invalid_policy", error: `rolePolicy.${papel}.override is required (object or null).` }, overrides: {} };
+    }
+    if (cfg.override === null) continue;
+    if (typeof cfg.override !== "object" || Array.isArray(cfg.override)) {
+      return { ok: false, status: { state: "invalid_override_provenance", error: `rolePolicy.${papel}.override must be an object or null.` }, overrides: {} };
+    }
+    const ov = cfg.override as Record<string, unknown>;
+    if (ov.origem !== "dono") {
+      return { ok: false, status: { state: "invalid_override_provenance", error: `rolePolicy.${papel}.override.origem must be "dono".` }, overrides: {} };
+    }
+    if (!isValidIsoDateYmd(ov.desde)) {
+      return { ok: false, status: { state: "invalid_override_provenance", error: `rolePolicy.${papel}.override.desde must be a valid YYYY-MM-DD date.` }, overrides: {} };
+    }
+    const isDirectOwnerOverride = ov.task === null || ov.task === undefined;
+    if (!isDirectOwnerOverride && (typeof ov.task !== "string" || !BB_TASK_KEY_RE.test(ov.task))) {
+      return { ok: false, status: { state: "invalid_override_provenance", error: `rolePolicy.${papel}.override.task must be a valid task key (e.g. EX-250).` }, overrides: {} };
+    }
+    const ovModel = ov.modelo;
+    if (isDirectOwnerOverride) {
+      if (typeof ovModel !== "string" || !ovModel.trim() || !ovModel.includes("/")) {
+        return { ok: false, status: { state: "invalid_override_provenance", error: `rolePolicy.${papel}.override.modelo must be a non-empty provider/model string.` }, overrides: {} };
+      }
+      if (modelById.has(ovModel)) {
+        const modelObj = modelById.get(ovModel);
+        if (papel === "peixe" && isModelPlannerReviewerOnly(modelObj)) {
+          return { ok: false, status: { state: "invalid_override_provenance", error: `rolePolicy.peixe override cannot use planner/reviewer-only model (${ovModel}).` }, overrides: {} };
+        }
+        if (papel === "integrador" && !canActAsIntegrator(modelObj)) {
+          return { ok: false, status: { state: "invalid_override_provenance", error: `rolePolicy.integrador override cannot use a model without integrator capability (${ovModel}).` }, overrides: {} };
+        }
+      }
+      overrides[role as OverrideRole] = ovModel;
+    } else {
+      if (typeof ovModel !== "string" || !ovModel.trim() || !modelById.has(ovModel)) {
+        return { ok: false, status: { state: "invalid_override_provenance", error: `rolePolicy.${papel}.override.modelo must exist in catalog models.` }, overrides: {} };
+      }
+      if (!permitidosSet.has(ovModel)) {
+        return { ok: false, status: { state: "invalid_override_provenance", error: `rolePolicy.${papel}.override.modelo is not in rolePolicy.${papel}.permitidos (${ovModel}).` }, overrides: {} };
+      }
+      overrides[role as OverrideRole] = ovModel;
+    }
+  }
+  return { ok: true, status: { state: "ok", error: null }, overrides };
 }
 
 export function createHarnessService({
@@ -1198,63 +1532,54 @@ export function createHarnessService({
   promptRoots?: readonly string[];
   now?: () => number;
 }) {
-  async function readTeamSynced() {
-    const team = await store.getTeam();
-    if (!roleCatalogPath || !existsSync(roleCatalogPath)) return team;
-    try {
-      const parsed = JSON.parse(await readFile(roleCatalogPath, "utf8")) as {
-        rolePolicy?: Record<string, { override?: { modelo?: unknown } | null }>;
-      };
-      if (!parsed.rolePolicy || typeof parsed.rolePolicy !== "object") return team;
-      const roleOverrides = { ...team.roleOverrides };
-      for (const [role, papel] of Object.entries(ROLE_TO_CATALOG_PAPEL)) {
-        const policy = parsed.rolePolicy[papel];
-        if (!policy || typeof policy !== "object") continue;
-        const modelo = policy.override && typeof policy.override === "object" && typeof policy.override.modelo === "string"
-          ? policy.override.modelo.trim()
-          : null;
-        if (modelo) roleOverrides[role as keyof typeof roleOverrides] = modelo;
-        else delete roleOverrides[role as keyof typeof roleOverrides];
-      }
-      return { ...team, roleOverrides };
-    } catch {
-      return team;
+  let purgedMappedOverrides = 0;
+  let initialPurgeDone = false;
+  let initialPurgePromise: Promise<number> | null = null;
+
+  async function purgeMappedRoleOverridesLocked(): Promise<number> {
+    const stored = await store.getTeam();
+    const mappedCount = Object.keys(stored.roleOverrides)
+      .filter((role) => Object.hasOwn(ROLE_TO_CATALOG_PAPEL, role)).length;
+    if (mappedCount > 0) {
+      await store.setTeam({ ...stored, roleOverrides: stripMappedRoleOverrides(stored.roleOverrides) });
+      purgedMappedOverrides += mappedCount;
     }
+    initialPurgeDone = true;
+    return mappedCount;
   }
 
-  async function syncRoleOverridesToCatalog(patch: Partial<Record<string, string | null>>) {
-    if (!roleCatalogPath || !existsSync(roleCatalogPath)) return;
-    try {
-      const parsed = JSON.parse(await readFile(roleCatalogPath, "utf8")) as {
-        rolePolicy?: Record<string, { template?: string | null; override?: unknown }>;
-      };
-      if (!parsed.rolePolicy || typeof parsed.rolePolicy !== "object") return;
-      const hoje = todayLisbonIso();
-      let changed = false;
-      for (const [role, modelId] of Object.entries(patch)) {
-        const papel = ROLE_TO_CATALOG_PAPEL[role];
-        if (!papel) continue;
-        const policy = parsed.rolePolicy[papel];
-        if (!policy || typeof policy !== "object") continue;
-        if (modelId === null || modelId === undefined || modelId === policy.template) {
-          policy.override = null;
-        } else {
-          policy.override = { modelo: modelId, origem: "dono", desde: hoje, task: null };
-        }
-        changed = true;
-      }
-      if (!changed) return;
-      const tmp = `${roleCatalogPath}.${randomUUID()}.tmp`;
-      await writeFile(tmp, JSON.stringify(parsed, null, 2) + "\n", "utf8");
-      try {
-        await rename(tmp, roleCatalogPath);
-      } catch (err) {
-        await unlink(tmp).catch(() => undefined);
-        throw err;
-      }
-    } catch {
-      // Best-effort sync: never break harness storage if the external catalog file is unavailable.
+  function purgeMappedRoleOverrides(): Promise<number> {
+    return mutate(purgeMappedRoleOverridesLocked);
+  }
+
+  function ensureStartupPurge(): Promise<number> {
+    if (initialPurgeDone) return Promise.resolve(0);
+    initialPurgePromise ??= purgeMappedRoleOverrides().catch(() => {
+      initialPurgePromise = null;
+      return 0;
+    });
+    return initialPurgePromise;
+  }
+
+  async function readTeamWithCatalog({ inMutation = false }: { inMutation?: boolean } = {}) {
+    if (inMutation) {
+      if (!initialPurgeDone) await purgeMappedRoleOverridesLocked();
+    } else {
+      await ensureStartupPurge();
     }
+    const [storedTeam, catalogResult] = await Promise.all([
+      store.getTeam(),
+      readAndValidateRoleCatalog(roleCatalogPath),
+    ]);
+    const unmappedKvOverrides = stripMappedRoleOverrides(storedTeam.roleOverrides);
+    const roleOverrides: Partial<Record<OverrideRole, string>> = catalogResult.ok
+      ? { ...unmappedKvOverrides, ...catalogResult.overrides }
+      : unmappedKvOverrides;
+    return {
+      team: { ...storedTeam, roleOverrides },
+      catalog: catalogResult,
+      unmappedKvOverrides,
+    };
   }
   // Queue read-modify-write operations shared by CLI and RPC. A failed write
   // must not prevent subsequent operations from running.
@@ -1774,7 +2099,8 @@ export function createHarnessService({
     const unitProjectIds = new Map(
       manifest.units.flatMap((unit) => unit.projectId ? [[unit.id, unit.projectId] as const] : []),
     );
-    const [{ assignmentModels: models, capacity, catalog, liveCodingModels }, team] = await Promise.all([runtime(), readTeamSynced()]);
+    const [{ assignmentModels: models, capacity, catalog, liveCodingModels }, { team, catalog: roleCatalog }] = await Promise.all([runtime(), readTeamWithCatalog()]);
+    if (!roleCatalog.ok) throw catalogUnavailableError(roleCatalog.status);
     return mutate(async () => {
       const [config, receipts, idempRecords, pendingEntries] = await Promise.all([
         store.getWatchdogConfig(),
@@ -2393,8 +2719,8 @@ export function createHarnessService({
 
   const handlers = {
     async get_overview(_input: null) {
-      const [{ mode, integrations: runtimeIntegrations, capacity, catalog, crewAttention }, locale, team, config, events, records, attentionItems, watchdog, receipts, findings] =
-        await Promise.all([runtime(), store.getLocale(defaultLocale), readTeamSynced(), store.getGuardConfig(),
+      const [{ mode, integrations: runtimeIntegrations, capacity, catalog, crewAttention }, locale, { team, catalog: roleCatalog }, config, events, records, attentionItems, watchdog, receipts, findings] =
+        await Promise.all([runtime(), store.getLocale(defaultLocale), readTeamWithCatalog(), store.getGuardConfig(),
           store.getGuardAudit(), store.getTriageRecords(), store.getAttentionItems(), watchdogStateForStore(),
           store.getDispatchReceipts(), store.getComplianceFindings()]);
       const { alertTitles, vetoReasons: vetoLabels } = getMessages(locale).overview;
@@ -2430,6 +2756,7 @@ export function createHarnessService({
         watchdogSummary: watchdog.summary, complianceSummary: summarizeCompliance(receipts, findings),
         triageTelemetry, attentionSummary: summarizeAttention(attentionItems, crewAttention),
         alerts: alerts.reverse().sort((a, b) => Date.parse(b.timestamp) - Date.parse(a.timestamp)).slice(0, 20),
+        catalog: roleCatalog.status,
       };
     },
     async set_locale(input: RpcInput<"set_locale">) {
@@ -2437,10 +2764,10 @@ export function createHarnessService({
       return mutate(async () => ({ locale: await store.setLocale(locale) }));
     },
     async team_get(_input: null) {
-      const [{ catalog, liveCodingModels }, team] = await Promise.all([runtime(), readTeamSynced()]);
+      const [{ catalog, liveCodingModels }, { team, catalog: roleCatalog }] = await Promise.all([runtime(), readTeamWithCatalog()]);
       const { state, templates } = teamState(team, catalog, liveCodingModels);
       return {
-        ...state, models: catalog, templates, roleGuide: [...DEFAULT_ROLE_GUIDE],
+        ...state, catalog: roleCatalog.status, models: catalog, templates, roleGuide: [...DEFAULT_ROLE_GUIDE],
       };
     },
     async team_apply_template(input: RpcInput<"team_apply_template">) {
@@ -2448,26 +2775,50 @@ export function createHarnessService({
       if (!DEFAULT_TEAM_TEMPLATES.some(({ id }) => id === templateId)) throw new Error(`Unknown team template: ${templateId}`);
       const { catalog, liveCodingModels } = await runtime();
       return mutate(async () => {
-        const { roleOverrides } = await readTeamSynced();
-        const nextOverrides = clearOverrides ? {} : roleOverrides;
-        const team = await store.setTeam({ activeTemplateId: templateId, roleOverrides: nextOverrides });
-        if (clearOverrides) {
-          await syncRoleOverridesToCatalog(Object.fromEntries(Object.keys(ROLE_TO_CATALOG_PAPEL).map((r) => [r, null])));
-        }
-        return teamState(team, catalog, liveCodingModels).state;
+        const { catalog: roleCatalog, unmappedKvOverrides } = await readTeamWithCatalog({ inMutation: true });
+        const nextKvOverrides = clearOverrides ? {} : unmappedKvOverrides;
+        const saved = await store.setTeam({ activeTemplateId: templateId, roleOverrides: nextKvOverrides });
+        const catalogOverrides = roleCatalog.ok ? roleCatalog.overrides : {};
+        const merged: HarnessTeam = {
+          ...saved,
+          roleOverrides: { ...nextKvOverrides, ...catalogOverrides },
+        };
+        const pendingCatalogOverrides = clearOverrides
+          ? Object.entries(catalogOverrides).map(([role, modelId]) => ({
+              role: role as OverrideRole,
+              modelId,
+            }))
+          : undefined;
+        return {
+          ...teamState(merged, catalog, liveCodingModels).state,
+          catalog: roleCatalog.status,
+          ...(pendingCatalogOverrides !== undefined ? { pendingCatalogOverrides } : {}),
+        };
       });
     },
     async team_set_override(input: RpcInput<"team_set_override">) {
       const { role, modelId } = rpcContract.team_set_override.input.parse(input);
+      if (Object.hasOwn(ROLE_TO_CATALOG_PAPEL, role)) {
+        throw new Error(
+          `CATALOG_OVERRIDE_READONLY: Role "${role}" is managed by the read-only Git model catalog.`,
+        );
+      }
       const { catalog, liveCodingModels } = await runtime();
       if (modelId !== null && !catalog.some(({ id }) => id === modelId)) throw new Error(`Unknown model: ${modelId}`);
       return mutate(async () => {
-        const team = await readTeamSynced();
-        const roleOverrides = { ...team.roleOverrides };
-        if (modelId === null) delete roleOverrides[role];
-        else roleOverrides[role] = modelId;
-        await syncRoleOverridesToCatalog({ [role]: modelId });
-        return teamState(await store.setTeam({ ...team, roleOverrides }), catalog, liveCodingModels).state;
+        const { catalog: roleCatalog, unmappedKvOverrides } = await readTeamWithCatalog({ inMutation: true });
+        const nextKvOverrides = { ...unmappedKvOverrides };
+        if (modelId === null) delete nextKvOverrides[role];
+        else nextKvOverrides[role] = modelId;
+        const saved = await store.setTeam({ ...(await store.getTeam()), roleOverrides: nextKvOverrides });
+        const merged: HarnessTeam = {
+          ...saved,
+          roleOverrides: { ...nextKvOverrides, ...(roleCatalog.ok ? roleCatalog.overrides : {}) },
+        };
+        return {
+          ...teamState(merged, catalog, liveCodingModels).state,
+          catalog: roleCatalog.status,
+        };
       });
     },
     async decisor_triage(input: RpcInput<"decisor_triage">) {
@@ -2500,7 +2851,8 @@ export function createHarnessService({
       try {
         const { content, wave, profile, excludeProviders } = rpcContract.plan_assign.input.parse(input);
         const plan = parsePlanInput(content);
-        const [{ assignmentModels: models, capacity }, team] = await Promise.all([runtime(), readTeamSynced()]);
+        const [{ assignmentModels: models, capacity }, { team, catalog: roleCatalog }] = await Promise.all([runtime(), readTeamWithCatalog()]);
+        if (!roleCatalog.ok) throw catalogUnavailableError(roleCatalog.status);
         const result = assignWave(plan, {
           wave, profile, excludeProviders, models, poolUsage: capacity.usageMap, roleOverrides: availableOverrides(team, models),
         });
@@ -2694,7 +3046,8 @@ export function createHarnessService({
           if (taskRoundStore && request.manifest.taskKey) {
             await syncPendingTaskVisits(request.manifest.taskKey);
           }
-          const [{ assignmentModels: models, capacity }, team] = await Promise.all([runtime(), readTeamSynced()]);
+          const [{ assignmentModels: models, capacity }, { team, catalog: roleCatalog }] = await Promise.all([runtime(), readTeamWithCatalog()]);
+          if (!roleCatalog.ok) throw catalogUnavailableError(roleCatalog.status);
           const duplicatePrepared = prepareDispatch(request.manifest, {
             pluginDir: request.pluginDir ?? pluginDir, models, poolUsage: capacity.usageMap,
             roleOverrides: availableOverrides(team, models),
@@ -3147,13 +3500,28 @@ export function createHarnessService({
   };
 
   async function diagnostics() {
-    const [{ mode, integrations, models, errors }, config] = await Promise.all([
-      probeOptionalIntegrations(probe, { listGraphStudioGraphs }), store.getGuardConfig(),
+    await ensureStartupPurge();
+    const [{ mode, integrations, models, errors }, config, roleCatalog] = await Promise.all([
+      probeOptionalIntegrations(probe, { listGraphStudioGraphs }),
+      store.getGuardConfig(),
+      readAndValidateRoleCatalog(roleCatalogPath),
     ]);
-    return { mode, integrations, discoveredModels: models, guardMode: config.mode, errors };
+    return {
+      mode,
+      integrations,
+      discoveredModels: models,
+      guardMode: config.mode,
+      errors,
+      catalog: {
+        state: roleCatalog.status.state,
+        error: roleCatalog.status.error,
+        path: roleCatalogPath,
+      },
+      purgedMappedOverrides,
+    };
   }
 
-  return { ...handlers, checkGuard, diagnostics };
+  return { ...handlers, checkGuard, diagnostics, purgeMappedRoleOverrides };
 }
 
 export default async function plugin(bb: BbPluginApi) {
@@ -3166,12 +3534,11 @@ export default async function plugin(bb: BbPluginApi) {
     if (active) bb.realtime.publish(HARNESS_CHANGED_CHANNEL, { topic });
   });
   const pluginDir = resolvePluginDir();
-  const roleCatalogPath = process.env.BB_ROLE_CATALOG_PATH
-    ?? (process.env.VITEST ? null : join(homedir(), ".agents", "locais", "fluxo", "model-catalog.json"));
+  const roleCatalogPath = resolveDefaultRoleCatalogPath(process.env);
   // Host configuration only. An RPC caller's cwd locates relative files but never authorizes them.
   const promptRoots = (process.env.BB_HARNESS_PROMPT_ROOTS ?? join(homedir(), "handoffs"))
     .split(delimiter).map((root) => root.trim()).filter(isAbsolute);
-  const { checkGuard, diagnostics, ...handlers } = createHarnessService({
+  const { checkGuard, diagnostics, purgeMappedRoleOverrides, ...handlers } = createHarnessService({
     store, pluginDir, probe: createBbRuntimeProbe(bb), defaultLocale: localeSchema.safeParse(defaultLocale).data,
     readThreadContext: readBbThreadContext, archiveThread: archiveBbThread,
     isThreadAlive: readBbThreadAlive,
@@ -3181,8 +3548,9 @@ export default async function plugin(bb: BbPluginApi) {
     listGraphStudioGraphs: cacheGraphStudioReader(readBbGraphStudioGraphs),
     roleCatalogPath,
   });
+  await purgeMappedRoleOverrides();
   bb.rpc.register(rpcContract, handlers);
-  const service = { ...handlers, checkGuard, diagnostics };
+  const service = { ...handlers, checkGuard, diagnostics, purgeMappedRoleOverrides };
   const eventShape = z.object({
     threadId: snapshotFields.threadId,
     title: snapshotFields.title,

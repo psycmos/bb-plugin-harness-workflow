@@ -1,13 +1,15 @@
 import { execFile } from "node:child_process";
 import { createHash } from "node:crypto";
 import { link, mkdir, mkdtemp, readdir, readFile, rm, symlink, writeFile } from "node:fs/promises";
-import { tmpdir } from "node:os";
+import { homedir, tmpdir } from "node:os";
 import { join } from "node:path";
 import { createFakePluginHost } from "@get-bb/plugin-sdk/testing";
-import { expect, it, vi } from "vitest";
+import { afterAll, beforeAll, expect, it, vi } from "vitest";
 import plugin, {
-  archiveBbThread, cacheGraphStudioReader, createBbRuntimeProbe, createBbTaskRoundStore, createHarnessService,
-  parseGraphStudioGraphs, readBbGraphStudioGraphs, readBbThreadContext, ROUND_MARKER, rpcContract,
+  archiveBbThread, cacheGraphStudioReader, createBbRuntimeProbe, createBbTaskRoundStore,
+  createHarnessService as rawCreateHarnessService,
+  parseGraphStudioGraphs, readBbGraphStudioGraphs, readBbThreadContext, resolveDefaultRoleCatalogPath,
+  ROUND_MARKER, rpcContract,
 } from "../server";
 import { runHarnessCli } from "../src/cli";
 import { computeDispatchReceiptHash, DispatchManifestSchema, type PrepareDispatchReady } from "../src/dispatch";
@@ -26,6 +28,103 @@ function memoryKv(): KvLike {
     async get<T>(key: string) { return values.get(key) as T | undefined; },
     async set(key, value) { values.set(key, structuredClone(value)); },
   };
+}
+
+let sharedCatalogDir = "";
+let sharedCatalogPath = "";
+
+function buildRoleCatalogDocument(
+  overrides: Partial<Record<"coordenador" | "integrador" | "revisor" | "peixe" | "triador" | "arbitro", unknown>> = {},
+  extraModels: unknown[] = [],
+) {
+  return {
+    models: [
+      { id: "claude-code/claude-opus-5-5", provider: "claude-code", model: "claude-opus-5-5", lab: "anthropic", tiers: ["T3"], reviewerTiers: ["T3"] },
+      { id: "codex/gpt-6.2-astra", provider: "codex", model: "gpt-6.2-astra", lab: "openai", roles: ["planner", "reviewer", "integrator"], tiers: [], reviewerTiers: ["T1", "T2", "T3"] },
+      { id: "codex/gpt-6.2-sol", provider: "codex", model: "gpt-6.2-sol", lab: "openai", tiers: ["T2", "T3"], reviewerTiers: ["T2", "T3"] },
+      { id: "claude-code/claude-sonnet-5-5", provider: "claude-code", model: "claude-sonnet-5-5", lab: "anthropic", tiers: ["T2", "T3"], reviewerTiers: ["T1", "T2", "T3"] },
+      { id: "acp-antigravity/gemini-4-neon", provider: "acp-antigravity", model: "gemini-4-neon", lab: "gemini", tiers: ["T2", "T3"], reviewerTiers: ["T1", "T2", "T3"] },
+      { id: "acp-opencode-zai/zai-coding-plan/glm-5.4", provider: "acp-opencode-zai", model: "zai-coding-plan/glm-5.4", lab: "zai", tiers: ["T2"], reviewerTiers: ["T1", "T2"] },
+      { id: "sample/planner-only", provider: "sample", model: "planner-only", lab: "sample", roles: ["planner", "reviewer"], tiers: [], reviewerTiers: ["T1", "T2"] },
+      ...extraModels,
+    ],
+    rolePolicy: {
+      version: 1,
+      coordenador: {
+        template: "claude-code/claude-opus-5-5",
+        suplentes: ["acp-opencode-zai/zai-coding-plan/glm-5.4"],
+        permitidos: ["claude-code/claude-opus-5-5", "acp-opencode-zai/zai-coding-plan/glm-5.4"],
+        raciocinio: "high",
+        override: overrides.coordenador ?? null,
+      },
+      integrador: {
+        template: "codex/gpt-6.2-astra",
+        suplentes: [],
+        permitidos: ["codex/gpt-6.2-astra", "codex/gpt-6.2-sol"],
+        raciocinio: "medium",
+        override: overrides.integrador ?? null,
+      },
+      revisor: {
+        template: null,
+        suplentes: [],
+        permitidos: "@revisoresDoGrau",
+        raciocinio: "@perfil",
+        override: overrides.revisor ?? null,
+      },
+      peixe: {
+        template: null,
+        suplentes: [],
+        permitidos: "@executoresDoGrau",
+        raciocinio: "@perfil",
+        override: overrides.peixe ?? null,
+      },
+      triador: {
+        template: "claude-code/claude-sonnet-5-5",
+        suplentes: ["acp-antigravity/gemini-4-neon"],
+        permitidos: ["claude-code/claude-sonnet-5-5", "acp-antigravity/gemini-4-neon"],
+        raciocinio: "medium",
+        override: overrides.triador ?? null,
+        prompt: "locais/fluxo/prompts/triador.md",
+      },
+      arbitro: {
+        template: "claude-code/claude-sonnet-5-5",
+        suplentes: ["acp-opencode-zai/zai-coding-plan/glm-5.4"],
+        permitidos: ["claude-code/claude-sonnet-5-5", "acp-opencode-zai/zai-coding-plan/glm-5.4"],
+        raciocinio: "medium",
+        override: overrides.arbitro ?? null,
+        prompt: "locais/fluxo/prompts/arbitro.md",
+      },
+    },
+  };
+}
+
+async function withTempCatalog(
+  document: unknown,
+  fn: (catalogPath: string, dir: string) => Promise<void>,
+) {
+  const dir = await mkdtemp(join(tmpdir(), "bb-harness-cat-"));
+  const catalogPath = join(dir, "model-catalog.json");
+  try {
+    const content = typeof document === "string" ? document : JSON.stringify(document, null, 2) + "\n";
+    await writeFile(catalogPath, content, "utf8");
+    await fn(catalogPath, dir);
+  } finally {
+    await rm(dir, { recursive: true, force: true });
+  }
+}
+
+beforeAll(async () => {
+  sharedCatalogDir = await mkdtemp(join(tmpdir(), "bb-harness-shared-cat-"));
+  sharedCatalogPath = join(sharedCatalogDir, "model-catalog.json");
+  await writeFile(sharedCatalogPath, JSON.stringify(buildRoleCatalogDocument(), null, 2) + "\n", "utf8");
+});
+
+afterAll(async () => {
+  if (sharedCatalogDir) await rm(sharedCatalogDir, { recursive: true, force: true });
+});
+
+function createHarnessService(options: Parameters<typeof rawCreateHarnessService>[0]) {
+  return rawCreateHarnessService({ roleCatalogPath: sharedCatalogPath, ...options });
 }
 
 it("starts in standalone advisory mode with no stored state", async () => {
@@ -55,11 +154,14 @@ const warningCommand = "git push --force";
 const suspendedRequest = "Rotate the API token";
 const mockModel = { id: "sample/new-model", provider: "sample", model: "new-model", label: "New model" };
 
-function setup(probe?: Parameters<typeof createHarnessService>[0]["probe"]) {
+function setup(
+  probe?: Parameters<typeof createHarnessService>[0]["probe"],
+  extra: Partial<Omit<Parameters<typeof rawCreateHarnessService>[0], "store" | "probe">> = {},
+) {
   const kv = memoryKv();
   const notify = vi.fn();
   const store = createHarnessStore(kv, notify);
-  const service = createHarnessService({ store, probe });
+  const service = createHarnessService({ store, probe, ...extra });
   return { kv, notify, service };
 }
 
@@ -294,7 +396,7 @@ it("stores locale and publishes the locale topic", async () => {
   expect(notify).toHaveBeenCalledExactlyOnceWith("locale");
 });
 
-it("normalizes partially corrupt KV values", async () => {
+it("normalizes partially corrupt KV values and strips legacy mapped role overrides from KV", async () => {
   const { kv, service } = setup();
   await kv.set("harness:locale", "invalid");
   await kv.set("harness:team", { activeTemplateId: "missing", roleOverrides: { worker: DEFAULT_MODELS[0].id, reviewer: 3, firstMate: "forbidden" } });
@@ -302,10 +404,10 @@ it("normalizes partially corrupt KV values", async () => {
   await kv.set("harness:guard:audit", [null, { id: "bad" }]);
   await kv.set("harness:decisor:records", "invalid");
   const team = await service.team_get(null);
-  expect(team).toMatchObject({ activeTemplateId: "balanced", roleOverrides: { worker: DEFAULT_MODELS[0].id } });
-  expect(team.roleOverrides).toEqual({ worker: DEFAULT_MODELS[0].id });
+  expect(team).toMatchObject({ activeTemplateId: "balanced", roleOverrides: {}, catalog: { state: "ok", error: null } });
+  expect(team.roleOverrides).toEqual({});
   expect(await service.guard_get(null)).toMatchObject({ config: { mode: "advisory" }, events: [] });
-  expect(await service.get_overview(null)).toMatchObject({ locale: "en", triageTelemetry: { total: 0 } });
+  expect(await service.get_overview(null)).toMatchObject({ locale: "en", triageTelemetry: { total: 0 }, catalog: { state: "ok", error: null } });
 });
 
 it("is enhanced when an optional integration is connected", async () => {
@@ -344,43 +446,58 @@ it("localizes overview alert titles and generated details in Portuguese", async 
   ]));
 });
 
-it("merges dynamic models and falls back only for unavailable overrides", async () => {
+it("merges dynamic models and falls back only for unavailable catalog overrides", async () => {
   let discovered = [mockModel];
-  const { service } = setup({ listPlugins: async () => [], listProviderModels: async () => discovered });
-  const base = await service.team_get(null);
-  expect(base.templates).toHaveLength(4);
-  expect(base.roleGuide).toHaveLength(7);
-  expect(base.models).toContainEqual(expect.objectContaining({ id: mockModel.id, dynamic: true }));
-  await service.team_set_override({ role: "worker", modelId: mockModel.id });
-  await service.team_set_override({ role: "triager", modelId: DEFAULT_MODELS[0].id });
-  discovered = [];
-  const team = await service.team_get(null);
-  expect(team.roleOverrides.worker).toBe(mockModel.id);
-  expect(team.effectivePolicy.worker.id).toBe(base.effectivePolicy.worker.id);
-  expect(team.effectivePolicy.triager.id).toBe(DEFAULT_MODELS[0].id);
+  await withTempCatalog(buildRoleCatalogDocument({
+    peixe: { modelo: mockModel.id, origem: "dono", desde: "2026-12-08", task: null },
+    triador: { modelo: DEFAULT_MODELS[0].id, origem: "dono", desde: "2026-12-08", task: null },
+  }), async (catalogPath) => {
+    const { service } = setup({ listPlugins: async () => [], listProviderModels: async () => discovered }, { roleCatalogPath: catalogPath });
+    const base = await service.team_get(null);
+    expect(base.templates).toHaveLength(4);
+    expect(base.roleGuide).toHaveLength(7);
+    expect(base.models).toContainEqual(expect.objectContaining({ id: mockModel.id, dynamic: true }));
+    expect(base.roleOverrides.worker).toBe(mockModel.id);
+    expect(base.effectivePolicy.worker.id).toBe(mockModel.id);
+    expect(base.effectivePolicy.triager.id).toBe(DEFAULT_MODELS[0].id);
+    discovered = [];
+    const team = await service.team_get(null);
+    expect(team.roleOverrides.worker).toBe(mockModel.id);
+    expect(team.effectivePolicy.worker.id).not.toBe(mockModel.id);
+    expect(team.effectivePolicy.triager.id).toBe(DEFAULT_MODELS[0].id);
+  });
 });
 
-it("applies templates, retaining overrides unless explicitly cleared", async () => {
-  const { service, notify } = setup();
-  await service.team_set_override({ role: "worker", modelId: DEFAULT_MODELS[0].id });
-  expect(await service.team_apply_template({ templateId: "economy" })).toMatchObject({
-    activeTemplateId: "economy", roleOverrides: { worker: DEFAULT_MODELS[0].id },
+it("applies templates without mutating catalog overrides and reports pending catalog overrides on clearOverrides", async () => {
+  const doc = buildRoleCatalogDocument({
+    peixe: { modelo: DEFAULT_MODELS[0].id, origem: "dono", desde: "2026-12-08", task: null },
   });
-  expect(await service.team_apply_template({ templateId: "quality", clearOverrides: true })).toMatchObject({
-    activeTemplateId: "quality", roleOverrides: {},
+  await withTempCatalog(doc, async (catalogPath) => {
+    const beforeBytes = await readFile(catalogPath, "utf8");
+    const { service, notify } = setup(undefined, { roleCatalogPath: catalogPath });
+    expect(await service.team_apply_template({ templateId: "economy" })).toMatchObject({
+      activeTemplateId: "economy", roleOverrides: { worker: DEFAULT_MODELS[0].id },
+    });
+    expect(await service.team_apply_template({ templateId: "quality", clearOverrides: true })).toMatchObject({
+      activeTemplateId: "quality",
+      roleOverrides: { worker: DEFAULT_MODELS[0].id },
+      pendingCatalogOverrides: [{ role: "worker", modelId: DEFAULT_MODELS[0].id }],
+    });
+    expect(await readFile(catalogPath, "utf8")).toBe(beforeBytes);
+    await expect(service.team_apply_template({ templateId: "absent" })).rejects.toThrow("Unknown team template");
+    expect(notify.mock.calls).toEqual([["team"], ["team"]]);
   });
-  await expect(service.team_apply_template({ templateId: "absent" })).rejects.toThrow("Unknown team template");
-  expect(notify.mock.calls).toEqual([["team"], ["team"], ["team"]]);
 });
 
-it("sets and removes an override and rejects models outside the catalog", async () => {
-  const { service } = setup();
+it("refuses team_set_override for every mapped role in any catalog state without mutating KV", async () => {
+  const { kv, service } = setup(undefined, { roleCatalogPath: null });
   const modelId = DEFAULT_MODELS[0].id;
-  expect(await service.team_set_override({ role: "reviewer", modelId })).toMatchObject({
-    roleOverrides: { reviewer: modelId }, effectivePolicy: { reviewer: { id: modelId } },
-  });
-  expect((await service.team_set_override({ role: "reviewer", modelId: null })).roleOverrides).toEqual({});
-  await expect(service.team_set_override({ role: "reviewer", modelId: "unknown/model" })).rejects.toThrow("Unknown model");
+  for (const role of ["coordinator", "integrator", "reviewer", "worker", "triager", "arbiter"] as const) {
+    await expect(service.team_set_override({ role, modelId })).rejects.toThrow(/CATALOG_OVERRIDE_READONLY/);
+    await expect(service.team_set_override({ role, modelId: null })).rejects.toThrow(/CATALOG_OVERRIDE_READONLY/);
+    await expect(service.team_set_override({ role, modelId: "unknown/model" })).rejects.toThrow(/CATALOG_OVERRIDE_READONLY/);
+  }
+  expect(await kv.get("harness:team")).toBeUndefined();
 });
 
 it("triages a trimmed request, lists telemetry and clears the history", async () => {
@@ -452,30 +569,33 @@ it("assigns waves with the requested profile and reports invalid waves", async (
   expect(await service.plan_assign({ content: "[" })).toMatchObject({ ok: false });
 });
 
-it("assigns a dynamic worker override unless its pool usage excludes the model", async () => {
+it("assigns a dynamic worker override from the catalog unless its pool usage excludes the model", async () => {
   let usage = 0;
   const liveAlternative = { id: "codex/gpt-6.2-sol", provider: "codex", model: "gpt-6.2-sol" };
-  const { service } = setup({
-    listPlugins: async () => [{ id: "account-pool-balanced", status: "running" }],
-    listProviderModels: async () => [mockModel, liveAlternative],
-    callPluginRpc: async <T>() => ({ pools: [], usageMap: { [mockModel.id]: usage } }) as T,
+  await withTempCatalog(buildRoleCatalogDocument({
+    peixe: { modelo: mockModel.id, origem: "dono", desde: "2026-12-08", task: null },
+  }), async (catalogPath) => {
+    const { service } = setup({
+      listPlugins: async () => [{ id: "account-pool-balanced", status: "running" }],
+      listProviderModels: async () => [mockModel, liveAlternative],
+      callPluginRpc: async <T>() => ({ pools: [], usageMap: { [mockModel.id]: usage } }) as T,
+    }, { roleCatalogPath: catalogPath });
+    const chosen = await service.plan_assign({ content: plan });
+    expect(chosen).toMatchObject({ ok: true, result: { assignments: [{ author: { modelId: mockModel.id } }] } });
+    const excluded = await service.plan_assign({ content: plan, excludeProviders: ["SAMPLE"] });
+    expect(excluded).toMatchObject({ ok: true, result: {
+      excludedProviders: ["sample"],
+      assignments: [{ author: { modelId: liveAlternative.id } }],
+    } });
+    usage = 100;
+    const fallback = await service.plan_assign({ content: plan });
+    expect(fallback).toMatchObject({ ok: true, result: {
+      assignments: [{
+        author: { modelId: liveAlternative.id },
+        warnings: [expect.stringContaining("cross-lab reviewer"), expect.stringContaining("ineligible")],
+      }],
+    } });
   });
-  await service.team_set_override({ role: "worker", modelId: mockModel.id });
-  const chosen = await service.plan_assign({ content: plan });
-  expect(chosen).toMatchObject({ ok: true, result: { assignments: [{ author: { modelId: mockModel.id } }] } });
-  const excluded = await service.plan_assign({ content: plan, excludeProviders: ["SAMPLE"] });
-  expect(excluded).toMatchObject({ ok: true, result: {
-    excludedProviders: ["sample"],
-    assignments: [{ author: { modelId: liveAlternative.id } }],
-  } });
-  usage = 100;
-  const fallback = await service.plan_assign({ content: plan });
-  expect(fallback).toMatchObject({ ok: true, result: {
-    assignments: [{
-      author: { modelId: liveAlternative.id },
-      warnings: [expect.stringContaining("cross-lab reviewer"), expect.stringContaining("ineligible")],
-    }],
-  } });
 });
 
 it("serves serializable rule metadata and applies pack updates", async () => {
@@ -909,12 +1029,8 @@ it("serves live templates and consistent effective policies to CLI and team RPCs
   expect(await service.team_apply_template({ templateId: "quality" })).toMatchObject({
     effectivePolicy: { worker: { id: ids[2] }, reviewer: { id: ids[6] } },
   });
-  expect(await service.team_set_override({ role: "worker", modelId: ids[1] })).toMatchObject({
-    effectivePolicy: { worker: { id: ids[1] }, reviewer: { id: ids[6] } },
-  });
-  expect(await service.team_set_override({ role: "worker", modelId: null })).toMatchObject({
-    effectivePolicy: { worker: { id: ids[2] } },
-  });
+  await expect(service.team_set_override({ role: "worker", modelId: ids[1] })).rejects.toThrow(/CATALOG_OVERRIDE_READONLY/);
+  await expect(service.team_set_override({ role: "worker", modelId: null })).rejects.toThrow(/CATALOG_OVERRIDE_READONLY/);
   const offline = await cliFixture([]).run(["templates"], true);
   expect(offline.exitCode).toBe(0);
   expect(JSON.parse(offline.stdout!).templates).toEqual(DEFAULT_TEAM_TEMPLATES);
@@ -1013,8 +1129,8 @@ it("smokes the packaged skill and version through the default filesystem", async
 it("isolates empty team defaults across stores and preserves a partially stored template", async () => {
   const first = setup();
   const second = setup();
-  await first.service.team_set_override({ role: "worker", modelId: DEFAULT_MODELS[0].id });
-  expect((await second.service.team_get(null)).roleOverrides).toEqual({});
+  await first.service.team_apply_template({ templateId: "economy" });
+  expect((await second.service.team_get(null))).toMatchObject({ activeTemplateId: "balanced", roleOverrides: {} });
   await second.kv.set("harness:team", { activeTemplateId: "quality" });
   expect(await second.service.team_get(null)).toMatchObject({ activeTemplateId: "quality", roleOverrides: {} });
 });
@@ -1032,6 +1148,7 @@ it("recovers the write queue after a failed KV mutation", async () => {
 });
 
 it("round-trips the original 18 RPC outputs through the SDK's validation and JSON boundary", async () => {
+  vi.stubEnv("BB_ROLE_CATALOG_PATH", sharedCatalogPath);
   const { bb, harness } = createFakePluginHost();
   await plugin(bb);
   try {
@@ -1043,7 +1160,6 @@ it("round-trips the original 18 RPC outputs through the SDK's validation and JSO
       ["set_locale", { locale: "pt" }],
       ["team_get", null],
       ["team_apply_template", { templateId: "quality" }],
-      ["team_set_override", { role: "worker", modelId: DEFAULT_MODELS[0].id }],
       ["decisor_triage", { request: suspendedRequest }],
       ["decisor_list", null],
       ["decisor_clear", null],
@@ -1057,7 +1173,11 @@ it("round-trips the original 18 RPC outputs through the SDK's validation and JSO
       ["attention_resolve", { id: item.id, status: "resolved", selectedOption: "a" }],
       ["attention_clear_resolved", null],
     ] as const;
-    expect(harness.registrations.rpcMethods).toEqual(expect.arrayContaining([...calls.map(([name]) => name), "attention_add"]));
+    expect(harness.registrations.rpcMethods).toEqual(expect.arrayContaining([
+      ...calls.map(([name]) => name), "attention_add", "team_set_override",
+    ]));
+    await expect(harness.callRpc("team_set_override", { role: "worker", modelId: DEFAULT_MODELS[0].id }))
+      .rejects.toThrow(/CATALOG_OVERRIDE_READONLY/);
     for (const [method, args] of calls) {
       const result = await harness.callRpc(method, args);
       expect(rpcContract[method].output.safeParse(result).success, method).toBe(true);
@@ -1072,6 +1192,7 @@ it("round-trips the original 18 RPC outputs through the SDK's validation and JSO
       exitCode: 0, stdout: expect.stringContaining('"skills"'),
     });
   } finally {
+    vi.unstubAllEnvs();
     await harness.lifecycle.dispose();
   }
 });
@@ -1219,51 +1340,57 @@ it("assigns and prepares live coding models from distinct labs with only live ov
     { providerId: "nvidia", model: "openai/whisper-large-v3" },
   ];
   const bb = { sdk: { providers: { models: async () => discovered } } } as unknown as Parameters<typeof plugin>[0];
-  const { service } = setup({
-    listPlugins: async () => [],
-    listProviderModels: createBbRuntimeProbe(bb).listProviderModels,
-  });
   const phantomReviewer = "acp-opencode/google/gemini-3.1-pro-preview";
   const author = {
     modelId: "acp-opencode-zai/zai-coding-plan/glm-5.4", lab: "zai",
     provider: "acp-opencode-zai", model: "zai-coding-plan/glm-5.4",
   };
-  await service.team_set_override({ role: "worker", modelId: author.modelId });
-  await service.team_set_override({ role: "reviewer", modelId: phantomReviewer });
-  const team = await service.team_get(null);
-  expect(team.models.some(({ id }) => id === "codex/gpt-5.4")).toBe(true);
-  expect(team.models.find(({ id }) => id === "nvidia/openai/whisper-large-v3")?.tiers).toEqual([]);
-  expect(team.effectivePolicy.reviewer.id).toBe(phantomReviewer);
+  await withTempCatalog(buildRoleCatalogDocument({
+    peixe: { modelo: author.modelId, origem: "dono", desde: "2026-12-08", task: null },
+    revisor: { modelo: phantomReviewer, origem: "dono", desde: "2026-12-08", task: null },
+  }), async (catalogPath) => {
+    const { service } = setup({
+      listPlugins: async () => [],
+      listProviderModels: createBbRuntimeProbe(bb).listProviderModels,
+    }, { roleCatalogPath: catalogPath });
+    const team = await service.team_get(null);
+    expect(team.models.some(({ id }) => id === "codex/gpt-5.4")).toBe(true);
+    expect(team.models.find(({ id }) => id === "nvidia/openai/whisper-large-v3")?.tiers).toEqual([]);
+    expect(team.effectivePolicy.reviewer.id).toBe(phantomReviewer);
 
-  const excludeProviders = ["claude"];
-  const reviewers = [
-    { modelId: "codex/gpt-6.2-sol", lab: "openai" },
-    { modelId: "acp-antigravity/gemini-4-neon", lab: "google" },
-  ];
-  const assignment = { author, reviewers };
-  const assigned = await service.plan_assign({ content: plan.replace("tier: T1", "tier: T3"), excludeProviders });
-  expect.soft(assigned).toMatchObject({ ok: true, result: { assignments: [assignment], lotReview: { reviewers } } });
+    const excludeProviders = ["claude"];
+    const reviewers = [
+      { modelId: "codex/gpt-6.2-sol", lab: "openai" },
+      { modelId: "acp-antigravity/gemini-4-neon", lab: "google" },
+    ];
+    const assignment = { author, reviewers };
+    const assigned = await service.plan_assign({ content: plan.replace("tier: T1", "tier: T3"), excludeProviders });
+    expect.soft(assigned).toMatchObject({ ok: true, result: { assignments: [assignment], lotReview: { reviewers } } });
 
-  const units = dispatchManifest.units.map((unit) => ({ ...unit, tier: "T3" as const }));
-  const prepared = await service.dispatch_prepare({ manifest: { ...dispatchManifest, units, excludeProviders } });
-  expect.soft(prepared).toMatchObject({ ready: true, units: [assignment, assignment] });
-  for (const unit of prepared.ready ? prepared.units : []) {
-    expect(unit.spawnArgs[unit.spawnArgs.indexOf("--provider") + 1]).toBe(author.provider);
-    expect(unit.spawnArgs[unit.spawnArgs.indexOf("--model") + 1]).toBe(author.model);
-  }
+    const units = dispatchManifest.units.map((unit) => ({ ...unit, tier: "T3" as const }));
+    const prepared = await service.dispatch_prepare({ manifest: { ...dispatchManifest, units, excludeProviders } });
+    expect.soft(prepared).toMatchObject({ ready: true, units: [assignment, assignment] });
+    for (const unit of prepared.ready ? prepared.units : []) {
+      expect(unit.spawnArgs[unit.spawnArgs.indexOf("--provider") + 1]).toBe(author.provider);
+      expect(unit.spawnArgs[unit.spawnArgs.indexOf("--model") + 1]).toBe(author.model);
+    }
+  });
 });
 
 it("falls back to the catalog when discovery returns only media models", async () => {
-  const { service } = setup({
-    listPlugins: async () => [],
-    listProviderModels: async () => [{ id: "nvidia/openai/whisper-large-v3", provider: "nvidia", model: "openai/whisper-large-v3" }],
-  });
-  await service.team_set_override({ role: "worker", modelId: "nvidia/openai/whisper-large-v3" });
-  await expect(service.plan_assign({ content: plan })).resolves.toMatchObject({
-    ok: true, result: { assignments: [{
-      author: { modelId: expect.stringMatching(/^(codex|claude-code|acp-opencode)\//) },
-      warnings: [expect.stringContaining("ineligible")],
-    }] },
+  await withTempCatalog(buildRoleCatalogDocument({
+    peixe: { modelo: "nvidia/openai/whisper-large-v3", origem: "dono", desde: "2026-12-08", task: null },
+  }), async (catalogPath) => {
+    const { service } = setup({
+      listPlugins: async () => [],
+      listProviderModels: async () => [{ id: "nvidia/openai/whisper-large-v3", provider: "nvidia", model: "openai/whisper-large-v3" }],
+    }, { roleCatalogPath: catalogPath });
+    await expect(service.plan_assign({ content: plan })).resolves.toMatchObject({
+      ok: true, result: { assignments: [{
+        author: { modelId: expect.stringMatching(/^(codex|claude-code|acp-opencode)\//) },
+        warnings: [expect.stringContaining("ineligible")],
+      }] },
+    });
   });
 });
 
@@ -1772,6 +1899,7 @@ it("records supported SDK context events passively and unsubscribes on disposal"
 });
 
 it("round-trips dispatch, compliance and Watchdog RPC outputs through the SDK JSON boundary", async () => {
+  vi.stubEnv("BB_ROLE_CATALOG_PATH", sharedCatalogPath);
   const { bb, harness } = createFakePluginHost();
   await plugin(bb);
   try {
@@ -1825,6 +1953,7 @@ it("round-trips dispatch, compliance and Watchdog RPC outputs through the SDK JS
     await call("dispatch_harvest", { taskKey: "EX-42", replayKey: "evt-sdk-roundtrip", status: "done" });
     await call("compliance_clear", null);
   } finally {
+    vi.unstubAllEnvs();
     await harness.lifecycle.dispose();
   }
 });
@@ -2326,51 +2455,67 @@ it("shows the Graph Studio integration in status and doctor", async () => {
   expect(overview.alerts).toEqual([]);
 });
 
-it("syncs role overrides bidirectionally with an external rolePolicy model-catalog.json", async () => {
+it("treats rolePolicy model-catalog.json as read-only and refuses mapped team_set_override without mutating bytes", async () => {
   const dir = await mkdtemp(join(tmpdir(), "bb-harness-role-cat-"));
   const catalogPath = join(dir, "model-catalog.json");
   try {
-    await writeFile(catalogPath, JSON.stringify({
+    const initialCatalog = {
+      models: [
+        { id: "claude-code/claude-opus-5-5", provider: "claude-code", model: "claude-opus-5-5", lab: "anthropic", tiers: ["T3"], reviewerTiers: ["T3"] },
+        { id: "codex/gpt-6.2-astra", provider: "codex", model: "gpt-6.2-astra", lab: "openai", roles: ["planner", "reviewer", "integrator"], tiers: [], reviewerTiers: ["T1", "T2", "T3"] },
+        { id: "claude-code/claude-sonnet-5-5", provider: "claude-code", model: "claude-sonnet-5-5", lab: "anthropic", tiers: ["T2", "T3"], reviewerTiers: ["T1", "T2", "T3"] },
+        { id: "acp-opencode-zai/zai-coding-plan/glm-5.4", provider: "acp-opencode-zai", model: "zai-coding-plan/glm-5.4", lab: "zai", tiers: ["T2"], reviewerTiers: ["T1", "T2"] },
+        { id: "claude-code/claude-fable-5-2", provider: "claude-code", model: "claude-fable-5-2", lab: "anthropic", tiers: ["T2"], reviewerTiers: ["T2"] },
+      ],
       rolePolicy: {
         version: 1,
-        coordenador: { template: "claude-code/claude-opus-5-5", override: null },
-        integrador: { template: "codex/gpt-6.2-astra", override: null },
-        revisor: { template: null, override: null },
-        peixe: { template: null, override: null },
-        triador: { template: "claude-code/claude-sonnet-5-5", override: null },
-        arbitro: { template: "claude-code/claude-sonnet-5-5", override: null },
+        coordenador: { template: "claude-code/claude-opus-5-5", suplentes: [], permitidos: ["claude-code/claude-opus-5-5", "acp-opencode-zai/zai-coding-plan/glm-5.4"], raciocinio: "high", override: null },
+        integrador: { template: "codex/gpt-6.2-astra", suplentes: [], permitidos: ["codex/gpt-6.2-astra"], raciocinio: "medium", override: null },
+        revisor: { template: null, suplentes: [], permitidos: "@revisoresDoGrau", raciocinio: "@perfil", override: null },
+        peixe: { template: null, suplentes: [], permitidos: "@executoresDoGrau", raciocinio: "@perfil", override: null },
+        triador: { template: "claude-code/claude-sonnet-5-5", suplentes: [], permitidos: ["claude-code/claude-sonnet-5-5"], raciocinio: "medium", override: null, prompt: "locais/fluxo/prompts/triador.md" },
+        arbitro: { template: "claude-code/claude-sonnet-5-5", suplentes: [], permitidos: ["claude-code/claude-sonnet-5-5"], raciocinio: "medium", override: null, prompt: "locais/fluxo/prompts/arbitro.md" },
       },
-    }, null, 2), "utf8");
+    };
+    const originalBytes = JSON.stringify(initialCatalog, null, 2) + "\n";
+    await writeFile(catalogPath, originalBytes, "utf8");
     const discovered = [
       { id: "acp-opencode-zai/zai-coding-plan/glm-5.4", provider: "acp-opencode-zai", model: "zai-coding-plan/glm-5.4" },
       { id: "claude-code/claude-fable-5-2", provider: "claude-code", model: "claude-fable-5-2" },
     ];
+    const kv = memoryKv();
     const svc = createHarnessService({
-      store: createHarnessStore(memoryKv()),
+      store: createHarnessStore(kv),
       probe: { listPlugins: async () => [], listProviderModels: async () => discovered },
       roleCatalogPath: catalogPath,
     });
 
-    await svc.team_set_override({ role: "coordinator", modelId: "acp-opencode-zai/zai-coding-plan/glm-5.4" });
-    const afterWrite = JSON.parse(await readFile(catalogPath, "utf8")) as {
-      rolePolicy: Record<string, { override: { modelo: string; origem: string; task: string | null } | null }>;
-    };
-    expect(afterWrite.rolePolicy.coordenador.override).toMatchObject({
-      modelo: "acp-opencode-zai/zai-coding-plan/glm-5.4", origem: "dono", task: null,
-    });
+    await expect(svc.team_set_override({
+      role: "coordinator", modelId: "acp-opencode-zai/zai-coding-plan/glm-5.4",
+    })).rejects.toThrow(/CATALOG_OVERRIDE_READONLY/);
+    expect(await readFile(catalogPath, "utf8")).toBe(originalBytes);
+    expect(await kv.get("harness:team")).toBeUndefined();
 
-    // External update (e.g. Crew Equipas panel) is read back immediately by Harness.
-    afterWrite.rolePolicy.coordenador.override = { modelo: "claude-code/claude-fable-5-2", origem: "dono", task: null };
-    await writeFile(catalogPath, JSON.stringify(afterWrite, null, 2), "utf8");
+    // External update on disk is reflected immediately on the next call without restart.
+    const updatedCatalog = {
+      ...initialCatalog,
+      rolePolicy: {
+        ...initialCatalog.rolePolicy,
+        coordenador: {
+          ...initialCatalog.rolePolicy.coordenador,
+          override: { modelo: "claude-code/claude-fable-5-2", origem: "dono", desde: "2026-12-08", task: null },
+        },
+      },
+    };
+    const updatedBytes = JSON.stringify(updatedCatalog, null, 2) + "\n";
+    await writeFile(catalogPath, updatedBytes, "utf8");
     const team = await svc.team_get(null);
     expect(team.roleOverrides.coordinator).toBe("claude-code/claude-fable-5-2");
+    expect(team.catalog).toEqual({ state: "ok", error: null });
 
-    // Resetting clears the override in model-catalog.json too.
-    await svc.team_set_override({ role: "coordinator", modelId: null });
-    const afterReset = JSON.parse(await readFile(catalogPath, "utf8")) as {
-      rolePolicy: Record<string, { override: unknown }>;
-    };
-    expect(afterReset.rolePolicy.coordenador.override).toBeNull();
+    // Resetting via team_set_override is also refused without touching catalog bytes.
+    await expect(svc.team_set_override({ role: "coordinator", modelId: null })).rejects.toThrow(/CATALOG_OVERRIDE_READONLY/);
+    expect(await readFile(catalogPath, "utf8")).toBe(updatedBytes);
   } finally {
     await rm(dir, { recursive: true, force: true });
   }
@@ -2924,6 +3069,7 @@ it("keeps uncertain status after spawn timeout for unit and coordinator, blockin
   expect(coordSpawn).toHaveBeenCalledTimes(3);
 
   // 3) Real execFile timeout through plugin RPC preserves uncertain status, while pre-send ENOENT stays retryable.
+  vi.stubEnv("BB_ROLE_CATALOG_PATH", sharedCatalogPath);
   const { bb, harness } = createFakePluginHost();
   await plugin(bb);
   try {
@@ -2969,6 +3115,7 @@ it("keeps uncertain status after spawn timeout for unit and coordinator, blockin
     expect(retriedAfterEnoent).toMatchObject({ executed: true, status: "executed", unitThreads: { report: "thread-after-enoent" } });
     expect(spawnExecCalls).toBe(3);
   } finally {
+    vi.unstubAllEnvs();
     vi.mocked(execFile).mockReset();
     await harness.lifecycle.dispose();
   }
@@ -3721,4 +3868,423 @@ it("accepts prompt files only inside server-authorized roots and denies sensitiv
   } finally {
     await rm(dir, { recursive: true, force: true });
   }
+});
+
+it("resolves default roleCatalogPath outside VITEST, returns null under VITEST, and rejects relative paths with invalid_path", async () => {
+  const expectedDefault = join(homedir(), ".agents", "locais", "fluxo", "model-catalog.json");
+  expect(resolveDefaultRoleCatalogPath({})).toBe(expectedDefault);
+  expect(resolveDefaultRoleCatalogPath({ VITEST: "true" })).toBeNull();
+  expect(resolveDefaultRoleCatalogPath({ BB_ROLE_CATALOG_PATH: "relative/model-catalog.json" }))
+    .toBe("relative/model-catalog.json");
+
+  // Production startup path (VITEST cleared, BB_ROLE_CATALOG_PATH unset) uses join(homedir(), ".agents", ...).
+  vi.stubEnv("VITEST", "");
+  const fakeHome = await mkdtemp(join(tmpdir(), "bb-harness-fake-home-"));
+  const originalHome = process.env.HOME;
+  process.env.HOME = fakeHome;
+  const originalCatalogEnv = process.env.BB_ROLE_CATALOG_PATH;
+  delete process.env.BB_ROLE_CATALOG_PATH;
+  const { bb, harness } = createFakePluginHost();
+  try {
+    await plugin(bb);
+    const doctor = await harness.runCli(["doctor", "--json"]);
+    expect(doctor.exitCode).toBe(0);
+    const parsedDoctor = JSON.parse(doctor.stdout!);
+    expect(parsedDoctor.catalog).toEqual({
+      state: "missing",
+      error: expect.any(String),
+      path: join(fakeHome, ".agents", "locais", "fluxo", "model-catalog.json"),
+    });
+    expect(parsedDoctor.purgedMappedOverrides).toBe(0);
+  } finally {
+    process.env.HOME = originalHome;
+    if (originalCatalogEnv !== undefined) process.env.BB_ROLE_CATALOG_PATH = originalCatalogEnv;
+    vi.unstubAllEnvs();
+    await harness.lifecycle.dispose();
+    await rm(fakeHome, { recursive: true, force: true });
+  }
+
+  // Relative path must never be read and fails closed with invalid_path + CATALOG_UNAVAILABLE.
+  const relSvc = rawCreateHarnessService({
+    store: createHarnessStore(memoryKv()),
+    roleCatalogPath: "relative/model-catalog.json",
+  });
+  expect((await relSvc.diagnostics()).catalog).toEqual({
+    state: "invalid_path",
+    error: expect.any(String),
+    path: "relative/model-catalog.json",
+  });
+  expect(await relSvc.team_get(null)).toMatchObject({
+    roleOverrides: {},
+    catalog: { state: "invalid_path", error: expect.any(String) },
+  });
+  expect(await relSvc.get_overview(null)).toMatchObject({
+    catalog: { state: "invalid_path", error: expect.any(String) },
+  });
+  expect(await relSvc.plan_assign({ content: plan })).toEqual({
+    ok: false,
+    error: expect.stringMatching(/CATALOG_UNAVAILABLE.*invalid_path/),
+  });
+  await expect(relSvc.dispatch_prepare({ manifest: dispatchManifest })).rejects.toThrow(/CATALOG_UNAVAILABLE.*invalid_path/);
+  await expect(relSvc.dispatch_execute({ manifest: dispatchManifest })).rejects.toThrow(/CATALOG_UNAVAILABLE.*invalid_path/);
+});
+
+it("fails closed under VITEST when unconfigured, never falls back to KV, and blocks duplicate dispatch_execute path too", async () => {
+  const kv = memoryKv();
+  await kv.set("harness:team", {
+    activeTemplateId: "balanced",
+    roleOverrides: { coordinator: "codex/gpt-6.2-sol", worker: "claude-code/claude-sonnet-5-5" },
+  });
+  const unconfigured = rawCreateHarnessService({ store: createHarnessStore(kv) });
+  expect(await unconfigured.team_get(null)).toMatchObject({
+    roleOverrides: {},
+    catalog: { state: "unconfigured", error: expect.any(String) },
+  });
+  expect(await unconfigured.get_overview(null)).toMatchObject({
+    catalog: { state: "unconfigured", error: expect.any(String) },
+  });
+  expect((await unconfigured.diagnostics())).toMatchObject({
+    catalog: { state: "unconfigured", error: expect.any(String), path: null },
+    purgedMappedOverrides: 2,
+  });
+  expect(await unconfigured.plan_assign({ content: plan })).toEqual({
+    ok: false,
+    error: expect.stringMatching(/CATALOG_UNAVAILABLE.*unconfigured/),
+  });
+  await expect(unconfigured.dispatch_prepare({ manifest: dispatchManifest }))
+    .rejects.toThrow(/CATALOG_UNAVAILABLE.*unconfigured/);
+  await expect(unconfigured.dispatch_execute({ manifest: dispatchManifest }))
+    .rejects.toThrow(/CATALOG_UNAVAILABLE.*unconfigured/);
+
+  // Duplicate dispatch_execute path (server.ts:2697-2703) must also fail closed when catalog breaks before replay.
+  await withTempCatalog(buildRoleCatalogDocument(), async (catalogPath) => {
+    const dupKv = memoryKv();
+    const spawnThread = vi.fn(async () => JSON.stringify({ id: "thread-dup-live" }));
+    const manifest = { ...dispatchManifest, units: dispatchManifest.units.slice(0, 1) };
+    const svc = rawCreateHarnessService({
+      store: createHarnessStore(dupKv),
+      spawnThread,
+      roleCatalogPath: catalogPath,
+      isThreadAlive: async (id) => id === "thread-dup-live",
+    });
+    const first = await svc.dispatch_execute({ manifest });
+    expect(first).toMatchObject({ executed: true, status: "executed", unitThreads: { report: "thread-dup-live" } });
+    expect(spawnThread).toHaveBeenCalledTimes(1);
+
+    // Corrupt catalog on disk before duplicate replay.
+    await writeFile(catalogPath, "{invalid-json", "utf8");
+    await expect(svc.dispatch_execute({ manifest })).rejects.toThrow(/CATALOG_UNAVAILABLE.*invalid_json/);
+    expect(spawnThread).toHaveBeenCalledTimes(1);
+
+    // Unconfigured service reading the same KV must also refuse duplicate replay.
+    const unconfReplay = rawCreateHarnessService({
+      store: createHarnessStore(dupKv),
+      spawnThread,
+      roleCatalogPath: null,
+      isThreadAlive: async (id) => id === "thread-dup-live",
+    });
+    await expect(unconfReplay.dispatch_execute({ manifest })).rejects.toThrow(/CATALOG_UNAVAILABLE.*unconfigured/);
+    expect(spawnThread).toHaveBeenCalledTimes(1);
+  });
+});
+
+it("enforces strict C3-2 catalog validation parity across missing, unreadable, invalid JSON, policy, missing role and provenance cases", async () => {
+  const dir = await mkdtemp(join(tmpdir(), "bb-harness-c32-parity-"));
+  try {
+    const makeSvc = (catalogPath: string) => rawCreateHarnessService({
+      store: createHarnessStore(memoryKv()),
+      roleCatalogPath: catalogPath,
+    });
+    const expectUnavailable = async (catalogPath: string, expectedState: string) => {
+      const svc = makeSvc(catalogPath);
+      expect((await svc.diagnostics()).catalog).toMatchObject({ state: expectedState, path: catalogPath });
+      expect(await svc.team_get(null)).toMatchObject({ roleOverrides: {}, catalog: { state: expectedState } });
+      expect(await svc.get_overview(null)).toMatchObject({ catalog: { state: expectedState } });
+      expect(await svc.plan_assign({ content: plan })).toEqual({
+        ok: false,
+        error: expect.stringContaining(`CATALOG_UNAVAILABLE: ${expectedState}`),
+      });
+      await expect(svc.dispatch_prepare({ manifest: dispatchManifest }))
+        .rejects.toThrow(new RegExp(`CATALOG_UNAVAILABLE: ${expectedState.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")}`));
+      await expect(svc.dispatch_execute({ manifest: dispatchManifest }))
+        .rejects.toThrow(new RegExp(`CATALOG_UNAVAILABLE: ${expectedState.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")}`));
+    };
+
+    // 3) Missing file -> missing; directory path -> unreadable; broken JSON -> invalid_json.
+    await expectUnavailable(join(dir, "does-not-exist.json"), "missing");
+    await expectUnavailable(dir, "unreadable");
+    const brokenJsonPath = join(dir, "broken.json");
+    await writeFile(brokenJsonPath, "{not json", "utf8");
+    await expectUnavailable(brokenJsonPath, "invalid_json");
+
+    // 4) Catalog without rolePolicy, wrong version, or without models -> invalid_policy.
+    const noPolicyPath = join(dir, "no-policy.json");
+    await writeFile(noPolicyPath, JSON.stringify({ models: [] }), "utf8");
+    await expectUnavailable(noPolicyPath, "invalid_policy");
+
+    const badVersionPath = join(dir, "bad-version.json");
+    const badVersionDoc = buildRoleCatalogDocument();
+    (badVersionDoc.rolePolicy as { version: number }).version = 2;
+    await writeFile(badVersionPath, JSON.stringify(badVersionDoc), "utf8");
+    await expectUnavailable(badVersionPath, "invalid_policy");
+
+    const noModelsPath = join(dir, "no-models.json");
+    const { models: _omitted, ...withoutModels } = buildRoleCatalogDocument();
+    await writeFile(noModelsPath, JSON.stringify(withoutModels), "utf8");
+    await expectUnavailable(noModelsPath, "invalid_policy");
+
+    // 5) Direct owner override without task AND with task: null -> accepted (ok); valid task + allowed model -> ok.
+    for (const directOverride of [
+      { modelo: "acp-opencode-zai/zai-coding-plan/glm-5.4", origem: "dono", desde: "2026-12-08" },
+      { modelo: "acp-opencode-zai/zai-coding-plan/glm-5.4", origem: "dono", desde: "2026-12-08", task: null },
+      { modelo: "acp-opencode-zai/zai-coding-plan/glm-5.4", origem: "dono", desde: "2026-12-08", task: "EX-250" },
+      { modelo: "acp-opencode-zai/zai-coding-plan/glm-5.4", origem: "dono", desde: "2026-12-08", task: "H3D-42" },
+    ]) {
+      const okPath = join(dir, "ok.json");
+      await writeFile(okPath, JSON.stringify(buildRoleCatalogDocument({
+        coordenador: directOverride,
+        integrador: { modelo: "codex/gpt-6.2-astra", origem: "dono", desde: "2026-12-08", task: null },
+        peixe: { modelo: "codex/gpt-6.2-sol", origem: "dono", desde: "2026-12-08", task: "EX-250" },
+        revisor: { modelo: "codex/gpt-6.2-astra", origem: "dono", desde: "2026-12-08", task: "H3D-42" },
+      })), "utf8");
+      const svc = makeSvc(okPath);
+      expect(await svc.team_get(null)).toMatchObject({
+        catalog: { state: "ok", error: null },
+        roleOverrides: {
+          coordinator: "acp-opencode-zai/zai-coding-plan/glm-5.4",
+          integrator: "codex/gpt-6.2-astra",
+          worker: "codex/gpt-6.2-sol",
+          reviewer: "codex/gpt-6.2-astra",
+        },
+      });
+      expect(await svc.plan_assign({ content: plan })).toMatchObject({ ok: true });
+    }
+
+    // 6) Provenance and eligibility violations -> invalid_override_provenance + CATALOG_UNAVAILABLE.
+    const invalidCases: Array<[string, Parameters<typeof buildRoleCatalogDocument>[0]]> = [
+      ["iso-timestamp-desde", { coordenador: { modelo: "acp-opencode-zai/zai-coding-plan/glm-5.4", origem: "dono", desde: "2026-12-08T00:00:00Z", task: null } }],
+      ["invalid-calendar-date", { coordenador: { modelo: "acp-opencode-zai/zai-coding-plan/glm-5.4", origem: "dono", desde: "2026-02-30", task: null } }],
+      ["invalid-task-key", { coordenador: { modelo: "acp-opencode-zai/zai-coding-plan/glm-5.4", origem: "dono", desde: "2026-12-08", task: "abc" } }],
+      ["invalid-origem-auto", { coordenador: { modelo: "acp-opencode-zai/zai-coding-plan/glm-5.4", origem: "auto", desde: "2026-12-08", task: "EX-250" } }],
+      ["missing-provenance", { coordenador: { modelo: "acp-opencode-zai/zai-coding-plan/glm-5.4" } }],
+      ["peixe-planner-only", { peixe: { modelo: "codex/gpt-6.2-astra", origem: "dono", desde: "2026-12-08", task: null } }],
+      ["integrador-no-capability", { integrador: { modelo: "sample/planner-only", origem: "dono", desde: "2026-12-08", task: null } }],
+      ["task-model-outside-permitidos", { coordenador: { modelo: "codex/gpt-6.2-sol", origem: "dono", desde: "2026-12-08", task: "EX-250" } }],
+      ["task-model-outside-executores-ref", { peixe: { modelo: "codex/gpt-6.2-astra", origem: "dono", desde: "2026-12-08", task: "EX-250" } }],
+      ["task-model-missing-from-models", { coordenador: { modelo: "unknown/model-x", origem: "dono", desde: "2026-12-08", task: "EX-250" } }],
+    ];
+    for (const [name, overridePatch] of invalidCases) {
+      const badPath = join(dir, `bad-${name}.json`);
+      await writeFile(badPath, JSON.stringify(buildRoleCatalogDocument(overridePatch)), "utf8");
+      await expectUnavailable(badPath, "invalid_override_provenance");
+    }
+
+    // 7) Omitted mapped role -> role_missing:<papel> + CATALOG_UNAVAILABLE.
+    for (const missingPapel of ["revisor", "peixe", "arbitro"] as const) {
+      const missingRoleDoc = buildRoleCatalogDocument();
+      delete (missingRoleDoc.rolePolicy as Record<string, unknown>)[missingPapel];
+      const missingRolePath = join(dir, `missing-${missingPapel}.json`);
+      await writeFile(missingRolePath, JSON.stringify(missingRoleDoc), "utf8");
+      await expectUnavailable(missingRolePath, `role_missing:${missingPapel}`);
+    }
+
+    // 8) Direct owner override parity with harness: surrounding whitespace with "/" is accepted (valid in harness).
+    for (const directWsOverride of [
+      { modelo: " demo/model ", origem: "dono", desde: "2026-12-08" },
+      { modelo: " demo/model ", origem: "dono", desde: "2026-12-08", task: null },
+    ]) {
+      const wsPath = join(dir, "direct-owner-whitespace.json");
+      await writeFile(wsPath, JSON.stringify(buildRoleCatalogDocument({ coordenador: directWsOverride })), "utf8");
+      const wsSvc = makeSvc(wsPath);
+      expect(await wsSvc.team_get(null)).toMatchObject({
+        catalog: { state: "ok", error: null },
+        roleOverrides: { coordinator: " demo/model " },
+      });
+      expect(await wsSvc.plan_assign({ content: plan })).toMatchObject({ ok: true });
+      await expect(wsSvc.dispatch_prepare({ manifest: dispatchManifest })).resolves.toMatchObject({ ready: true });
+    }
+    for (const [name, badModel] of [
+      ["direct-owner-blank", "   "],
+      ["direct-owner-no-slash", "demo-model"],
+    ] as const) {
+      const badDirectPath = join(dir, `${name}.json`);
+      await writeFile(badDirectPath, JSON.stringify(buildRoleCatalogDocument({
+        coordenador: { modelo: badModel, origem: "dono", desde: "2026-12-08" },
+      })), "utf8");
+      await expectUnavailable(badDirectPath, "invalid_override_provenance");
+    }
+
+    // 9) Full rolePolicy & model configuration validation even when override is null (harness parity).
+    const invalidPolicyMutations: Array<[string, (doc: ReturnType<typeof buildRoleCatalogDocument>) => void]> = [
+      ["empty-permitidos-null-override", (doc) => {
+        doc.rolePolicy.coordenador.override = null;
+        doc.rolePolicy.coordenador.permitidos = [];
+      }],
+      ["missing-permitidos", (doc) => {
+        delete (doc.rolePolicy.coordenador as Record<string, unknown>).permitidos;
+      }],
+      ["invalid-permitidos-ref", (doc) => {
+        (doc.rolePolicy.revisor as Record<string, unknown>).permitidos = "@unknownRef";
+      }],
+      ["permitidos-model-outside-catalog", (doc) => {
+        doc.rolePolicy.coordenador.permitidos = ["unknown/model-x"];
+      }],
+      ["missing-template", (doc) => {
+        delete (doc.rolePolicy.coordenador as Record<string, unknown>).template;
+      }],
+      ["template-outside-permitidos", (doc) => {
+        doc.rolePolicy.coordenador.template = "codex/gpt-6.2-sol";
+      }],
+      ["missing-suplentes", (doc) => {
+        delete (doc.rolePolicy.coordenador as Record<string, unknown>).suplentes;
+      }],
+      ["duplicate-suplente", (doc) => {
+        doc.rolePolicy.coordenador.suplentes = [
+          "acp-opencode-zai/zai-coding-plan/glm-5.4",
+          "acp-opencode-zai/zai-coding-plan/glm-5.4",
+        ];
+      }],
+      ["suplente-outside-permitidos", (doc) => {
+        doc.rolePolicy.coordenador.suplentes = ["codex/gpt-6.2-sol"];
+      }],
+      ["invalid-raciocinio", (doc) => {
+        doc.rolePolicy.coordenador.raciocinio = "turbo";
+      }],
+      ["missing-decisor-prompt", (doc) => {
+        delete (doc.rolePolicy.triador as Record<string, unknown>).prompt;
+      }],
+      ["invalid-prompt-traversal", (doc) => {
+        doc.rolePolicy.arbitro.prompt = "locais/fluxo/prompts/../secret.md";
+      }],
+      ["unknown-role-policy-key", (doc) => {
+        (doc.rolePolicy as Record<string, unknown>).desconhecido = {
+          template: null, suplentes: [], permitidos: "@executoresDoGrau", raciocinio: "@perfil", override: null,
+        };
+      }],
+      ["claude-model-wrong-lab", (doc) => {
+        (doc.models[0] as Record<string, unknown>).lab = "openai";
+      }],
+      ["invalid-classification-status", (doc) => {
+        (doc.models[0] as Record<string, unknown>).classificationStatus = "unknown";
+      }],
+      ["optin-papeis-without-optin-only", (doc) => {
+        (doc.models[0] as Record<string, unknown>).optInPapeis = ["coordenador"];
+      }],
+      ["optin-dispensado-outside-optin-papeis", (doc) => {
+        (doc.models[0] as Record<string, unknown>).optInOnly = true;
+        (doc.models[0] as Record<string, unknown>).optInPapeis = ["coordenador"];
+        (doc.models[0] as Record<string, unknown>).optInDispensadoPapeis = ["peixe"];
+      }],
+      ["invalid-efficiency-domains", (doc) => {
+        (doc.models[0] as Record<string, unknown>).efficiency = { domains: [" "] };
+      }],
+    ];
+    for (const [name, mutate] of invalidPolicyMutations) {
+      const doc = buildRoleCatalogDocument();
+      mutate(doc);
+      const badPolicyPath = join(dir, `bad-policy-${name}.json`);
+      await writeFile(badPolicyPath, JSON.stringify(doc), "utf8");
+      await expectUnavailable(badPolicyPath, "invalid_policy");
+    }
+
+    // 10) Non-object model entries parity with validateClassificationCatalog:
+    //     non-null primitives (e.g. "demo/model") and arrays are ignored without invalidating the catalog;
+    //     null entries fail with invalid_policy + CATALOG_UNAVAILABLE.
+    const primitiveEntryDoc = buildRoleCatalogDocument({
+      coordenador: {
+        modelo: "acp-opencode-zai/zai-coding-plan/glm-5.4",
+        origem: "dono",
+        desde: "2026-12-08",
+        task: "EX-286",
+      },
+    });
+    (primitiveEntryDoc.models as unknown[]).push("demo/model", "", 0, 42, false, true, ["nested"]);
+    const primitiveEntryPath = join(dir, "models-primitive-entries.json");
+    await writeFile(primitiveEntryPath, JSON.stringify(primitiveEntryDoc), "utf8");
+    const primitiveEntrySvc = makeSvc(primitiveEntryPath);
+    expect(await primitiveEntrySvc.team_get(null)).toMatchObject({
+      catalog: { state: "ok", error: null },
+      roleOverrides: { coordinator: "acp-opencode-zai/zai-coding-plan/glm-5.4" },
+    });
+    expect(await primitiveEntrySvc.plan_assign({ content: plan })).toMatchObject({ ok: true });
+    await expect(primitiveEntrySvc.dispatch_prepare({ manifest: dispatchManifest })).resolves.toMatchObject({ ready: true });
+
+    const nullEntryDoc = buildRoleCatalogDocument();
+    (nullEntryDoc.models as unknown[]).push(null);
+    const nullEntryPath = join(dir, "models-null-entry.json");
+    await writeFile(nullEntryPath, JSON.stringify(nullEntryDoc), "utf8");
+    await expectUnavailable(nullEntryPath, "invalid_policy");
+  } finally {
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
+it("purges legacy mapped role overrides from KV idempotently on startup and reflects external catalog edits without restart", async () => {
+  await withTempCatalog(buildRoleCatalogDocument(), async (catalogPath) => {
+    const kv = memoryKv();
+    await kv.set("harness:team", {
+      activeTemplateId: "balanced",
+      roleOverrides: { coordinator: "acp-opencode-zai/zai-coding-plan/glm-5.4" },
+    });
+    const svc = rawCreateHarnessService({
+      store: createHarnessStore(kv),
+      roleCatalogPath: catalogPath,
+    });
+
+    // Startup purge removes legacy coordinator override, is idempotent, and reports count in diagnostics().
+    expect(await svc.purgeMappedRoleOverrides()).toBe(1);
+    expect(await svc.purgeMappedRoleOverrides()).toBe(0);
+    expect(await kv.get("harness:team")).toEqual({ activeTemplateId: "balanced", roleOverrides: {} });
+    expect(await svc.diagnostics()).toMatchObject({
+      purgedMappedOverrides: 1,
+      catalog: { state: "ok", error: null, path: catalogPath },
+    });
+    expect(await svc.team_get(null)).toMatchObject({
+      roleOverrides: {},
+      catalog: { state: "ok", error: null },
+    });
+
+    // External catalog edit without service restart is reflected immediately on the next call.
+    const withOverride = buildRoleCatalogDocument({
+      coordenador: { modelo: "acp-opencode-zai/zai-coding-plan/glm-5.4", origem: "dono", desde: "2026-12-08" },
+    });
+    const bytesWithOverride = JSON.stringify(withOverride, null, 2) + "\n";
+    await writeFile(catalogPath, bytesWithOverride, "utf8");
+    expect(await svc.team_get(null)).toMatchObject({
+      roleOverrides: { coordinator: "acp-opencode-zai/zai-coding-plan/glm-5.4" },
+      catalog: { state: "ok", error: null },
+    });
+
+    // team_apply_template({ clearOverrides: true }) leaves catalog bytes intact and reports pendingCatalogOverrides.
+    const applied = await svc.team_apply_template({ templateId: "quality", clearOverrides: true });
+    expect(applied).toMatchObject({
+      activeTemplateId: "quality",
+      roleOverrides: { coordinator: "acp-opencode-zai/zai-coding-plan/glm-5.4" },
+      pendingCatalogOverrides: [{ role: "coordinator", modelId: "acp-opencode-zai/zai-coding-plan/glm-5.4" }],
+      catalog: { state: "ok", error: null },
+    });
+    expect(rpcContract.team_apply_template.output.safeParse(applied).success).toBe(true);
+    expect(await readFile(catalogPath, "utf8")).toBe(bytesWithOverride);
+
+    // Also verify plugin(bb) executes the startup purge automatically on initialization.
+    vi.stubEnv("BB_ROLE_CATALOG_PATH", catalogPath);
+    const { bb, harness } = createFakePluginHost();
+    await bb.storage.kv.set("harness:team", {
+      activeTemplateId: "economy",
+      roleOverrides: { coordinator: "codex/gpt-6.2-sol", worker: "claude-code/claude-sonnet-5-5" },
+    });
+    try {
+      await plugin(bb);
+      expect(await bb.storage.kv.get("harness:team")).toEqual({ activeTemplateId: "economy", roleOverrides: {} });
+      const doctor = await harness.runCli(["doctor", "--json"]);
+      expect(doctor.exitCode).toBe(0);
+      expect(JSON.parse(doctor.stdout!)).toMatchObject({
+        purgedMappedOverrides: 2,
+        catalog: { state: "ok", error: null, path: catalogPath },
+      });
+    } finally {
+      vi.unstubAllEnvs();
+      await harness.lifecycle.dispose();
+    }
+  });
 });
