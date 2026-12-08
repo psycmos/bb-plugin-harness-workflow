@@ -4606,3 +4606,21 @@ it("keeps an invalid stored cascade invalid through storage, RPC and CLI instead
   expect(reset.cascadeSource).toBe("seed");
   expect(await service.team_get(null)).toMatchObject({ cascadeSource: "seed" });
 });
+
+it("treats an explicit null or non-cascade stored value as invalid, preserved until reset", async () => {
+  for (const raw of [null, "oops", 7, []]) {
+    const { kv, run, service } = cliFixture([]);
+    await kv.set("harness:team", { activeTemplateId: "balanced", cascadeRevision: 1, cascades: raw });
+    expect(JSON.parse((await run(["templates"], true)).stdout!)).toMatchObject({ cascadeSource: "invalid", cascades: null });
+    await service.team_set_execution_policy({ intakeBatchSize: 5 });
+    await service.team_apply_template({ templateId: "economy" });
+    expect(await service.team_get(null)).toMatchObject({ cascadeSource: "invalid", cascades: null });
+    expect(await kv.get("harness:team")).toHaveProperty("cascades", raw);
+    expect((await service.team_reset_cascades(null)).cascadeSource).toBe("seed");
+    expect(await kv.get("harness:team")).not.toHaveProperty("cascades");
+  }
+  // Only a missing property means "no stored cascades".
+  const { kv, service } = cliFixture([]);
+  await kv.set("harness:team", { activeTemplateId: "balanced" });
+  expect(await service.team_get(null)).toMatchObject({ cascadeSource: "seed" });
+});

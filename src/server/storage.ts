@@ -70,7 +70,8 @@ export const teamSchema = teamSelectionSchema.extend({
   });
 
 function cascadesState(raw: unknown): { cascades?: z.infer<typeof cascadesSchema>; cascadesInvalid?: unknown } {
-  if (raw === undefined || raw === null) return {};
+  // Only a missing property means "no stored cascades"; null or any non-cascade value is invalid.
+  if (raw === undefined) return {};
   const parsed = cascadesSchema.safeParse(raw);
   return parsed.success ? { cascades: parsed.data } : { cascadesInvalid: raw };
 }
