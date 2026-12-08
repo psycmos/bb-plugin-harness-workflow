@@ -185,6 +185,11 @@ function createBackend(options: {
   const crewItems = options.crewItems ?? [];
   const attentionSummary = () => summarizeAttention(attentionItems, crewItems);
   let activeTemplateId = templates[0].id;
+  const defaultExecutionPolicy = {
+    dualReview: false, dualReviewOnRework: false, maxSlots: 10, batchMinTasks: 4,
+    batchMaxTasks: 6, batchMaxWaitMinutes: 6, maxReworkAttempts: 2,
+  };
+  let executionPolicy = { ...defaultExecutionPolicy };
   let records = [triageRequest("Read the README and summarize it")];
   const integrated = options.integrated === true;
   const poolSource = options.poolSource ?? (integrated ? "account-pool-balanced" : "standalone");
@@ -260,7 +265,13 @@ function createBackend(options: {
       locale = input.locale;
       return { locale };
     }),
-    team_get: vi.fn((): TeamResult => ({ ...teamView(), models, templates, roleGuide })),
+    team_get: vi.fn((): TeamResult & { executionPolicy: typeof executionPolicy } => (
+      { ...teamView(), executionPolicy, models, templates, roleGuide }
+    )),
+    team_set_execution_policy: vi.fn((input: Partial<typeof executionPolicy> | { reset: true }) => {
+      executionPolicy = "reset" in input ? { ...defaultExecutionPolicy } : { ...executionPolicy, ...input };
+      return { executionPolicy };
+    }),
     team_apply_template: vi.fn((input: { templateId: string; clearOverrides?: boolean }) => {
       activeTemplateId = input.templateId;
       if (input.clearOverrides === true) overrides = {};
@@ -546,6 +557,29 @@ describe("Harness Workflow navPanel", () => {
 });
 
 describe("Team & Templates", () => {
+  it("toggles dual T3 review from its off default and labels it in both languages", async () => {
+    const backend = createBackend();
+    const view = await mount(backend);
+    openTab(view, "team");
+    const english = await view.findByRole<HTMLInputElement>("switch", { name: "Dual T3 review (2 cross-lab reviewers)" });
+    expect(english.checked).toBe(false);
+    fireEvent.click(english);
+    await waitFor(() => expect(english.checked).toBe(true));
+    fireEvent.change(view.getByRole("spinbutton", { name: "Maximum slots" }), { target: { value: "16" } });
+    expect(backend.calls.filter(({ method }) => method === "team_set_execution_policy")).toHaveLength(0);
+    fireEvent.click(view.getByRole("button", { name: "Save" }));
+    await waitFor(() => expect(backend.calls.filter(({ method }) => method === "team_set_execution_policy").at(-1)?.input)
+      .toMatchObject({ dualReview: true, maxSlots: 16 }));
+
+    fireEvent.click(view.getByTestId("locale-pt"));
+    const portuguese = await view.findByRole<HTMLInputElement>("switch", { name: "Revisão dupla em T3 (2 revisores cross-lab)" });
+    expect(portuguese.checked).toBe(true);
+    fireEvent.click(view.getByRole("button", { name: "Repor omissões" }));
+    await waitFor(() => expect(portuguese.checked).toBe(false));
+    expect(backend.calls.filter(({ method }) => method === "team_set_execution_policy").at(-1)?.input)
+      .toEqual({ reset: true });
+  });
+
   it("applies a template and shows it as active", async () => {
     const backend = createBackend();
     const view = await mount(backend);

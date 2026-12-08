@@ -7,6 +7,7 @@ import { parse } from "yaml";
 import { z } from "zod";
 import { AttentionKindSchema, AttentionSeveritySchema, type AttentionItem, type AttentionOption } from "../attention";
 import { normalizeExcludedProviders, profileIdSchema } from "../engine";
+import { executionPolicyFields } from "../engine/model-catalog";
 import { ReceiptUnitReviewSchema } from "../auditor";
 import { DispatchManifestSchema } from "../dispatch/types";
 import { NativeHarvestStatusSchema } from "../server/storage";
@@ -20,6 +21,7 @@ export const MAX_PLAN_SIZE = 256_000;
 export interface HarnessCliDeps {
   service: Pick<Service,
     "get_overview" | "decisor_triage" | "plan_validate" | "plan_assign" | "team_get" |
+    "team_set_dual_review" | "team_set_execution_policy" |
     "guard_get" | "guard_update_config" | "checkGuard" | "diagnostics" |
     "attention_list" | "attention_add" | "attention_resolve" | "attention_clear_resolved" |
     "watchdog_get" | "watchdog_update_config" | "watchdog_check" |
@@ -51,6 +53,9 @@ const commands = [
   { name: "compliance archive", summary: "Archive all threads recorded on a dispatch receipt", usage: "bb harness compliance archive <receiptId> [--json]" },
   { name: "compliance close", summary: "Archive the threads of a receipt that has no pending blind reviews", usage: "bb harness compliance close <receiptId> [--no-archive] [--json]" },
   { name: "templates", summary: "List team templates and overrides", usage: "bb harness templates [--json]" },
+  { name: "templates dual-review", summary: "Enable or disable dual T3 review", usage: "bb harness templates dual-review <on|off> [--json]" },
+  { name: "templates set", summary: "Set an execution policy field", usage: "bb harness templates set <field> <true|false|integer> [--json]" },
+  { name: "templates reset", summary: "Restore the execution policy defaults", usage: "bb harness templates reset [--json]" },
   { name: "guard status", summary: "Show guard mode, packs and audit totals", usage: "bb harness guard status [--json]" },
   { name: "guard mode", summary: "Set guard mode", usage: "bb harness guard mode <advisory|enforce> [--confirm] [--json]" },
   { name: "guard check", summary: "Evaluate and audit a command without executing it", usage: 'bb harness guard check "<command>" [--json]' },
@@ -267,6 +272,7 @@ export async function runHarnessCli(
     const [command, ...args] = positionals;
     if (values.help || command === undefined || command === "help") return reply({ help }, help);
     const group = ["plan", "guard", "skills", "attention", "watchdog", "compliance"].includes(command)
+      || (command === "templates" && args.length > 0)
       || (command === "dispatch" && args[0] === "harvest");
     const verb = group ? `${command} ${args.shift() ?? ""}` : command;
     const spec = commands.find(({ name }) => name === verb);
@@ -274,8 +280,8 @@ export async function runHarnessCli(
     for (const flag of Object.keys(values)) {
       if (!new Set(spec.usage.match(/--[a-z-]+/g)).has(`--${flag}`)) return fail(`Unexpected option --${flag}. Usage: ${spec.usage}`);
     }
-    const takesArgument = ["triage", "plan validate", "plan assign", "guard mode", "guard check", "attention resolve", "dispatch", "compliance review", "compliance archive", "compliance close"].includes(verb);
-    if (args.length !== Number(takesArgument)) return fail(`Usage: ${spec.usage}`);
+    const takesArgument = ["triage", "plan validate", "plan assign", "guard mode", "guard check", "attention resolve", "dispatch", "compliance review", "compliance archive", "compliance close", "templates dual-review"].includes(verb);
+    if (args.length !== (verb === "templates set" ? 2 : Number(takesArgument))) return fail(`Usage: ${spec.usage}`);
 
     const exclusions = values["exclude-provider"]?.flatMap((entry) => entry.split(","));
     const context = () => ({
@@ -475,12 +481,31 @@ export async function runHarnessCli(
         ].join("\n"));
       }
       case "templates": {
-        const { activeTemplateId, roleOverrides, templates } = await service.team_get(null);
-        return reply({ activeTemplateId, roleOverrides, templates }, [
+        const { activeTemplateId, roleOverrides, templates, dualReview, executionPolicy } = await service.team_get(null);
+        return reply({ activeTemplateId, roleOverrides, templates, dualReview, executionPolicy }, [
           `Active template: ${activeTemplateId}`,
           ...templates.map(({ id }) => `  ${id}`),
           `Overrides: ${Object.entries(roleOverrides).map(([role, model]) => `${role}=${model}`).join(", ") || "none"}`,
+          ...Object.entries(executionPolicy).map(([field, value]) => `  ${field}: ${value}`),
         ].join("\n"));
+      }
+      case "templates dual-review": {
+        const setting = z.enum(["on", "off"]).parse(args[0]);
+        const result = await service.team_set_dual_review({ dualReview: setting === "on" });
+        return reply(result, `Dual T3 review: ${setting}`);
+      }
+      case "templates set": {
+        const field = executionPolicyFields.keyof().parse(args[0]);
+        const raw = args[1];
+        const value = field === "dualReview" || field === "dualReviewOnRework"
+          ? z.enum(["true", "false"]).parse(raw) === "true"
+          : Number(z.string().regex(/^[0-9]+$/, `${field} must be an integer`).parse(raw));
+        const result = await service.team_set_execution_policy({ [field]: value });
+        return reply(result, `${field}: ${result.executionPolicy[field]}`);
+      }
+      case "templates reset": {
+        const result = await service.team_set_execution_policy({ reset: true });
+        return reply(result, "Execution policy defaults restored.");
       }
       case "guard status": {
         const { config, packs, summary } = await service.guard_get(null);

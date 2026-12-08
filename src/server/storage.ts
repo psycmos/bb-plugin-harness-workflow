@@ -1,6 +1,7 @@
 import { z } from "zod";
 import { AttentionItemSchema, HISTORY_LIMIT, SafeThreadIdSchema, sanitizeAttentionItem, type AttentionItem } from "../attention";
 import { DEFAULT_TEAM_TEMPLATES, localeSchema, roleIdSchema, triageRecordSchema } from "../engine";
+import { DEFAULT_EXECUTION_POLICY, executionPolicyFields, executionPolicySchema } from "../engine/model-catalog";
 import {
   DEFAULT_GUARD_CONFIG, GuardAuditEventSchema, GuardConfigSchema,
   GuardRulePackIdSchema, sanitizeCommandPreview,
@@ -33,13 +34,31 @@ const storedOverridesSchema = z.unknown().transform((input) => {
   }
   return overrides;
 });
-export const teamSchema = z.object({
+const teamSelectionSchema = z.object({
   activeTemplateId: z.string().refine((id) => DEFAULT_TEAM_TEMPLATES.some((template) => template.id === id))
     .default("balanced").catch("balanced"),
   roleOverrides: storedOverridesSchema.default(() => ({})),
-}).catch(() => ({ activeTemplateId: "balanced", roleOverrides: {} }));
+});
+const persistedTeamSchema = teamSelectionSchema.extend({ executionPolicy: executionPolicySchema });
 
-export type HarnessTeam = z.infer<typeof teamSchema>;
+export const teamSchema = teamSelectionSchema.extend({
+  dualReview: z.boolean().optional().catch(undefined),
+  executionPolicy: executionPolicyFields.partial().catch({}).default({}),
+}).catch(() => ({ activeTemplateId: "balanced", roleOverrides: {}, executionPolicy: {} }))
+  .transform(({ dualReview, executionPolicy, ...team }) => {
+    const policy = { ...DEFAULT_EXECUTION_POLICY, dualReview: dualReview ?? DEFAULT_EXECUTION_POLICY.dualReview, ...executionPolicy };
+    const validated = executionPolicySchema.safeParse(policy);
+    return {
+      ...team,
+      executionPolicy: validated.data ?? {
+        ...policy,
+        batchMinTasks: DEFAULT_EXECUTION_POLICY.batchMinTasks,
+        batchMaxTasks: DEFAULT_EXECUTION_POLICY.batchMaxTasks,
+      },
+    };
+  });
+
+export type HarnessTeam = z.infer<typeof persistedTeamSchema>;
 
 const guardConfigSchema = GuardConfigSchema.extend({
   enabledPacks: z.partialRecord(GuardRulePackIdSchema, z.boolean()).default({})
@@ -326,7 +345,7 @@ export function createHarnessStore(kv: KvLike, onChanged?: (topic: string) => vo
       return teamSchema.parse(await kv.get("harness:team"));
     },
     setTeam(team: HarnessTeam) {
-      return write("harness:team", "team", teamSchema.parse(team));
+      return write("harness:team", "team", persistedTeamSchema.parse(team));
     },
     async getGuardConfig() {
       return guardConfigSchema.parse(await kv.get("harness:guard:config"));
