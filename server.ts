@@ -30,6 +30,7 @@ import {
   taskAssignmentSchema, tierSchema, validationResultSchema, waveAssignmentResultSchema,
 } from "./src/engine";
 import { DEFAULT_EXECUTION_POLICY, executionPolicyFields, executionPolicySchema } from "./src/engine/model-catalog";
+import { cascadeEntrySchema, cascadesSchema, effectiveCascades, MAX_CASCADE_ENTRIES, seedCascades } from "./src/engine/cascade";
 import {
   appendAuditEvent, evaluateCommand, GuardAuditEventSchema, GuardConfigSchema, GuardModeSchema,
   GuardRulePackIdSchema, GuardSeveritySchema, GUARD_RULE_PACKS, summarizeGuardEvents,
@@ -127,6 +128,18 @@ const teamStateSchema = z.object({
   catalog: catalogStatusSchema.optional(),
   pendingCatalogOverrides: z.array(pendingCatalogOverrideSchema).optional(),
 });
+const cascadeViewEntrySchema = cascadeEntrySchema.extend({ unknown: z.literal(true).optional() }).loose();
+const cascadeViewSchema = z.object({
+  workerCascade: z.array(cascadeViewEntrySchema),
+  reserveCascade: z.array(cascadeViewEntrySchema),
+  reviewerCascade: z.array(cascadeViewEntrySchema),
+});
+const cascadeStateFields = {
+  cascades: cascadeViewSchema.nullable(),
+  cascadeVersion: z.literal(1),
+  cascadeRevision: z.number().int().min(0),
+  cascadeSource: z.enum(["stored", "seed", "invalid"]),
+};
 const assignmentInput = z.object({
   content: z.string().min(1).max(MAX_PLAN_SIZE),
   wave: z.number().int().positive().optional(),
@@ -260,6 +273,8 @@ export const rpcContract = defineRpcContract({
   team_get: {
     input: z.null(),
     output: teamStateSchema.extend({
+      ...cascadeStateFields,
+      triager: z.string(),
       models: z.array(catalogModelSchema),
       templates: z.array(schedulingTemplateSchema),
       roleGuide: z.array(roleGuideEntrySchema),
@@ -280,6 +295,18 @@ export const rpcContract = defineRpcContract({
   team_set_execution_policy: {
     input: z.union([executionPolicyFields.partial(), z.strictObject({ reset: z.literal(true) })]),
     output: z.object({ executionPolicy: executionPolicySchema }),
+  },
+  team_set_cascade: {
+    input: z.strictObject({
+      list: z.enum(["workerCascade", "reserveCascade", "reviewerCascade"]),
+      entries: z.array(cascadeEntrySchema).max(MAX_CASCADE_ENTRIES),
+      expectedRevision: z.int().min(0).optional(),
+    }),
+    output: z.object({ cascades: cascadesSchema, cascadeRevision: z.number().int().min(0), cascadeSource: z.enum(["stored", "seed"]) }),
+  },
+  team_reset_cascades: {
+    input: z.null(),
+    output: z.object({ cascades: cascadesSchema, cascadeRevision: z.number().int().min(0), cascadeSource: z.enum(["stored", "seed"]) }),
   },
   decisor_triage: {
     input: z.object({ request: z.string().trim().min(1).max(4000) }),
@@ -1658,6 +1685,42 @@ export function createHarnessService({
     });
   }
 
+  function cascadeContext(team: HarnessTeam, catalog: typeof DEFAULT_MODELS, liveCodingModels: typeof DEFAULT_MODELS) {
+    const templates = resolveTeamTemplates(catalog, liveCodingModels);
+    const template = templates.find(({ id }) => id === team.activeTemplateId) ?? templates[0];
+    const { scheduling } = withSchedulingPolicy(template);
+    return { template, scheduling };
+  }
+
+  function setCascade(input: z.infer<typeof rpcContract.team_set_cascade.input>) {
+    return mutate(async () => {
+      const { catalog, liveCodingModels } = await runtime();
+      const known = new Set(catalog.map(({ id }) => id));
+      for (const { modelId } of input.entries) if (!known.has(modelId)) throw new Error(`Unknown model: ${modelId}`);
+      const team = await store.getTeam();
+      if (input.expectedRevision !== undefined && input.expectedRevision !== team.cascadeRevision) {
+        throw new Error("Cascade revision changed");
+      }
+      if (team.cascadesInvalid !== undefined) throw new Error("Stored cascades are invalid; reset them first");
+      const { template, scheduling } = cascadeContext(team, catalog, liveCodingModels);
+      const base = team.cascades ?? seedCascades(template, catalog, scheduling);
+      const cascades = cascadesSchema.parse({ ...base, [input.list]: input.entries });
+      const saved = await store.setTeam({ ...team, cascades });
+      return { cascades: saved.cascades!, cascadeRevision: saved.cascadeRevision, cascadeSource: "stored" as const };
+    });
+  }
+
+  function resetCascades() {
+    return mutate(async () => {
+      const { catalog, liveCodingModels } = await runtime();
+      const team = await store.getTeam();
+      const { cascades: _dropped, cascadesInvalid: _invalid, ...rest } = team;
+      const saved = await store.setTeam(rest);
+      const { template, scheduling } = cascadeContext(saved, catalog, liveCodingModels);
+      return { cascades: seedCascades(template, catalog, scheduling), cascadeRevision: saved.cascadeRevision, cascadeSource: "seed" as const };
+    });
+  }
+
   const guardHistory = (events: z.infer<typeof GuardAuditEventSchema>[]) => ({ events, summary: summarizeGuardEvents(events) });
   const triageHistory = (records: z.infer<typeof triageRecordSchema>[]) => ({ records, telemetry: summarizeTriageTelemetry(records) });
   const errorMessage = (error: unknown) => error instanceof Error ? error.message : String(error);
@@ -2797,8 +2860,13 @@ export function createHarnessService({
     async team_get(_input: null) {
       const [{ catalog, liveCodingModels }, { team, catalog: roleCatalog }] = await Promise.all([runtime(), readTeamWithCatalog()]);
       const { state, templates } = teamState(team, catalog, liveCodingModels);
+      const { template, scheduling } = cascadeContext(team, catalog, liveCodingModels);
+      const effective = effectiveCascades(team, template, catalog, scheduling);
       return {
-        ...state, catalog: roleCatalog.status, models: catalog, templates: templates.map(withSchedulingPolicy), roleGuide: [...DEFAULT_ROLE_GUIDE],
+        ...state,
+        cascades: effective.cascades, cascadeVersion: 1 as const, cascadeRevision: effective.revision,
+        cascadeSource: effective.source, triager: state.effectivePolicy.triager.id,
+        catalog: roleCatalog.status, models: catalog, templates: templates.map(withSchedulingPolicy), roleGuide: [...DEFAULT_ROLE_GUIDE],
       };
     },
     async team_apply_template(input: RpcInput<"team_apply_template">) {
@@ -2836,8 +2904,36 @@ export function createHarnessService({
       const patch = rpcContract.team_set_execution_policy.input.parse(input);
       return { executionPolicy: await updateExecutionPolicy(patch) };
     },
+    async team_set_cascade(input: RpcInput<"team_set_cascade">) {
+      return setCascade(rpcContract.team_set_cascade.input.parse(input));
+    },
+    async team_reset_cascades(input: RpcInput<"team_reset_cascades">) {
+      rpcContract.team_reset_cascades.input.parse(input);
+      return resetCascades();
+    },
     async team_set_override(input: RpcInput<"team_set_override">) {
       const { role, modelId } = rpcContract.team_set_override.input.parse(input);
+      const promoteList = role === "worker" ? "workerCascade" : role === "reviewer" ? "reviewerCascade" : null;
+      if (promoteList !== null && modelId !== null) {
+        const promoted = await mutate(async () => {
+          const stored = await store.getTeam();
+          if (!stored.cascades) return null;
+          const { catalog, liveCodingModels } = await runtime();
+          if (!catalog.some(({ id }) => id === modelId)) throw new Error(`Unknown model: ${modelId}`);
+          const { cascades } = stored;
+          const next = cascadesSchema.parse({
+            ...cascades,
+            [promoteList]: [{ modelId, enabled: true }, ...cascades[promoteList].filter((entry) => entry.modelId !== modelId)],
+            // A worker promoted from the reserve moves out of it: the lists cannot overlap.
+            ...(promoteList === "workerCascade" ? { reserveCascade: cascades.reserveCascade.filter((entry) => entry.modelId !== modelId) } : {}),
+          });
+          const saved = await store.setTeam({ ...stored, cascades: next });
+          const { catalog: roleCatalog, unmappedKvOverrides } = await readTeamWithCatalog({ inMutation: true });
+          const merged: HarnessTeam = { ...saved, roleOverrides: { ...unmappedKvOverrides, ...(roleCatalog.ok ? roleCatalog.overrides : {}) } };
+          return { ...teamState(merged, catalog, liveCodingModels).state, catalog: roleCatalog.status };
+        });
+        if (promoted !== null) return promoted;
+      }
       if (Object.hasOwn(ROLE_TO_CATALOG_PAPEL, role)) {
         throw new Error(
           `CATALOG_OVERRIDE_READONLY: Role "${role}" is managed by the read-only Git model catalog.`,

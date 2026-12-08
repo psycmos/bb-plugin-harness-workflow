@@ -12,6 +12,8 @@ declare module "vitest" {
   }
 }
 import { rpcContract } from "../server";
+import { seedCascades, type Cascades } from "../src/engine/cascade";
+import { H4_SCHEDULING_DEFAULTS } from "../src/engine/catalog-data";
 import { loadPluginApp, renderSlot } from "@get-bb/plugin-sdk/testing/app";
 import {
   DEFAULT_MODELS,
@@ -162,6 +164,7 @@ function createBackend(options: {
   integrated?: boolean;
   locale?: "en" | "pt";
   poolSource?: Exclude<OverviewResult["poolCapacity"]["source"], "standalone">;
+  storedCascades?: Cascades;
 } = {}) {
   let locale: "en" | "pt" = options.locale ?? "en";
   let watchdogConfig = { ...DEFAULT_WATCHDOG_CONFIG };
@@ -188,8 +191,15 @@ function createBackend(options: {
   const defaultExecutionPolicy = {
     dualReview: false, dualReviewOnRework: false, maxSlots: 10, batchMinTasks: 4,
     batchMaxTasks: 6, batchMaxWaitMinutes: 6, maxReworkAttempts: 2,
+    intakeBatchSize: 4, intakeMaxWaitMinutes: 5,
   };
   let executionPolicy = { ...defaultExecutionPolicy };
+  let storedCascades: Cascades | undefined = options.storedCascades;
+  let cascadeRevision = options.storedCascades ? 1 : 0;
+  const cascadeView = () => ({
+    cascades: storedCascades ?? seedCascades(templates[0], models, H4_SCHEDULING_DEFAULTS),
+    cascadeRevision, cascadeSource: storedCascades ? "stored" as const : "seed" as const,
+  });
   let records = [triageRequest("Read the README and summarize it")];
   const integrated = options.integrated === true;
   const poolSource = options.poolSource ?? (integrated ? "account-pool-balanced" : "standalone");
@@ -266,8 +276,19 @@ function createBackend(options: {
       return { locale };
     }),
     team_get: vi.fn((): TeamResult & { executionPolicy: typeof executionPolicy } => (
-      { ...teamView(), executionPolicy, models, templates, roleGuide }
+      { ...teamView(), executionPolicy, models, templates, roleGuide, cascadeVersion: 1, ...cascadeView() }
     )),
+    team_set_cascade: vi.fn((input: { list: keyof Cascades; entries: Cascades[keyof Cascades]; expectedRevision?: number }) => {
+      if (input.expectedRevision !== undefined && input.expectedRevision !== cascadeRevision) throw new Error("Cascade revision changed");
+      storedCascades = { ...cascadeView().cascades, [input.list]: input.entries };
+      cascadeRevision += 1;
+      return cascadeView();
+    }),
+    team_reset_cascades: vi.fn(() => {
+      storedCascades = undefined;
+      cascadeRevision += 1;
+      return cascadeView();
+    }),
     team_set_execution_policy: vi.fn((input: Partial<typeof executionPolicy> | { reset: true }) => {
       executionPolicy = "reset" in input ? { ...defaultExecutionPolicy } : { ...executionPolicy, ...input };
       return { executionPolicy };
@@ -580,6 +601,101 @@ describe("Team & Templates", () => {
       .toEqual({ reset: true });
   });
 
+  describe("cascades and intake", () => {
+    const panel = (view: Awaited<ReturnType<typeof mount>>, name: string) =>
+      within(view.getByRole("region", { name }));
+    const setCalls = (backend: Backend) => backend.calls.filter(({ method }) => method === "team_set_cascade");
+
+    it("shows three panels with the seed badge and persists a toggle with the expected revision", async () => {
+      const backend = createBackend();
+      const view = await mount(backend);
+      openTab(view, "team");
+      expect(await view.findByText("seed")).toBeInTheDocument();
+      for (const name of ["Executors", "Reserve", "Reviewers"]) expect(view.getByRole("region", { name })).toBeInTheDocument();
+      const seed = seedCascades(templates[0], models, H4_SCHEDULING_DEFAULTS).workerCascade;
+      const first = models.find(({ id }) => id === seed[0].modelId)!;
+      const toggle = panel(view, "Executors").getByRole<HTMLInputElement>("switch", { name: `Enable: ${first.label}` });
+      expect(toggle.checked).toBe(true);
+      fireEvent.click(toggle);
+      await waitFor(() => expect(setCalls(backend)).toHaveLength(1));
+      expect(setCalls(backend)[0].input).toEqual({
+        list: "workerCascade", expectedRevision: 0,
+        entries: seed.map((entry, index) => index === 0 ? { ...entry, enabled: false } : entry),
+      });
+      await waitFor(() => expect(view.queryByText("seed")).toBeNull());
+      expect(panel(view, "Executors").getByRole<HTMLInputElement>("switch", { name: `Enable: ${first.label}` }).checked).toBe(false);
+    });
+
+    it("reorders with the up and down buttons", async () => {
+      const backend = createBackend();
+      const view = await mount(backend);
+      openTab(view, "team");
+      const seed = seedCascades(templates[0], models, H4_SCHEDULING_DEFAULTS).workerCascade;
+      const [a, b] = seed.map(({ modelId }) => models.find(({ id }) => id === modelId)!);
+      const executors = await waitFor(() => panel(view, "Executors"));
+      expect(executors.getByRole("button", { name: `Move up: ${a.label}` })).toHaveAttribute("disabled");
+      fireEvent.click(executors.getByRole("button", { name: `Move down: ${a.label}` }));
+      await waitFor(() => expect(setCalls(backend)).toHaveLength(1));
+      expect((setCalls(backend)[0].input as { entries: Array<{ modelId: string }> }).entries.slice(0, 2).map((e) => e.modelId))
+        .toEqual([b.id, a.id]);
+      await waitFor(() => expect(panel(view, "Executors").getByRole("button", { name: `Move up: ${a.label}` })).not.toHaveAttribute("disabled"));
+      fireEvent.click(panel(view, "Executors").getByRole("button", { name: `Move up: ${a.label}` }));
+      await waitFor(() => expect(setCalls(backend)).toHaveLength(2));
+      expect((setCalls(backend)[1].input as { entries: Array<{ modelId: string }>; expectedRevision: number }).expectedRevision).toBe(1);
+      expect((setCalls(backend)[1].input as { entries: Array<{ modelId: string }> }).entries[0].modelId).toBe(a.id);
+    });
+
+    it("warns when a list has no enabled model and adds models from the catalog", async () => {
+      const backend = createBackend();
+      const view = await mount(backend);
+      openTab(view, "team");
+      const reserve = await waitFor(() => panel(view, "Reserve"));
+      expect(reserve.queryByText(/No active model/)).toBeNull();
+      const only = seedCascades(templates[0], models, H4_SCHEDULING_DEFAULTS).reserveCascade[0];
+      const label = models.find(({ id }) => id === only.modelId)!.label;
+      fireEvent.click(reserve.getByRole("switch", { name: `Enable: ${label}` }));
+      await waitFor(() => expect(panel(view, "Reserve").getByText("No active model — tasks are left without a route.")).toBeInTheDocument());
+
+      const addSelect = panel(view, "Reviewers").getByRole("combobox", { name: "Model to add: Reviewers" });
+      const present = new Set(seedCascades(templates[0], models, H4_SCHEDULING_DEFAULTS).reviewerCascade.map((e) => e.modelId));
+      const candidate = models.find(({ id }) => !present.has(id))!;
+      fireEvent.change(addSelect, { target: { value: candidate.id } });
+      fireEvent.click(panel(view, "Reviewers").getByRole("button", { name: "Add model: Reviewers" }));
+      await waitFor(() => expect(setCalls(backend).at(-1)?.input).toMatchObject({ list: "reviewerCascade" }));
+      expect((setCalls(backend).at(-1)!.input as { entries: Array<{ modelId: string; enabled: boolean }> }).entries.at(-1))
+        .toEqual({ modelId: candidate.id, enabled: true });
+    });
+
+    it("resets to the seed and shows stored cascades without the badge", async () => {
+      const stored = { ...seedCascades(templates[0], models, H4_SCHEDULING_DEFAULTS), reviewerCascade: [] };
+      const backend = createBackend({ storedCascades: stored });
+      const view = await mount(backend);
+      openTab(view, "team");
+      await waitFor(() => expect(panel(view, "Reviewers").getByText(/No active model/)).toBeInTheDocument());
+      expect(view.queryByText("seed")).toBeNull();
+      fireEvent.click(view.getByRole("button", { name: "Reset to seed" }));
+      await waitFor(() => expect(backend.calls.some(({ method }) => method === "team_reset_cascades")).toBe(true));
+      expect(await view.findByText("seed")).toBeInTheDocument();
+      expect(panel(view, "Reviewers").queryByText(/No active model/)).toBeNull();
+    });
+
+    it("saves the intake fields through the execution policy form and localizes them", async () => {
+      const backend = createBackend();
+      const view = await mount(backend);
+      openTab(view, "team");
+      const batch = await view.findByRole<HTMLInputElement>("spinbutton", { name: "Tasks per intake window" });
+      expect(batch.value).toBe("4");
+      expect(view.getByRole<HTMLInputElement>("spinbutton", { name: "Maximum intake wait (minutes)" }).value).toBe("5");
+      fireEvent.change(batch, { target: { value: "9" } });
+      fireEvent.click(view.getByRole("button", { name: "Save" }));
+      await waitFor(() => expect(backend.calls.filter(({ method }) => method === "team_set_execution_policy").at(-1)?.input)
+        .toEqual({ intakeBatchSize: 9 }));
+      fireEvent.click(view.getByTestId("locale-pt"));
+      expect(await view.findByRole("spinbutton", { name: "Tarefas por janela de entrada" })).toBeInTheDocument();
+      expect(view.getByText("Agrupador de entrada")).toBeInTheDocument();
+    });
+  });
+
   it("applies a template and shows it as active", async () => {
     const backend = createBackend();
     const view = await mount(backend);
@@ -606,7 +722,7 @@ describe("Team & Templates", () => {
     openTab(view, "team");
     const panel = view.getByRole("tabpanel");
     await within(panel).findByText("Balanced");
-    const selects = within(panel).getAllByRole("combobox");
+    const selects = within(panel).getAllByRole("combobox").filter((select) => select.getAttribute("aria-label")?.startsWith("Select a model"));
     expect(selects).toHaveLength(6);
     const dynamicOption = within(selects[1]).getByRole("option", { name: /Local agent.*ACP \/ Dynamic/ }) as HTMLOptionElement;
     expect(dynamicOption.value).toBe("acp/local-agent");
