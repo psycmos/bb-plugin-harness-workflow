@@ -2,6 +2,33 @@ import { z } from "zod";
 import { DEFAULT_MODELS, DEFAULT_TEAM_TEMPLATES, H4_SCHEDULING_DEFAULTS } from "./catalog-data";
 import { reasoningLevelSchema, roleIdSchema, teamTemplateSchema, type CatalogModel, type ModelClass, type RoleId, type TeamTemplate } from "./types";
 
+export const executionPolicyFields = z.strictObject({
+  dualReview: z.boolean(),
+  dualReviewOnRework: z.boolean(),
+  maxSlots: z.int().min(1).max(16),
+  batchMinTasks: z.int().min(1).max(10),
+  batchMaxTasks: z.int().min(1).max(12),
+  batchMaxWaitMinutes: z.int().min(1).max(30),
+  maxReworkAttempts: z.int().min(1).max(5),
+});
+
+export const executionPolicySchema = executionPolicyFields.refine(
+  ({ batchMinTasks, batchMaxTasks }) => batchMaxTasks >= batchMinTasks,
+  { path: ["batchMaxTasks"], message: "batchMaxTasks must be at least batchMinTasks" },
+);
+
+export type ExecutionPolicy = z.infer<typeof executionPolicySchema>;
+
+export const DEFAULT_EXECUTION_POLICY: Readonly<ExecutionPolicy> = {
+  dualReview: false,
+  dualReviewOnRework: false,
+  maxSlots: 10,
+  batchMinTasks: 4,
+  batchMaxTasks: 6,
+  batchMaxWaitMinutes: 6,
+  maxReworkAttempts: 2,
+};
+
 export const schedulingTemplateSchema = teamTemplateSchema.extend({
   scheduling: z.strictObject({
     peixe: z.string().min(1),

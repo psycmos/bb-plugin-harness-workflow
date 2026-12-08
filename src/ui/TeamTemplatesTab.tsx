@@ -1,5 +1,8 @@
-import { useCallback, useState } from "react";
+import { useCallback, useId, useState } from "react";
+import { useRpc } from "@get-bb/plugin-sdk/app";
+import type { rpcContract } from "../../server";
 import type { RoleId } from "../engine/index";
+import { DEFAULT_EXECUTION_POLICY, executionPolicyFields, executionPolicySchema, type ExecutionPolicy } from "../engine/model-catalog";
 import { Button } from "../../components/ui/button";
 import { Icon } from "../../components/ui/icon";
 import { cn } from "../../lib/utils";
@@ -7,6 +10,7 @@ import { guideFor, RoleGuideModal } from "./RoleGuideModal";
 import {
   Badge,
   Panel,
+  inputClass,
   modelLabel,
   ROLES,
   pick,
@@ -18,13 +22,21 @@ import {
 
 const roleCellClass = "block min-w-0 p-0 @3xl:table-cell @3xl:px-4 @3xl:py-2.5 @3xl:align-top";
 const cardLabelClass = "mb-1 block text-[11px] font-medium uppercase tracking-wide text-muted-foreground @3xl:hidden";
+const numericPolicyFields = ["maxSlots", "batchMinTasks", "batchMaxTasks", "batchMaxWaitMinutes", "maxReworkAttempts"] as const;
 
 export function TeamTemplatesTab() {
   const { rpc, locale, m, team, setTeam, report } = useHarness();
+  const policyRpc = useRpc<Pick<typeof rpcContract, "team_set_execution_policy">>();
   const t = useT(locale);
   const [guideRole, setGuideRole] = useState<RoleId | null>(null);
   const [guideOpen, setGuideOpen] = useState(false);
   const [busy, setBusy] = useState<string | null>(null);
+  const [policyPatch, setPolicyPatch] = useState<Partial<ExecutionPolicy>>({});
+  const reviewNoteId = useId();
+  const policyLabels = m.teamAndTemplates.executionPolicy;
+  const storedPolicy = team && "executionPolicy" in team ? team.executionPolicy : undefined;
+  const policy = { ...(executionPolicySchema.safeParse(storedPolicy).data ?? DEFAULT_EXECUTION_POLICY), ...policyPatch };
+  const invalidBatch = policy.batchMaxTasks < policy.batchMinTasks;
 
   const run = async <T,>(key: string, call: Promise<T>, apply: (value: T) => void) => {
     if (busy !== null) return;
@@ -41,6 +53,13 @@ export function TeamTemplatesTab() {
     run(`template:${templateId}`, rpc.call("team_apply_template", { templateId }), (value) => setTeam({ ...(team as NonNullable<typeof team>), ...value }));
   const setOverride = (role: OverrideRoleId, modelId: string | null) =>
     run(`override:${role}`, rpc.call("team_set_override", { role, modelId }), (value) => setTeam({ ...(team as NonNullable<typeof team>), ...value }));
+  const updateExecutionPolicy = (input: Partial<ExecutionPolicy> | { reset: true }) => {
+    if (team === null || busy !== null) return;
+    return run("execution-policy", policyRpc.call("team_set_execution_policy", input), (value) => {
+      setTeam({ ...team, ...value });
+      setPolicyPatch({});
+    });
+  };
 
   const openGuide = (roleId: RoleId | null) => {
     setGuideRole(roleId);
@@ -97,6 +116,58 @@ export function TeamTemplatesTab() {
           );
         })}
       </section>
+      <Panel title={policyLabels.title}>
+        <form onSubmit={(event) => {
+          event.preventDefault();
+          if (!invalidBatch && Object.keys(policyPatch).length > 0) void updateExecutionPolicy(policyPatch);
+        }} className="space-y-4">
+          <fieldset disabled={team === null || busy !== null} className="space-y-4">
+            <div className="space-y-2">
+              <label className="flex items-center gap-2 text-sm font-medium">
+                <input type="checkbox" role="switch" className="size-4 shrink-0 accent-primary"
+                  aria-describedby={reviewNoteId} checked={policy.dualReview}
+                  onChange={(event) => {
+                    const dualReview = event.currentTarget.checked;
+                    setPolicyPatch((patch) => ({ ...patch, dualReview }));
+                  }} />
+                {policyLabels.dualReview}
+              </label>
+              <p id={reviewNoteId} className="text-xs text-muted-foreground">{policyLabels.reviewNote}</p>
+              <label className="flex items-center gap-2 text-sm font-medium">
+                <input type="checkbox" role="switch" className="size-4 shrink-0 accent-primary"
+                  checked={policy.dualReviewOnRework}
+                  onChange={(event) => {
+                    const dualReviewOnRework = event.currentTarget.checked;
+                    setPolicyPatch((patch) => ({ ...patch, dualReviewOnRework }));
+                  }} />
+                {policyLabels.dualReviewOnRework}
+              </label>
+            </div>
+            <div className="grid gap-3 @xl:grid-cols-2">
+              {numericPolicyFields.map((field) => (
+                <label key={field} className="flex min-w-0 flex-col gap-1 text-sm font-medium">
+                  {policyLabels[field]}
+                  <input type="number" step={1} required className={inputClass}
+                    min={executionPolicyFields.shape[field].minValue ?? undefined}
+                    max={executionPolicyFields.shape[field].maxValue ?? undefined}
+                    value={Number.isNaN(policy[field]) ? "" : policy[field]}
+                    onChange={(event) => {
+                      const value = event.currentTarget.valueAsNumber;
+                      setPolicyPatch((patch) => ({ ...patch, [field]: value }));
+                    }} />
+                </label>
+              ))}
+            </div>
+            {invalidBatch ? <p role="alert" className="text-sm text-destructive">{policyLabels.batchRangeError}</p> : null}
+            <div className="flex flex-wrap gap-2">
+              <Button type="submit" size="sm" disabled={invalidBatch || Object.keys(policyPatch).length === 0}>{m.common.save}</Button>
+              <Button type="button" variant="outline" size="sm" onClick={() => updateExecutionPolicy({ reset: true })}>
+                {policyLabels.reset}
+              </Button>
+            </div>
+          </fieldset>
+        </form>
+      </Panel>
       <Panel
         title={m.teamAndTemplates.models}
         description={m.teamAndTemplates.roleGuideDescription}

@@ -153,6 +153,10 @@ const plan = `planContract:
 const warningCommand = "git push --force";
 const suspendedRequest = "Rotate the API token";
 const mockModel = { id: "sample/new-model", provider: "sample", model: "new-model", label: "New model" };
+const executionPolicyDefaults = {
+  dualReview: false, dualReviewOnRework: false, maxSlots: 10, batchMinTasks: 4,
+  batchMaxTasks: 6, batchMaxWaitMinutes: 6, maxReworkAttempts: 2,
+};
 
 function setup(
   probe?: Parameters<typeof createHarnessService>[0]["probe"],
@@ -839,7 +843,7 @@ it("returns an empty Crew mirror when the SDK is unbound, listing fails or Crew 
   }
 });
 
-it("registers 33 RPCs and one CLI with the SDK, honors defaults and broadcasts mutations", async () => {
+it("registers 35 RPCs and one CLI with the SDK, honors defaults and broadcasts mutations", async () => {
   const { bb, harness } = createFakePluginHost({ settings: { defaultLocale: "pt", defaultGuardMode: "enforce" } });
   const registerCli = vi.spyOn(bb.cli, "register");
   const onDispose = vi.spyOn(bb, "onDispose");
@@ -850,7 +854,7 @@ it("registers 33 RPCs and one CLI with the SDK, honors defaults and broadcasts m
       commands: expect.arrayContaining([expect.objectContaining({ name: "attention", usage: expect.stringContaining("bb harness attention clear") })]),
     }));
     expect(harness.registrations.rpcMethods).toEqual(Object.keys(rpcContract));
-    expect(harness.registrations.rpcMethods).toHaveLength(33);
+    expect(harness.registrations.rpcMethods).toHaveLength(35);
     expect(harness.registrations.settingsDescriptors).toEqual({
       defaultLocale: { type: "string", label: "Default language (en or pt)", default: "en" },
     });
@@ -1019,6 +1023,77 @@ it("exports the H4 scheduling policy through the templates CLI and typed RPC", a
   });
 });
 
+it("reads and updates dual T3 review through the team RPC and templates CLI", async () => {
+  const { kv, run, service } = cliFixture([]);
+  const readCli = async () => {
+    const result = await run(["templates"], true);
+    expect(result.exitCode).toBe(0);
+    return JSON.parse(result.stdout!);
+  };
+  expect(await readCli()).toMatchObject({ dualReview: false });
+
+  await kv.set("harness:team", { activeTemplateId: "quality", roleOverrides: {} });
+  const legacy = rpcContract.team_get.output.parse(await service.team_get(null));
+  expect(legacy).toMatchObject({ activeTemplateId: "quality", dualReview: false });
+
+  expect(await run(["templates", "dual-review", "on"], true)).toMatchObject({
+    exitCode: 0, stdout: JSON.stringify({ dualReview: true }),
+  });
+  expect(await kv.get("harness:team")).toEqual({
+    activeTemplateId: "quality", roleOverrides: {}, executionPolicy: expect.objectContaining({ dualReview: true }),
+  });
+  expect(await service.team_apply_template({ templateId: "economy", clearOverrides: true }))
+    .toMatchObject({ dualReview: true });
+
+  for (const invalid of ["false", 0, null, undefined]) {
+    expect(() => rpcContract.team_set_dual_review.input.parse({ dualReview: invalid })).toThrow();
+  }
+  expect((await run(["templates", "dual-review", "true"], true)).exitCode).toBe(1);
+  expect(await readCli()).toMatchObject({ activeTemplateId: "economy", dualReview: true });
+
+  expect(await service.team_set_dual_review({ dualReview: false })).toEqual({ dualReview: false });
+  expect(await readCli()).toMatchObject({ dualReview: false });
+  expect((await run(["templates", "dual-review", "on"], true)).exitCode).toBe(0);
+  expect((await run(["templates", "dual-review", "off"], true)).exitCode).toBe(0);
+  expect(await readCli()).toMatchObject({ dualReview: false });
+});
+
+it("reads and updates dual T3 review and the rest of the execution policy atomically", async () => {
+  const { kv, run, service } = cliFixture([]);
+  const defaults = executionPolicyDefaults;
+  await kv.set("harness:team", { activeTemplateId: "quality", executionPolicy: { maxSlots: 12 } });
+  const before = JSON.parse((await run(["templates"], true)).stdout!);
+  expect(before).toMatchObject({ dualReview: false, executionPolicy: { ...defaults, maxSlots: 12 } });
+  expect(await service.team_set_execution_policy({
+    batchMinTasks: 8, batchMaxTasks: 9, dualReviewOnRework: true,
+  })).toEqual({ executionPolicy: {
+    ...defaults, maxSlots: 12, batchMinTasks: 8, batchMaxTasks: 9, dualReviewOnRework: true,
+  } });
+  const saved = await kv.get("harness:team");
+  for (const invalid of [
+    { dualReviewOnRework: "true" }, { maxSlots: 0 }, { maxSlots: 17 }, { maxSlots: 1.5 },
+    { batchMinTasks: 0 }, { batchMinTasks: 11 }, { batchMaxTasks: 0 },
+    { batchMaxTasks: 13 }, { batchMaxTasks: 7 }, { batchMaxWaitMinutes: 0 },
+    { batchMaxWaitMinutes: 31 }, { maxReworkAttempts: 0 }, { maxReworkAttempts: 6 },
+  ]) {
+    await expect(service.team_set_execution_policy(invalid as never)).rejects.toThrow();
+    expect(await kv.get("harness:team")).toEqual(saved);
+  }
+  const set = await run(["templates", "set", "dualReview", "true"], true);
+  expect(set.exitCode).toBe(0);
+  expect((await run(["templates", "set", "maxSlots", "16"], true)).exitCode).toBe(0);
+  expect(await service.team_get(null)).toMatchObject({
+    dualReview: true, executionPolicy: { dualReview: true, maxSlots: 16 },
+  });
+  expect((await run(["templates", "set", "batchMaxTasks", "7"], true)).stderr).toContain("batchMinTasks");
+  expect((await run(["templates", "set", "maxSlots", "0xA"], true)).exitCode).toBe(1);
+  const reset = await run(["templates", "reset"], true);
+  expect(reset.exitCode).toBe(0);
+  expect(await service.team_get(null)).toMatchObject({
+    activeTemplateId: "quality", dualReview: false, executionPolicy: defaults,
+  });
+});
+
 it("retains the selected template but retires legacy KV overrides even when old models are discovered", async () => {
   const old = [
     { id: "codex/gpt-5.4", provider: "codex", model: "gpt-5.4", label: "Legacy GPT" },
@@ -1034,7 +1109,9 @@ it("retains the selected template but retires legacy KV overrides even when old 
   expect(cli.templates.find(({ id }: { id: string }) => id === "quality").roles).toMatchObject({
     worker: "claude-code/claude-opus-5-5", integrator: "codex/gpt-6.2-astra",
   });
-  expect(await kv.get("harness:team")).toEqual({ activeTemplateId: "quality", roleOverrides: {} });
+  expect(await kv.get("harness:team")).toEqual({
+    activeTemplateId: "quality", roleOverrides: {}, executionPolicy: executionPolicyDefaults,
+  });
 });
 
 it("serves live templates and consistent effective policies to CLI and team RPCs", async () => {
@@ -4276,7 +4353,9 @@ it("purges legacy mapped role overrides from KV idempotently on startup and refl
     // Startup purge removes legacy coordinator override, is idempotent, and reports count in diagnostics().
     expect(await svc.purgeMappedRoleOverrides()).toBe(1);
     expect(await svc.purgeMappedRoleOverrides()).toBe(0);
-    expect(await kv.get("harness:team")).toEqual({ activeTemplateId: "balanced", roleOverrides: {} });
+    expect(await kv.get("harness:team")).toEqual({
+      activeTemplateId: "balanced", roleOverrides: {}, executionPolicy: executionPolicyDefaults,
+    });
     expect(await svc.diagnostics()).toMatchObject({
       purgedMappedOverrides: 1,
       catalog: { state: "ok", error: null, path: catalogPath },
@@ -4317,7 +4396,9 @@ it("purges legacy mapped role overrides from KV idempotently on startup and refl
     });
     try {
       await plugin(bb);
-      expect(await bb.storage.kv.get("harness:team")).toEqual({ activeTemplateId: "economy", roleOverrides: {} });
+      expect(await bb.storage.kv.get("harness:team")).toEqual({
+        activeTemplateId: "economy", roleOverrides: {}, executionPolicy: executionPolicyDefaults,
+      });
       const doctor = await harness.runCli(["doctor", "--json"]);
       expect(doctor.exitCode).toBe(0);
       expect(JSON.parse(doctor.stdout!)).toMatchObject({

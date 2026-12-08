@@ -29,6 +29,7 @@ import {
   triageRecordSchema, triageRequest, triageVariantSchema, validatePlanContract,
   taskAssignmentSchema, tierSchema, validationResultSchema, waveAssignmentResultSchema,
 } from "./src/engine";
+import { DEFAULT_EXECUTION_POLICY, executionPolicyFields, executionPolicySchema } from "./src/engine/model-catalog";
 import {
   appendAuditEvent, evaluateCommand, GuardAuditEventSchema, GuardConfigSchema, GuardModeSchema,
   GuardRulePackIdSchema, GuardSeveritySchema, GUARD_RULE_PACKS, summarizeGuardEvents,
@@ -120,6 +121,8 @@ const pendingCatalogOverrideSchema = z.object({
 const teamStateSchema = z.object({
   activeTemplateId: z.string(),
   roleOverrides: roleOverridesSchema,
+  dualReview: z.boolean(),
+  executionPolicy: executionPolicySchema,
   effectivePolicy: z.record(overrideRoleSchema, catalogModelSchema),
   catalog: catalogStatusSchema.optional(),
   pendingCatalogOverrides: z.array(pendingCatalogOverrideSchema).optional(),
@@ -269,6 +272,14 @@ export const rpcContract = defineRpcContract({
   team_set_override: {
     input: z.object({ role: overrideRoleSchema, modelId: z.string().nullable() }),
     output: teamStateSchema,
+  },
+  team_set_dual_review: {
+    input: z.strictObject({ dualReview: z.boolean() }),
+    output: z.object({ dualReview: z.boolean() }),
+  },
+  team_set_execution_policy: {
+    input: z.union([executionPolicyFields.partial(), z.strictObject({ reset: z.literal(true) })]),
+    output: z.object({ executionPolicy: executionPolicySchema }),
   },
   decisor_triage: {
     input: z.object({ request: z.string().trim().min(1).max(4000) }),
@@ -1631,9 +1642,20 @@ export function createHarnessService({
       templates,
       state: {
         ...team,
+        dualReview: team.executionPolicy.dualReview,
         effectivePolicy: getEffectiveRolePolicy(catalog, team.activeTemplateId, availableOverrides(team, catalog), templates),
       },
     };
+  }
+
+  function updateExecutionPolicy(input: RpcInput<"team_set_execution_policy">) {
+    return mutate(async () => {
+      const team = await store.getTeam();
+      const executionPolicy = executionPolicySchema.parse(
+        "reset" in input ? DEFAULT_EXECUTION_POLICY : { ...team.executionPolicy, ...input },
+      );
+      return (await store.setTeam({ ...team, executionPolicy })).executionPolicy;
+    });
   }
 
   const guardHistory = (events: z.infer<typeof GuardAuditEventSchema>[]) => ({ events, summary: summarizeGuardEvents(events) });
@@ -2784,9 +2806,9 @@ export function createHarnessService({
       if (!DEFAULT_TEAM_TEMPLATES.some(({ id }) => id === templateId)) throw new Error(`Unknown team template: ${templateId}`);
       const { catalog, liveCodingModels } = await runtime();
       return mutate(async () => {
-        const { catalog: roleCatalog, unmappedKvOverrides } = await readTeamWithCatalog({ inMutation: true });
+        const { team, catalog: roleCatalog, unmappedKvOverrides } = await readTeamWithCatalog({ inMutation: true });
         const nextKvOverrides = clearOverrides ? {} : unmappedKvOverrides;
-        const saved = await store.setTeam({ activeTemplateId: templateId, roleOverrides: nextKvOverrides });
+        const saved = await store.setTeam({ ...team, activeTemplateId: templateId, roleOverrides: nextKvOverrides });
         const catalogOverrides = roleCatalog.ok ? roleCatalog.overrides : {};
         const merged: HarnessTeam = {
           ...saved,
@@ -2804,6 +2826,15 @@ export function createHarnessService({
           ...(pendingCatalogOverrides !== undefined ? { pendingCatalogOverrides } : {}),
         };
       });
+    },
+    async team_set_dual_review(input: RpcInput<"team_set_dual_review">) {
+      const patch = rpcContract.team_set_dual_review.input.parse(input);
+      const { dualReview } = await updateExecutionPolicy(patch);
+      return { dualReview };
+    },
+    async team_set_execution_policy(input: RpcInput<"team_set_execution_policy">) {
+      const patch = rpcContract.team_set_execution_policy.input.parse(input);
+      return { executionPolicy: await updateExecutionPolicy(patch) };
     },
     async team_set_override(input: RpcInput<"team_set_override">) {
       const { role, modelId } = rpcContract.team_set_override.input.parse(input);
