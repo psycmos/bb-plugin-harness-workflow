@@ -29,6 +29,7 @@
     "test": "vitest run",
     "verify:all": "tsc --noEmit && npm run build && vitest run",
     "check:leaks": "node scripts/check-zero-leaks.mjs",
+    "verify:env-setup:check-zero-leaks": "vitest run tests/env-setup.test.ts tests/portability-and-zero-leaks.test.ts && node scripts/check-zero-leaks.mjs",
     "verify:release": "npm run verify:all && npm run check:leaks && node scripts/check-zero-leaks.mjs --include-dist"
   },
   "bb": {
