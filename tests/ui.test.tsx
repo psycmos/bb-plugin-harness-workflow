@@ -11,6 +11,8 @@ declare module "vitest" {
     toHaveAttribute(name: string, value?: string): R;
   }
 }
+import { en } from "../src/i18n/en";
+import { DEFAULT_EXECUTION_POLICY } from "../src/engine/model-catalog";
 import { rpcContract } from "../server";
 import { seedCascades, type Cascades } from "../src/engine/cascade";
 import { H4_SCHEDULING_DEFAULTS } from "../src/engine/catalog-data";
@@ -165,6 +167,8 @@ function createBackend(options: {
   locale?: "en" | "pt";
   poolSource?: Exclude<OverviewResult["poolCapacity"]["source"], "standalone">;
   storedCascades?: Cascades;
+  integrations?: OverviewResult["integrations"];
+  roleGuide?: TeamResult["roleGuide"];
 } = {}) {
   let locale: "en" | "pt" = options.locale ?? "en";
   let watchdogConfig = { ...DEFAULT_WATCHDOG_CONFIG };
@@ -188,12 +192,7 @@ function createBackend(options: {
   const crewItems = options.crewItems ?? [];
   const attentionSummary = () => summarizeAttention(attentionItems, crewItems);
   let activeTemplateId = templates[0].id;
-  const defaultExecutionPolicy = {
-    dualReview: false, dualReviewOnRework: false, maxSlots: 10, batchMinTasks: 4,
-    batchMaxTasks: 6, batchMaxWaitMinutes: 6, maxReworkAttempts: 2,
-    intakeBatchSize: 4, intakeMaxWaitMinutes: 5,
-  };
-  let executionPolicy = { ...defaultExecutionPolicy };
+  let executionPolicy = { ...DEFAULT_EXECUTION_POLICY };
   let storedCascades: Cascades | undefined = options.storedCascades;
   let cascadeRevision = options.storedCascades ? 1 : 0;
   const cascadeView = () => ({
@@ -215,7 +214,7 @@ function createBackend(options: {
   const overview = (): OverviewResult => ({
     locale,
     mode: integrated || options.poolSource ? "enhanced" : "standalone",
-    integrations: [
+    integrations: options.integrations ?? [
       integrated
         ? { id: "crew", installed: true, running: true, status: "connected", version: "1.2.0", detail: "Crew is running" }
         : { id: "crew", installed: false, running: false, status: "not_installed", version: null, detail: "Plugin is not installed." },
@@ -276,7 +275,7 @@ function createBackend(options: {
       return { locale };
     }),
     team_get: vi.fn((): TeamResult & { executionPolicy: typeof executionPolicy } => (
-      { ...teamView(), executionPolicy, models, templates, roleGuide, cascadeVersion: 1, ...cascadeView() }
+      { ...teamView(), executionPolicy, models, templates, roleGuide: options.roleGuide ?? roleGuide, cascadeVersion: 1, ...cascadeView() }
     )),
     team_set_cascade: vi.fn((input: { list: keyof Cascades; entries: Cascades[keyof Cascades]; expectedRevision?: number }) => {
       if (input.expectedRevision !== undefined && input.expectedRevision !== cascadeRevision) throw new Error("Cascade revision changed");
@@ -290,7 +289,7 @@ function createBackend(options: {
       return cascadeView();
     }),
     team_set_execution_policy: vi.fn((input: Partial<typeof executionPolicy> | { reset: true }) => {
-      executionPolicy = "reset" in input ? { ...defaultExecutionPolicy } : { ...executionPolicy, ...input };
+      executionPolicy = "reset" in input ? { ...DEFAULT_EXECUTION_POLICY } : { ...executionPolicy, ...input };
       return { executionPolicy };
     }),
     team_apply_template: vi.fn((input: { templateId: string; clearOverrides?: boolean }) => {
@@ -404,12 +403,13 @@ function createBackend(options: {
 
 type Backend = ReturnType<typeof createBackend>;
 
-async function mount(backend: Backend) {
+async function mount(backend: Backend, awaitIntegrationKpi = true) {
   const app = await pluginApp;
   const registration = app.navPanels.find((panel) => panel.id === "harness-workflow");
   if (registration === undefined) throw new Error("navPanel harness-workflow not registered");
   const view = renderSlot(registration, {} as never, { rpc: backend.tracked });
-  await waitFor(() => expect(view.getByText(/^[01] \/ 3$/)).toBeInTheDocument());
+  if (awaitIntegrationKpi) await waitFor(() => expect(view.getByText(/^[01] \/ 3$/)).toBeInTheDocument());
+  else await view.findByText("Blocked destructive command");
   return view;
 }
 
@@ -418,6 +418,86 @@ const openTab = (view: Awaited<ReturnType<typeof mount>>, id: string) =>
 
 beforeEach(() => {
   cleanup();
+});
+
+describe("Parameters & Contracts", () => {
+  const labels = en.parametersAndContracts;
+  const findings = labels.parameters.maxWorkerFindingsPerUnit;
+  async function open(backend = createBackend()) {
+    const view = await mount(backend);
+    fireEvent.click(view.getByRole("tab", { name: "Parameters & Contracts" }));
+    return { view, backend, panel: within(view.getByRole("tabpanel")) };
+  }
+
+  it("shows all five sections, field help and non-editable safety invariants", async () => {
+    const { panel } = await open();
+    for (const title of Object.values(labels.sections)) {
+      expect(panel.getByRole("region", { name: title })).toBeInTheDocument();
+    }
+    expect(panel.getByText(labels.findingsContract)).toBeInTheDocument();
+    const info = panel.getByRole("button", { name: findings.label });
+    fireEvent.click(info);
+    for (const line of Object.values(findings.help)) expect(panel.getByText(line)).toBeInTheDocument();
+    const invariants = within(panel.getByRole("region", { name: labels.securityInvariants.title }));
+    expect(invariants.queryAllByRole("button")).toHaveLength(5);
+    expect(invariants.queryAllByRole("spinbutton")).toHaveLength(0);
+    expect(invariants.queryAllByRole("switch")).toHaveLength(0);
+    expect(invariants.queryAllByRole("textbox")).toHaveLength(0);
+    const item = labels.securityInvariants.items.crossLabQuorum;
+    fireEvent.click(invariants.getByRole("button", { name: item.label }));
+    expect(invariants.getByText(item.help)).toBeInTheDocument();
+  });
+
+  it("validates per field, saves a valid patch and resets through the RPC", async () => {
+    const { backend, panel } = await open();
+    const field = await panel.findByRole<HTMLInputElement>("spinbutton", { name: findings.label });
+    const save = panel.getByRole("button", { name: "Save" });
+    const writes = () => backend.calls.filter(({ method }) => method === "team_set_execution_policy").map(({ input }) => input);
+    expect(field.value).toBe("8");
+    fireEvent.change(field, { target: { value: "21" } });
+    fireEvent.click(save);
+    expect(field).toHaveAttribute("aria-invalid", "true");
+    expect(panel.getByRole("alert")).toHaveTextContent(/20/);
+    expect(writes()).toEqual([]);
+    fireEvent.change(field, { target: { value: "12" } });
+    fireEvent.click(save);
+    await waitFor(() => expect(writes()).toEqual([{ maxWorkerFindingsPerUnit: 12 }]));
+    fireEvent.click(panel.getByRole("button", { name: "Reset defaults" }));
+    await waitFor(() => expect(field.value).toBe("8"));
+    expect(writes()).toEqual([{ maxWorkerFindingsPerUnit: 12 }, { reset: true }]);
+  });
+
+  it("shares the draft and persisted settings with Team & Templates", async () => {
+    const { view, backend, panel } = await open();
+    const label = labels.parameters.intakeBatchSize.label;
+    fireEvent.change(await panel.findByRole("spinbutton", { name: label }), { target: { value: "9" } });
+    openTab(view, "team");
+    expect(view.getByRole<HTMLInputElement>("spinbutton", { name: "Tasks per intake window" }).value).toBe("9");
+    fireEvent.click(view.getByRole("button", { name: "Save" }));
+    await waitFor(() => expect(backend.calls.find(({ method }) => method === "team_set_execution_policy")?.input)
+      .toEqual({ intakeBatchSize: 9 }));
+    openTab(view, "parameters");
+    expect(view.getByRole<HTMLInputElement>("spinbutton", { name: label }).value).toBe("9");
+  });
+});
+
+describe("Overview contracts", () => {
+  it.each([4, 0])("uses the actual denominator with %i integrations", async (count) => {
+    const integrations = (["crew", "firstmate-crew", "graph-studio", "account-pool-balanced"] as const)
+      .slice(0, count).map((id) => ({
+        id, installed: true, running: true, status: "connected" as const, version: null, detail: "",
+      }));
+    const view = await mount(createBackend({ integrations }), false);
+    const card = view.getByText("Connected integrations").parentElement as HTMLElement;
+    expect(within(card).getByText(count === 4 ? "4 / 4" : "–")).toBeInTheDocument();
+  });
+
+  it("explains that pending blind reviews come from receipt history", async () => {
+    const view = await mount(createBackend());
+    const info = view.getByRole("button", { name: /Pending blind reviews/ });
+    fireEvent.click(info);
+    expect(view.getByText(/accumulated receipt history.*not a count of active graph runs/)).toBeInTheDocument();
+  });
 });
 
 describe("Modern Web Guidance responsive layout", () => {
@@ -498,10 +578,11 @@ describe("Harness Workflow navPanel", () => {
     });
   });
 
-  it("renders the header, four accessible tabs and the standalone overview", async () => {
+  it("renders the header, five accessible tabs and the standalone overview", async () => {
     const view = await mount(createBackend());
     const tablist = view.getByRole("tablist");
-    expect(within(tablist).getAllByRole("tab")).toHaveLength(4);
+    expect(within(tablist).getAllByRole("tab")).toHaveLength(5);
+    expect(within(tablist).getByRole("tab", { name: "Parameters & Contracts" })).toBeInTheDocument();
     expect(within(tablist).getByRole("tab", { selected: true })).toHaveTextContent("Overview");
     expect(view.getByText("Harness Workflow")).toBeInTheDocument();
     expect(view.getByTestId("mode-badge")).toHaveTextContent("Standalone");
@@ -747,6 +828,16 @@ describe("Team & Templates", () => {
       input: { role: "reviewer", modelId: null },
     });
     expect(backend.calls.some((call) => call.method === "team_set_override" && (call.input as { role: string }).role === "firstMate")).toBe(false);
+  });
+
+  it("keeps the canonical H5 guide when the team payload is missing entries", async () => {
+    const view = await mount(createBackend({ roleGuide: [] }));
+    openTab(view, "team");
+    fireEvent.click(await view.findByRole("button", { name: "Open role guide: Reviewer" }));
+    const dialog = within(await view.findByRole("dialog"));
+    expect(dialog.getByText(/one qualified blind reviewer from a different lab by default, including in T3/)).toBeInTheDocument();
+    fireEvent.click(dialog.getByRole("button", { name: "Worker" }));
+    expect(dialog.getByText(/only ON entries, in order.*without a hidden fallback/)).toBeInTheDocument();
   });
 
   it("opens the (i) role guide with bilingual content and closes it", async () => {

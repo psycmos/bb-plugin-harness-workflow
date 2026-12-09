@@ -48,26 +48,56 @@ const persistedTeamSchema = teamSelectionSchema.extend({
   cascadeRevision: z.int().min(0).default(0),
 });
 
+function hydrateExecutionPolicy(raw: unknown, legacyDualReview: boolean | undefined, storedTeam: boolean) {
+  const values = z.record(z.string(), z.unknown()).safeParse(raw).data ?? {};
+  const policy = { ...DEFAULT_EXECUTION_POLICY, dualReview: legacyDualReview ?? DEFAULT_EXECUTION_POLICY.dualReview };
+  const missing: string[] = [];
+  const invalid: string[] = [];
+  for (const key of executionPolicyFields.keyof().options) {
+    if (!Object.hasOwn(values, key)) {
+      if (key !== "dualReview" || legacyDualReview === undefined) missing.push(key);
+      continue;
+    }
+    const parsed = executionPolicyFields.shape[key].safeParse(values[key]);
+    if (parsed.success) Object.assign(policy, { [key]: parsed.data });
+    else {
+      invalid.push(key);
+      Object.assign(policy, { [key]: DEFAULT_EXECUTION_POLICY[key] });
+    }
+  }
+  if (!executionPolicySchema.safeParse(policy).success) {
+    // The pair is jointly invalid. Do not lose the unrelated valid settings.
+    invalid.push("batchMinTasks/batchMaxTasks");
+    policy.batchMinTasks = DEFAULT_EXECUTION_POLICY.batchMinTasks;
+    policy.batchMaxTasks = DEFAULT_EXECUTION_POLICY.batchMaxTasks;
+  }
+  if (storedTeam && (missing.length || invalid.length)) {
+    const details = [
+      missing.length ? `missing: ${missing.join(", ")}` : "",
+      invalid.length ? `invalid: ${invalid.join(", ")}` : "",
+    ].filter(Boolean).join("; ");
+    console.warn(`[harness] Stored execution policy uses defaults (${details}).`);
+  }
+  return policy;
+}
+
 export const teamSchema = teamSelectionSchema.extend({
   dualReview: z.boolean().optional().catch(undefined),
-  executionPolicy: executionPolicyFields.partial().catch({}).default({}),
+  executionPolicy: z.unknown().optional(),
   cascades: z.unknown().optional(),
   cascadeRevision: z.int().min(0).catch(0).default(0),
-}).catch(() => ({ activeTemplateId: "balanced", roleOverrides: {}, executionPolicy: {}, cascades: undefined, cascadeRevision: 0 }))
-  .transform(({ dualReview, executionPolicy, cascades, cascadeRevision, ...team }) => {
-    const policy = { ...DEFAULT_EXECUTION_POLICY, dualReview: dualReview ?? DEFAULT_EXECUTION_POLICY.dualReview, ...executionPolicy };
-    const validated = executionPolicySchema.safeParse(policy);
-    return {
-      ...team,
-      executionPolicy: validated.data ?? {
-        ...policy,
-        batchMinTasks: DEFAULT_EXECUTION_POLICY.batchMinTasks,
-        batchMaxTasks: DEFAULT_EXECUTION_POLICY.batchMaxTasks,
-      },
-      ...cascadesState(cascades),
-      cascadeRevision,
-    };
-  });
+}).optional().catch(undefined).transform((stored) => {
+  const { dualReview, executionPolicy, cascades, cascadeRevision, ...team } = stored ?? {
+    activeTemplateId: "balanced", roleOverrides: {}, cascadeRevision: 0,
+    dualReview: undefined, executionPolicy: undefined, cascades: undefined,
+  };
+  return {
+    ...team,
+    executionPolicy: hydrateExecutionPolicy(executionPolicy, dualReview, stored !== undefined),
+    ...cascadesState(cascades),
+    cascadeRevision,
+  };
+});
 
 function cascadesState(raw: unknown): { cascades?: z.infer<typeof cascadesSchema>; cascadesInvalid?: unknown } {
   // Only a missing property means "no stored cascades"; null or any non-cascade value is invalid.

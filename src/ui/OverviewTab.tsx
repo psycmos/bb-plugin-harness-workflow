@@ -6,6 +6,7 @@ import { cn } from "../../lib/utils";
 import {
   Badge,
   EmptyState,
+  InfoDisclosure,
   Panel,
   formatTime,
   pendingAttentionCount,
@@ -35,7 +36,8 @@ const SOURCE_LABEL: Record<HarnessAlert["source"], { en: string; pt: string }> =
 export function OverviewTab() {
   const { locale, m, overview } = useHarness();
   const t = useT(locale);
-  const connected = overview?.integrations.filter((item) => item.status === "connected").length ?? 0;
+  const integrations = overview?.integrations ?? [];
+  const connected = integrations.filter((item) => item.status === "connected").length;
   // `null`: the store reply has not arrived. Afterwards the integrations probe is checking, ready or unavailable.
   const integrationsState = overview === null ? null : overview.integrationsState ?? "ready";
   const integrationsReady = integrationsState === "ready";
@@ -70,7 +72,7 @@ export function OverviewTab() {
     { label: m.overview.pendingAttention, value: pending, hint: attentionHint },
     {
       label: m.overview.connectedIntegrations,
-      value: integrationsReady ? `${connected} / 3` : "–",
+      value: integrationsReady && integrations.length > 0 ? `${connected} / ${integrations.length}` : "–",
       hint: overview === null ? m.common.loading
         : !integrationsReady ? integrationsPlaceholder
         : overview.mode === "enhanced" ? m.overview.enhanced : m.overview.standalone,
@@ -105,7 +107,10 @@ export function OverviewTab() {
             {kpi.label === m.overview.errorsAndAlerts && watchdog && (
               <div className="mt-1 text-xs text-muted-foreground">
                 <div>{m.watchdog.policies[watchdog.policy]} · {m.watchdog.alerts} {watchdog.softAlerts + watchdog.hardAlerts}</div>
-                <div>{m.watchdog.pendingReviews} {overview?.complianceSummary.pendingBlindReviews ?? 0}</div>
+                <InfoDisclosure label={m.watchdog.pendingReviews}
+                  heading={<span>{m.watchdog.pendingReviews} {overview?.complianceSummary.pendingBlindReviews ?? 0}</span>}>
+                  {m.parametersAndContracts.pendingBlindReviewsHelp}
+                </InfoDisclosure>
               </div>
             )}
           </div>
