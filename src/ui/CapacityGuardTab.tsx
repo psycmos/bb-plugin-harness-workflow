@@ -146,15 +146,23 @@ function ContextWatchdogPanel() {
                 <ul className="divide-y divide-border">
                   {[...watchdog.snapshots].reverse().map((snapshot) => {
                     const { level } = evaluateContextBudget(snapshot, watchdog.config);
+                    const { softTokens, softPercent, hardTokens, hardPercent } = watchdog.config;
+                    const [tokenLimit, percentLimit] = level === "hard" ? [hardTokens, hardPercent] : [softTokens, softPercent];
+                    const byTokens = snapshot.usedTokens >= tokenLimit;
+                    const byPercent = snapshot.percent >= percentLimit;
+                    const trigger = level === "ok" ? null : byTokens && byPercent ? labels.trigger.both
+                      : byTokens ? labels.trigger.tokens : labels.trigger.percent;
                     return (
                       <li key={snapshot.threadId} className="flex flex-wrap items-center justify-between gap-x-3 gap-y-1 py-2">
                         <div className="min-w-0 [overflow-wrap:anywhere]">
                           {snapshot.title && <div className="text-sm font-medium">{snapshot.title}</div>}
                           <div className="font-mono text-xs text-muted-foreground">{snapshot.threadId}</div>
-                          <div className="text-xs text-muted-foreground">{numbers.format(snapshot.usedTokens)} tokens</div>
+                          <div className="text-xs text-muted-foreground">
+                            {numbers.format(snapshot.usedTokens)} / {numbers.format(snapshot.modelContextWindow)} tokens
+                          </div>
                         </div>
                         <Badge tone={level === "hard" ? "high" : level === "soft" ? "medium" : "info"}>
-                          {numbers.format(snapshot.percent)}% · {labels.levels[level]}
+                          {numbers.format(snapshot.percent)}% · {labels.levels[level]}{trigger === null ? "" : ` · ${trigger}`}
                         </Badge>
                       </li>
                     );

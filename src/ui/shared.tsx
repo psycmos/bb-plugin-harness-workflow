@@ -89,6 +89,23 @@ export interface HarnessAlert {
   detail: string;
   timestamp: string;
 }
+export interface ActiveGraphRun {
+  runId: string;
+  graphId: string;
+  status: "running" | "waiting-human";
+  startedAt: string | null;
+}
+export type IntegrationsState = "pending" | "ready" | "error";
+export interface OverviewRuntimeResult {
+  integrations: IntegrationHealth[];
+  mode: "standalone" | "enhanced";
+  modelsCount: number;
+  poolCapacity: PoolCapacitySnapshot;
+  /** `null` when Graph Studio cannot be read: the card stays hidden. */
+  activeGraphRuns: ActiveGraphRun[] | null;
+  integrationsState: "ready" | "error";
+  detail?: string;
+}
 export interface OverviewResult {
   locale: Locale;
   mode: "standalone" | "enhanced";
@@ -103,6 +120,10 @@ export interface OverviewResult {
   attentionSummary?: AttentionSummary;
   watchdogSummary: WatchdogSummary;
   complianceSummary: ComplianceSummary;
+  /** Absent only in legacy replies that already carry the integrations: read as `ready`. */
+  integrationsState?: IntegrationsState;
+  interactionEvents?: "subscribed" | "unavailable";
+  activeGraphRuns?: ActiveGraphRun[] | null;
 }
 export interface AttentionListResult {
   items: AttentionItem[];
@@ -180,6 +201,7 @@ export interface GuardUpdateInput {
 
 export type HarnessRpcContract = {
   readonly get_overview: Method<null, OverviewResult>;
+  readonly get_overview_runtime: Method<{ refresh?: boolean } | null, OverviewRuntimeResult>;
   readonly set_locale: Method<{ locale: Locale }, { locale: Locale }>;
   readonly team_get: Method<null, TeamResult>;
   readonly team_apply_template: Method<{ templateId: string; clearOverrides?: boolean }, Pick<TeamResult, "activeTemplateId" | "roleOverrides" | "effectivePolicy">>;
@@ -260,7 +282,10 @@ const HarnessContext = createContext<HarnessContextValue | null>(null);
 export function HarnessProvider({ children }: { children: ReactNode }) {
   const rpc = useHarnessRpc();
   const [locale, setLocaleState] = useState<Locale>("en");
-  const [overview, setOverview] = useState<OverviewResult | null>(null);
+  const [storeOverview, setOverview] = useState<OverviewResult | null>(null);
+  const [overviewRuntime, setOverviewRuntime] = useState<OverviewRuntimeResult | null>(null);
+  const [overviewRuntimeFailed, setOverviewRuntimeFailed] = useState(false);
+  const forceRuntimeRefresh = useRef(false);
   const [team, setTeam] = useState<TeamResult | null>(null);
   const [decisor, setDecisor] = useState<DecisorListResult | null>(null);
   const [guard, setGuard] = useState<GuardResult | null>(null);
@@ -282,6 +307,38 @@ export function HarnessProvider({ children }: { children: ReactNode }) {
     );
     return () => { active = false; };
   }, [rpc, tick, overviewTick]);
+
+  // Slow integration probes arrive on their own: the store data above never waits for them.
+  useEffect(() => {
+    let active = true;
+    const refresh = forceRuntimeRefresh.current;
+    forceRuntimeRefresh.current = false;
+    Promise.resolve().then(() => rpc.call("get_overview_runtime", refresh ? { refresh: true } : null)).then(
+      (value) => { if (active) { setOverviewRuntime(value); setOverviewRuntimeFailed(false); } },
+      () => { if (active) setOverviewRuntimeFailed(true); },
+    );
+    return () => { active = false; };
+  }, [rpc, tick]);
+
+  const overview = useMemo<OverviewResult | null>(() => {
+    if (storeOverview === null) return null;
+    if (overviewRuntime !== null) {
+      const { detail: _detail, ...runtime } = overviewRuntime;
+      if (overviewRuntime.integrationsState === "error") return { ...storeOverview, integrationsState: "error" };
+      // The store reply carries integration alerts only when its memo was warm: add the ones it could not know.
+      const known = new Set(storeOverview.alerts.map(({ id }) => id));
+      const title = getMessages(storeOverview.locale).overview.alertTitles.integrationUnavailable;
+      const now = new Date().toISOString();
+      const extra = runtime.integrations
+        .filter(({ id, status }) => status === "unavailable" && !known.has(id))
+        .map(({ id, detail }): HarnessAlert => ({ id, detail: `${id}: ${detail}`, severity: "info", source: "integration", title, timestamp: now }));
+      const alerts = [...storeOverview.alerts, ...extra]
+        .sort((a, b) => Date.parse(b.timestamp) - Date.parse(a.timestamp)).slice(0, 20);
+      return { ...storeOverview, ...runtime, alerts, integrationsState: "ready" };
+    }
+    const base = storeOverview.integrationsState ?? "ready";
+    return { ...storeOverview, integrationsState: base === "ready" ? "ready" : overviewRuntimeFailed ? "error" : base };
+  }, [storeOverview, overviewRuntime, overviewRuntimeFailed]);
 
   useEffect(() => {
     let active = true;
@@ -327,14 +384,19 @@ export function HarnessProvider({ children }: { children: ReactNode }) {
     return () => { active = false; };
   }, [rpc, tick]);
 
-  const refresh = useCallback(() => setTick((value) => value + 1), []);
+  const bump = useCallback(() => setTick((value) => value + 1), []);
+  // An explicit refresh from the UI also drops the server-side integrations memo.
+  const refresh = useCallback(() => {
+    forceRuntimeRefresh.current = true;
+    bump();
+  }, [bump]);
   const onChanged = useCallback((payload: unknown) => {
     const topic = payload && typeof payload === "object" && "topic" in payload ? payload.topic : null;
     if (topic === "watchdog") setWatchdogTick((value) => value + 1);
     if (topic === "watchdog" || topic === "dispatch" || topic === "compliance") {
       setOverviewTick((value) => value + 1);
-    } else refresh();
-  }, [refresh]);
+    } else bump();
+  }, [bump]);
   useRealtime("harness-changed", onChanged);
 
   const setLocale = useCallback(async (next: Locale) => {

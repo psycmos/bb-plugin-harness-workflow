@@ -15,6 +15,7 @@ import { localizeIntegrationDetail } from "./src/i18n/pt";
 import {
   probeOptionalIntegrations, type BbRuntimeProbe, type DiscoveredProviderModel, type GraphStudioGraphsReader,
 } from "./src/adapters";
+import { readActiveGraphRuns, type ActiveGraphRunsSnapshot } from "./src/adapters/integrations";
 import {
   AttentionItemSchema, AttentionKindSchema, AttentionOptionSchema, AttentionSeveritySchema,
   AttentionStatusSchema, AttentionSummarySchema, CrewAttentionItemSchema, resolveAttentionItem, summarizeAttention,
@@ -30,6 +31,7 @@ import {
   taskAssignmentSchema, tierSchema, validationResultSchema, waveAssignmentResultSchema,
 } from "./src/engine";
 import { DEFAULT_EXECUTION_POLICY, executionPolicyFields, executionPolicySchema } from "./src/engine/model-catalog";
+import { cascadeEntrySchema, cascadesSchema, effectiveCascades, MAX_CASCADE_ENTRIES, seedCascades } from "./src/engine/cascade";
 import {
   appendAuditEvent, evaluateCommand, GuardAuditEventSchema, GuardConfigSchema, GuardModeSchema,
   GuardRulePackIdSchema, GuardSeveritySchema, GUARD_RULE_PACKS, summarizeGuardEvents,
@@ -89,6 +91,14 @@ const alertSchema = z.object({
   detail: z.string(),
   timestamp: z.string(),
 });
+const integrationsStateSchema = z.enum(["pending", "ready", "error"]);
+const activeGraphRunSchema = z.object({
+  runId: z.string(),
+  graphId: z.string(),
+  status: z.enum(["running", "waiting-human"]),
+  startedAt: z.string().nullable(),
+});
+const MAX_ACTIVE_GRAPH_RUNS = 6;
 const telemetrySchema = z.object({
   total: z.number(),
   byVariant: z.record(triageVariantSchema, z.number()),
@@ -127,6 +137,18 @@ const teamStateSchema = z.object({
   catalog: catalogStatusSchema.optional(),
   pendingCatalogOverrides: z.array(pendingCatalogOverrideSchema).optional(),
 });
+const cascadeViewEntrySchema = cascadeEntrySchema.extend({ unknown: z.literal(true).optional() }).loose();
+const cascadeViewSchema = z.object({
+  workerCascade: z.array(cascadeViewEntrySchema),
+  reserveCascade: z.array(cascadeViewEntrySchema),
+  reviewerCascade: z.array(cascadeViewEntrySchema),
+});
+const cascadeStateFields = {
+  cascades: cascadeViewSchema.nullable(),
+  cascadeVersion: z.literal(1),
+  cascadeRevision: z.number().int().min(0),
+  cascadeSource: z.enum(["stored", "seed", "invalid"]),
+};
 const assignmentInput = z.object({
   content: z.string().min(1).max(MAX_PLAN_SIZE),
   wave: z.number().int().positive().optional(),
@@ -251,6 +273,21 @@ export const rpcContract = defineRpcContract({
       complianceSummary: ComplianceSummarySchema,
       alerts: z.array(alertSchema).max(20),
       catalog: catalogStatusSchema.optional(),
+      integrationsState: integrationsStateSchema,
+      interactionEvents: z.enum(["subscribed", "unavailable"]),
+    }),
+  },
+  get_overview_runtime: {
+    input: z.union([z.null(), z.object({ refresh: z.boolean().optional() })]),
+    output: z.object({
+      integrations: z.array(integrationSchema),
+      mode: z.enum(["standalone", "enhanced"]),
+      modelsCount: z.number(),
+      poolCapacity: poolCapacitySchema,
+      /** `null` when Graph Studio cannot be read; the card is hidden then. */
+      activeGraphRuns: z.array(activeGraphRunSchema).max(MAX_ACTIVE_GRAPH_RUNS).nullable(),
+      integrationsState: z.enum(["ready", "error"]),
+      detail: z.string().optional(),
     }),
   },
   set_locale: {
@@ -260,6 +297,8 @@ export const rpcContract = defineRpcContract({
   team_get: {
     input: z.null(),
     output: teamStateSchema.extend({
+      ...cascadeStateFields,
+      triager: z.string(),
       models: z.array(catalogModelSchema),
       templates: z.array(schedulingTemplateSchema),
       roleGuide: z.array(roleGuideEntrySchema),
@@ -280,6 +319,18 @@ export const rpcContract = defineRpcContract({
   team_set_execution_policy: {
     input: z.union([executionPolicyFields.partial(), z.strictObject({ reset: z.literal(true) })]),
     output: z.object({ executionPolicy: executionPolicySchema }),
+  },
+  team_set_cascade: {
+    input: z.strictObject({
+      list: z.enum(["workerCascade", "reserveCascade", "reviewerCascade"]),
+      entries: z.array(cascadeEntrySchema).max(MAX_CASCADE_ENTRIES),
+      expectedRevision: z.int().min(0).optional(),
+    }),
+    output: z.object({ cascades: cascadesSchema, cascadeRevision: z.number().int().min(0), cascadeSource: z.enum(["stored", "seed"]) }),
+  },
+  team_reset_cascades: {
+    input: z.null(),
+    output: z.object({ cascades: cascadesSchema, cascadeRevision: z.number().int().min(0), cascadeSource: z.enum(["stored", "seed"]) }),
   },
   decisor_triage: {
     input: z.object({ request: z.string().trim().min(1).max(4000) }),
@@ -1515,6 +1566,85 @@ async function readAndValidateRoleCatalog(roleCatalogPath: string | null): Promi
   return { ok: true, status: { state: "ok", error: null }, overrides };
 }
 
+const RUNTIME_TTL_MS = 30_000;
+const RUNTIME_TIMEOUT_MS = 12_000;
+const GRAPH_RUNS_TTL_MS = 60_000;
+const THREAD_STATE_TTL_MS = 60_000;
+const THREAD_FILTER_BUDGET_MS = 4_000;
+const THREAD_FILTER_CONCURRENCY = 6;
+
+/** Memo with a TTL and in-flight dedupe. Failures are never cached; `invalidate` also detaches a flight in progress. */
+export function createRuntimeCache<T>({ ttlMs = RUNTIME_TTL_MS, now = () => Date.now() }: {
+  ttlMs?: number; now?: () => number;
+} = {}) {
+  let entry: { value: T; expiresAt: number } | undefined;
+  let inflight: Promise<T> | undefined;
+  let generation = 0;
+  const peek = (): T | undefined => (entry !== undefined && now() < entry.expiresAt ? entry.value : undefined);
+  return {
+    peek,
+    pending: () => inflight !== undefined,
+    invalidate() {
+      generation++;
+      entry = undefined;
+      inflight = undefined;
+    },
+    get(load: () => Promise<T>): Promise<T> {
+      const fresh = peek();
+      if (fresh !== undefined) return Promise.resolve(fresh);
+      if (inflight) return inflight;
+      const mine = generation;
+      const flight: Promise<T> = load().then((value) => {
+        if (mine === generation) entry = { value, expiresAt: now() + ttlMs };
+        return value;
+      }).finally(() => {
+        if (inflight === flight) inflight = undefined;
+      });
+      inflight = flight;
+      return flight;
+    },
+  };
+}
+
+export type InteractionLifecycle = {
+  threadId: string; interactionId: string; status: "pending" | "resolving" | "resolved" | "interrupted"; question: string;
+};
+const interactionStatusSchema = z.enum(["pending", "resolving", "resolved", "interrupted"]);
+const userQuestionPayloadSchema = z.object({
+  kind: z.literal("user_question"),
+  questions: z.array(z.object({ prompt: z.string() })).min(1),
+});
+const interactionEnvelopeSchema = z.object({
+  threadId: z.string().min(1),
+  interaction: z.object({
+    id: z.string().min(1), status: interactionStatusSchema, payload: z.object({ kind: z.string() }).passthrough(),
+  }).passthrough(),
+});
+const userQuestionEnvelopeSchema = z.object({
+  threadId: z.string().min(1), interactionId: z.string().min(1), status: interactionStatusSchema, payload: userQuestionPayloadSchema,
+});
+
+/**
+ * Normalises `system/interaction/lifecycle` and `system/userQuestion/lifecycle` payloads (bare, or wrapped in
+ * `{ payload }` / `{ params }`). Only user questions count: any other interaction kind or malformed input is `null`.
+ */
+export function normalizeInteractionEvent(payload: unknown): InteractionLifecycle | null {
+  const wrapper = z.object({ payload: z.unknown(), params: z.unknown() }).safeParse(payload).data;
+  const body = wrapper?.payload ?? wrapper?.params ?? payload;
+  const joinQuestion = (questions: { prompt: string }[]) => questions.map(({ prompt }) => prompt).join(" / ");
+  const nested = interactionEnvelopeSchema.safeParse(body);
+  if (nested.success) {
+    const { threadId, interaction } = nested.data;
+    const question = userQuestionPayloadSchema.safeParse(interaction.payload);
+    if (!question.success) return null;
+    return { threadId, interactionId: interaction.id, status: interaction.status, question: joinQuestion(question.data.questions) };
+  }
+  const flat = userQuestionEnvelopeSchema.safeParse(body);
+  if (!flat.success) return null;
+  const { threadId, interactionId, status, payload: question } = flat.data;
+  return { threadId, interactionId, status, question: joinQuestion(question.questions) };
+}
+
 export function createHarnessService({
   store, probe = { listPlugins: async () => [] }, defaultLocale = "en",
   spawnThread = spawnBbThread, tellThread = tellBbThread, pluginDir = resolvePluginDir(),
@@ -1526,6 +1656,9 @@ export function createHarnessService({
   harvestDir = null,
   promptRoots = [],
   now = () => Date.now(),
+  runtimeTtlMs = RUNTIME_TTL_MS,
+  runtimeTimeoutMs = RUNTIME_TIMEOUT_MS,
+  monitorThreadAlive,
 }: {
   store: ReturnType<typeof createHarnessStore>;
   probe?: BbRuntimeProbe;
@@ -1542,6 +1675,10 @@ export function createHarnessService({
   harvestDir?: string | null;
   promptRoots?: readonly string[];
   now?: () => number;
+  runtimeTtlMs?: number;
+  runtimeTimeoutMs?: number;
+  /** Liveness reader for the Context Monitor filter (`false` = archived/deleted). Without it the filter is off (fail-open). */
+  monitorThreadAlive?: (threadId: string) => Promise<boolean | null>;
 }) {
   let purgedMappedOverrides = 0;
   let initialPurgeDone = false;
@@ -1609,7 +1746,7 @@ export function createHarnessService({
     return result;
   }
 
-  async function runtime() {
+  async function loadRuntime() {
     const state = await probeOptionalIntegrations(probe, { listGraphStudioGraphs });
     const catalog = mergeDynamicModels(DEFAULT_MODELS, state.models);
     const liveIds = new Set(state.models.map(({ id }) => id));
@@ -1619,6 +1756,69 @@ export function createHarnessService({
       ...state, catalog, liveModels, liveCodingModels,
       assignmentModels: liveCodingModels.length > 0 ? liveCodingModels : catalog,
     };
+  }
+  const runtimeCache = createRuntimeCache<Awaited<ReturnType<typeof loadRuntime>>>({ ttlMs: runtimeTtlMs, now });
+  let runtimeFailed = false;
+  function runtime() {
+    return runtimeCache.get(loadRuntime).then((value) => {
+      runtimeFailed = false;
+      return value;
+    }, (error: unknown) => {
+      runtimeFailed = true;
+      throw error;
+    });
+  }
+
+  // Active `onda-limitada` runs: the card and the scope of native question events share one 60 s read.
+  const graphRunsCache = createRuntimeCache<ActiveGraphRunsSnapshot | null>({ ttlMs: GRAPH_RUNS_TTL_MS, now });
+  const readGraphRuns = () => graphRunsCache.get(() => readActiveGraphRuns(probe));
+  async function isWaveChildThread(threadId: string): Promise<boolean> {
+    try {
+      return (await readGraphRuns())?.childThreadIds.includes(threadId) === true;
+    } catch {
+      return false;
+    }
+  }
+  let interactionEvents: "subscribed" | "unavailable" = "unavailable";
+  const setInteractionEventsState = (state: "subscribed" | "unavailable") => { interactionEvents = state; };
+
+  // Archived or deleted threads: best-effort, cached, fail-open (unknown, unreadable or no reader = alive).
+  const threadStates = new Map<string, { alive: boolean | null; expiresAt: number }>();
+  const threadLookups = new Map<string, Promise<void>>();
+  function lookupThread(threadId: string): Promise<void> {
+    const known = threadStates.get(threadId);
+    if (known && now() < known.expiresAt) return Promise.resolve();
+    let lookup = threadLookups.get(threadId);
+    if (!lookup) {
+      lookup = Promise.resolve().then(() => monitorThreadAlive!(threadId)).catch(() => null).then((alive) => {
+        threadStates.set(threadId, { alive, expiresAt: now() + THREAD_STATE_TTL_MS });
+      }).finally(() => threadLookups.delete(threadId));
+      threadLookups.set(threadId, lookup);
+    }
+    return lookup;
+  }
+  async function archivedThreadIds(ids: readonly string[], { lookup = true } = {}): Promise<Set<string>> {
+    const unique = [...new Set(ids)].filter((id) => SafeThreadIdSchema.safeParse(id).success);
+    if (!monitorThreadAlive || unique.length === 0) return new Set();
+    if (lookup) {
+      const queue = unique.filter((id) => {
+        const known = threadStates.get(id);
+        return !known || now() >= known.expiresAt;
+      });
+      const workers = Array.from({ length: Math.min(THREAD_FILTER_CONCURRENCY, queue.length) }, async () => {
+        for (let id = queue.shift(); id !== undefined; id = queue.shift()) await lookupThread(id);
+      });
+      let timer: ReturnType<typeof setTimeout> | undefined;
+      await Promise.race([
+        Promise.all(workers),
+        new Promise<void>((done) => { timer = setTimeout(done, THREAD_FILTER_BUDGET_MS); }),
+      ]);
+      clearTimeout(timer);
+    }
+    return new Set(unique.filter((id) => {
+      const known = threadStates.get(id);
+      return known !== undefined && known.alive === false && now() < known.expiresAt;
+    }));
   }
 
   async function readCrewItems() {
@@ -1658,6 +1858,42 @@ export function createHarnessService({
     });
   }
 
+  function cascadeContext(team: HarnessTeam, catalog: typeof DEFAULT_MODELS, liveCodingModels: typeof DEFAULT_MODELS) {
+    const templates = resolveTeamTemplates(catalog, liveCodingModels);
+    const template = templates.find(({ id }) => id === team.activeTemplateId) ?? templates[0];
+    const { scheduling } = withSchedulingPolicy(template);
+    return { template, scheduling };
+  }
+
+  function setCascade(input: z.infer<typeof rpcContract.team_set_cascade.input>) {
+    return mutate(async () => {
+      const { catalog, liveCodingModels } = await runtime();
+      const known = new Set(catalog.map(({ id }) => id));
+      for (const { modelId } of input.entries) if (!known.has(modelId)) throw new Error(`Unknown model: ${modelId}`);
+      const team = await store.getTeam();
+      if (input.expectedRevision !== undefined && input.expectedRevision !== team.cascadeRevision) {
+        throw new Error("Cascade revision changed");
+      }
+      if (team.cascadesInvalid !== undefined) throw new Error("Stored cascades are invalid; reset them first");
+      const { template, scheduling } = cascadeContext(team, catalog, liveCodingModels);
+      const base = team.cascades ?? seedCascades(template, catalog, scheduling);
+      const cascades = cascadesSchema.parse({ ...base, [input.list]: input.entries });
+      const saved = await store.setTeam({ ...team, cascades });
+      return { cascades: saved.cascades!, cascadeRevision: saved.cascadeRevision, cascadeSource: "stored" as const };
+    });
+  }
+
+  function resetCascades() {
+    return mutate(async () => {
+      const { catalog, liveCodingModels } = await runtime();
+      const team = await store.getTeam();
+      const { cascades: _dropped, cascadesInvalid: _invalid, ...rest } = team;
+      const saved = await store.setTeam(rest);
+      const { template, scheduling } = cascadeContext(saved, catalog, liveCodingModels);
+      return { cascades: seedCascades(template, catalog, scheduling), cascadeRevision: saved.cascadeRevision, cascadeSource: "seed" as const };
+    });
+  }
+
   const guardHistory = (events: z.infer<typeof GuardAuditEventSchema>[]) => ({ events, summary: summarizeGuardEvents(events) });
   const triageHistory = (records: z.infer<typeof triageRecordSchema>[]) => ({ records, telemetry: summarizeTriageTelemetry(records) });
   const errorMessage = (error: unknown) => error instanceof Error ? error.message : String(error);
@@ -1675,9 +1911,23 @@ export function createHarnessService({
     });
   }
 
+  // Context Monitor without archived/deleted threads. Called inside `mutate` with `prune: false`: no BB lookups, no nested write.
+  async function loadWatchdog({ prune }: { prune: boolean }) {
+    const [config, stored] = await Promise.all([store.getWatchdogConfig(), store.getWatchdogSnapshots()]);
+    const dead = await archivedThreadIds(stored.map(({ threadId }) => threadId), { lookup: prune });
+    const snapshots = dead.size === 0 ? stored : stored.filter(({ threadId }) => !dead.has(threadId));
+    if (prune && dead.size > 0) {
+      await mutate(async () => {
+        const current = await store.getWatchdogSnapshots();
+        const kept = current.filter(({ threadId }) => !dead.has(threadId));
+        if (kept.length !== current.length) await store.setWatchdogSnapshots(kept);
+      }).catch(() => undefined);
+    }
+    return { config, snapshots, summary: summarizeWatchdog(snapshots, config), dead };
+  }
   async function watchdogStateForStore() {
-    const [config, snapshots] = await Promise.all([store.getWatchdogConfig(), store.getWatchdogSnapshots()]);
-    return { config, snapshots, summary: summarizeWatchdog(snapshots, config) };
+    const { config, snapshots, summary } = await loadWatchdog({ prune: true });
+    return { config, snapshots, summary };
   }
 
   async function contextSnapshot(input: z.infer<typeof contextMetrics>, config: z.infer<typeof WatchdogConfigSchema>, allowIncomplete = false) {
@@ -2750,10 +3000,24 @@ export function createHarnessService({
 
   const handlers = {
     async get_overview(_input: null) {
-      const [{ mode, integrations: runtimeIntegrations, capacity, catalog, crewAttention }, locale, { team, catalog: roleCatalog }, config, events, records, attentionItems, watchdog, receipts, findings] =
-        await Promise.all([runtime(), store.getLocale(defaultLocale), readTeamWithCatalog(), store.getGuardConfig(),
+      // Store data only: integrations come from the warm memo, or from `get_overview_runtime` when cold.
+      const warm = runtimeCache.peek();
+      const { mode, integrations: runtimeIntegrations, capacity, crewAttention } = warm ?? {
+        mode: "standalone" as const, integrations: [],
+        capacity: { source: "standalone" as const, available: false, pools: [], usageMap: {} },
+        crewAttention: [] as CrewAttentionItem[],
+      };
+      const modelsCount = warm?.catalog.length ?? DEFAULT_MODELS.length;
+      const integrationsState: z.infer<typeof integrationsStateSchema> = warm ? "ready" : runtimeFailed ? "error" : "pending";
+      const [locale, { team, catalog: roleCatalog }, config, events, records, attentionItems, watchdog, receipts, storedFindings] =
+        await Promise.all([store.getLocale(defaultLocale), readTeamWithCatalog(), store.getGuardConfig(),
           store.getGuardAudit(), store.getTriageRecords(), store.getAttentionItems(), watchdogStateForStore(),
           store.getDispatchReceipts(), store.getComplianceFindings()]);
+      const deadThreads = await archivedThreadIds(
+        storedFindings.filter(({ kind, threadId }) => kind.startsWith("context-") && threadId !== null).map(({ threadId }) => threadId!),
+      );
+      const findings = deadThreads.size === 0 ? storedFindings : storedFindings.filter(({ kind, threadId }) =>
+        !(kind.startsWith("context-") && threadId !== null && deadThreads.has(threadId)));
       const { alertTitles, vetoReasons: vetoLabels } = getMessages(locale).overview;
       const integrations = runtimeIntegrations.map((integration) => ({
         ...integration, detail: localizeIntegrationDetail(integration.detail, locale),
@@ -2782,12 +3046,48 @@ export function createHarnessService({
         })),
       ];
       return {
-        locale, mode, integrations, poolCapacity: capacity, modelsCount: catalog.length,
+        locale, mode, integrations, poolCapacity: capacity, modelsCount, integrationsState, interactionEvents,
         activeTemplateId: team.activeTemplateId, guardMode: config.mode, guardSummary: summarizeGuardEvents(events),
         watchdogSummary: watchdog.summary, complianceSummary: summarizeCompliance(receipts, findings),
         triageTelemetry, attentionSummary: summarizeAttention(attentionItems, crewAttention),
         alerts: alerts.reverse().sort((a, b) => Date.parse(b.timestamp) - Date.parse(a.timestamp)).slice(0, 20),
         catalog: roleCatalog.status,
+      };
+    },
+    async get_overview_runtime(input: RpcInput<"get_overview_runtime">) {
+      const request = rpcContract.get_overview_runtime.input.parse(input);
+      if (request?.refresh === true) {
+        runtimeCache.invalidate();
+        graphRunsCache.invalidate();
+      }
+      const locale = await store.getLocale(defaultLocale);
+      const work = Promise.all([runtime(), readGraphRuns().catch(() => null)]);
+      work.catch(() => undefined);
+      let timer: ReturnType<typeof setTimeout> | undefined;
+      const outcome = await Promise.race([
+        work.then(([state, graphRuns]) => ({ state, graphRuns }), () => "failed" as const),
+        new Promise<"timeout">((done) => { timer = setTimeout(() => done("timeout"), runtimeTimeoutMs); }),
+      ]);
+      clearTimeout(timer);
+      if (typeof outcome === "string") {
+        const pt = locale === "pt";
+        return {
+          integrations: [], mode: "standalone" as const, modelsCount: DEFAULT_MODELS.length,
+          poolCapacity: { source: "standalone" as const, available: false, pools: [], usageMap: {} },
+          activeGraphRuns: null, integrationsState: "error" as const,
+          detail: outcome === "timeout"
+            ? (pt ? `As integrações não responderam em ${Math.round(runtimeTimeoutMs / 1000)} s.` : `Integrations did not answer within ${Math.round(runtimeTimeoutMs / 1000)} s.`)
+            : (pt ? "Não foi possível ler as integrações." : "Could not read integrations."),
+        };
+      }
+      const { state, graphRuns } = outcome;
+      return {
+        integrations: state.integrations.map((integration) => ({
+          ...integration, detail: localizeIntegrationDetail(integration.detail, locale),
+        })),
+        mode: state.mode, modelsCount: state.catalog.length, poolCapacity: state.capacity,
+        activeGraphRuns: graphRuns === null ? null : graphRuns.runs.slice(0, MAX_ACTIVE_GRAPH_RUNS),
+        integrationsState: "ready" as const,
       };
     },
     async set_locale(input: RpcInput<"set_locale">) {
@@ -2797,8 +3097,13 @@ export function createHarnessService({
     async team_get(_input: null) {
       const [{ catalog, liveCodingModels }, { team, catalog: roleCatalog }] = await Promise.all([runtime(), readTeamWithCatalog()]);
       const { state, templates } = teamState(team, catalog, liveCodingModels);
+      const { template, scheduling } = cascadeContext(team, catalog, liveCodingModels);
+      const effective = effectiveCascades(team, template, catalog, scheduling);
       return {
-        ...state, catalog: roleCatalog.status, models: catalog, templates: templates.map(withSchedulingPolicy), roleGuide: [...DEFAULT_ROLE_GUIDE],
+        ...state,
+        cascades: effective.cascades, cascadeVersion: 1 as const, cascadeRevision: effective.revision,
+        cascadeSource: effective.source, triager: state.effectivePolicy.triager.id,
+        catalog: roleCatalog.status, models: catalog, templates: templates.map(withSchedulingPolicy), roleGuide: [...DEFAULT_ROLE_GUIDE],
       };
     },
     async team_apply_template(input: RpcInput<"team_apply_template">) {
@@ -2836,8 +3141,36 @@ export function createHarnessService({
       const patch = rpcContract.team_set_execution_policy.input.parse(input);
       return { executionPolicy: await updateExecutionPolicy(patch) };
     },
+    async team_set_cascade(input: RpcInput<"team_set_cascade">) {
+      return setCascade(rpcContract.team_set_cascade.input.parse(input));
+    },
+    async team_reset_cascades(input: RpcInput<"team_reset_cascades">) {
+      rpcContract.team_reset_cascades.input.parse(input);
+      return resetCascades();
+    },
     async team_set_override(input: RpcInput<"team_set_override">) {
       const { role, modelId } = rpcContract.team_set_override.input.parse(input);
+      const promoteList = role === "worker" ? "workerCascade" : role === "reviewer" ? "reviewerCascade" : null;
+      if (promoteList !== null && modelId !== null) {
+        const promoted = await mutate(async () => {
+          const stored = await store.getTeam();
+          if (!stored.cascades) return null;
+          const { catalog, liveCodingModels } = await runtime();
+          if (!catalog.some(({ id }) => id === modelId)) throw new Error(`Unknown model: ${modelId}`);
+          const { cascades } = stored;
+          const next = cascadesSchema.parse({
+            ...cascades,
+            [promoteList]: [{ modelId, enabled: true }, ...cascades[promoteList].filter((entry) => entry.modelId !== modelId)],
+            // A worker promoted from the reserve moves out of it: the lists cannot overlap.
+            ...(promoteList === "workerCascade" ? { reserveCascade: cascades.reserveCascade.filter((entry) => entry.modelId !== modelId) } : {}),
+          });
+          const saved = await store.setTeam({ ...stored, cascades: next });
+          const { catalog: roleCatalog, unmappedKvOverrides } = await readTeamWithCatalog({ inMutation: true });
+          const merged: HarnessTeam = { ...saved, roleOverrides: { ...unmappedKvOverrides, ...(roleCatalog.ok ? roleCatalog.overrides : {}) } };
+          return { ...teamState(merged, catalog, liveCodingModels).state, catalog: roleCatalog.status };
+        });
+        if (promoted !== null) return promoted;
+      }
       if (Object.hasOwn(ROLE_TO_CATALOG_PAPEL, role)) {
         throw new Error(
           `CATALOG_OVERRIDE_READONLY: Role "${role}" is managed by the read-only Git model catalog.`,
@@ -2918,7 +3251,7 @@ export function createHarnessService({
     async watchdog_report_context(input: RpcInput<"watchdog_report_context">) {
       const report = rpcContract.watchdog_report_context.input.parse(input);
       return mutate(async () => {
-        const { config, snapshots } = await watchdogStateForStore();
+        const { config, snapshots } = await loadWatchdog({ prune: false });
         const previous = snapshots.find(({ threadId }) => threadId === report.threadId);
         const title = report.title === undefined ? previous?.title : sanitizeAttentionText(report.title, 160);
         const observed = ThreadContextSnapshotSchema.parse({
@@ -3561,7 +3894,7 @@ export function createHarnessService({
     };
   }
 
-  return { ...handlers, checkGuard, diagnostics, purgeMappedRoleOverrides };
+  return { ...handlers, checkGuard, diagnostics, purgeMappedRoleOverrides, isWaveChildThread, setInteractionEventsState };
 }
 
 export default async function plugin(bb: BbPluginApi) {
@@ -3578,10 +3911,13 @@ export default async function plugin(bb: BbPluginApi) {
   // Host configuration only. An RPC caller's cwd locates relative files but never authorizes them.
   const promptRoots = (process.env.BB_HARNESS_PROMPT_ROOTS ?? join(homedir(), "handoffs"))
     .split(delimiter).map((root) => root.trim()).filter(isAbsolute);
-  const { checkGuard, diagnostics, purgeMappedRoleOverrides, ...handlers } = createHarnessService({
+  const {
+    checkGuard, diagnostics, purgeMappedRoleOverrides, isWaveChildThread, setInteractionEventsState, ...handlers
+  } = createHarnessService({
     store, pluginDir, probe: createBbRuntimeProbe(bb), defaultLocale: localeSchema.safeParse(defaultLocale).data,
     readThreadContext: readBbThreadContext, archiveThread: archiveBbThread,
     isThreadAlive: readBbThreadAlive,
+    monitorThreadAlive: process.env.VITEST ? undefined : readBbThreadAlive,
     taskRoundStore: process.env.VITEST ? null : createBbTaskRoundStore(),
     harvestDir: process.env.BB_HARNESS_HARVEST_DIR ?? null,
     promptRoots,
@@ -3590,7 +3926,14 @@ export default async function plugin(bb: BbPluginApi) {
   });
   await purgeMappedRoleOverrides();
   bb.rpc.register(rpcContract, handlers);
-  const service = { ...handlers, checkGuard, diagnostics, purgeMappedRoleOverrides };
+  const service = {
+    ...handlers, checkGuard, diagnostics, purgeMappedRoleOverrides,
+    // The CLI prints the integrations, so it waits for the memoised probe; the RPC answers from the store at once.
+    async get_overview(input: null) {
+      await handlers.get_overview_runtime(null).catch(() => undefined);
+      return handlers.get_overview(input);
+    },
+  };
   const eventShape = z.object({
     threadId: snapshotFields.threadId,
     title: snapshotFields.title,
@@ -3629,15 +3972,76 @@ export default async function plugin(bb: BbPluginApi) {
       // Provider telemetry is best effort, including storage and malformed payloads.
     }
   };
-  let unsubscribe: (() => unknown) | undefined;
+  // Native pending-question wake-up. Items are opened only for threads that are children of an active
+  // `onda-limitada` run (engine threads are reconciled by the engine under the same `interaction:<id>` key).
+  const closedInteractions = new Set<string>();
+  const rememberClosed = (id: string) => {
+    closedInteractions.add(id);
+    if (closedInteractions.size > 500) closedInteractions.delete(closedInteractions.values().next().value as string);
+  };
+  // Transitions are serialised per interaction id. A terminal state is recorded the moment it arrives, so a
+  // `pending` still reading the graphs re-checks it (and `active`) right before writing, and `resolved` then
+  // waits for any write already in flight before it dismisses the item.
+  const interactionChains = new Map<string, Promise<void>>();
+  const interactionEvent = async (payload: unknown) => {
+    try {
+      if (!active) return;
+      const event = normalizeInteractionEvent(payload);
+      if (!event || event.status === "resolving") return;
+      const { interactionId, threadId, status } = event;
+      const dedupeKey = `interaction:${interactionId}`;
+      const terminal = status !== "pending";
+      if (terminal) rememberClosed(interactionId);
+      const step = async () => {
+        try {
+          if (!terminal) {
+            if (closedInteractions.has(interactionId) || !active || !await isWaveChildThread(threadId)) return;
+            if (closedInteractions.has(interactionId) || !active) return;
+            await service.attention_add({
+              kind: "blocker", severity: "high", source: "agent",
+              title: "Pergunta pendente numa thread",
+              detail: sanitizeAttentionText(event.question, 600),
+              dedupeKey, replyThreadId: threadId,
+            });
+            return;
+          }
+          if (!active) return;
+          const { items } = await service.attention_list({ status: "open" });
+          const open = items.find((item) => item.dedupeKey === dedupeKey);
+          if (open) await service.attention_resolve({ id: open.id, status: "dismissed" });
+        } catch {
+          // Provider telemetry is best effort; on-demand reconciliation still covers a missed event.
+        }
+      };
+      const run = (interactionChains.get(interactionId) ?? Promise.resolve()).then(step);
+      interactionChains.set(interactionId, run);
+      await run;
+      if (interactionChains.get(interactionId) === run) interactionChains.delete(interactionId);
+    } catch {
+      // Best effort.
+    }
+  };
+  const stops: Array<() => unknown> = [];
+  const unsubscribe = () => Promise.all(stops.map((stop) => stop()));
   try {
     const events = (bb.sdk as { events?: ContextSubscriber }).events;
     if (typeof events?.subscribe === "function") {
-      void Promise.resolve(events.subscribe("thread/contextWindowUsage/updated", watchEvent)).then((stop) => {
-        if (typeof stop !== "function") return;
-        if (!active) return stop();
-        unsubscribe = () => stop();
-      }).catch(() => undefined);
+      const track = (subscription: unknown) => Promise.resolve(subscription).then((stop) => {
+        if (typeof stop !== "function") return false;
+        if (!active) { void stop(); return false; }
+        stops.push(() => stop());
+        return true;
+      }).catch(() => false);
+      void track(events.subscribe("thread/contextWindowUsage/updated", watchEvent));
+      void Promise.all(["system/interaction/lifecycle", "system/userQuestion/lifecycle"].map((name) => {
+        try {
+          return track(events.subscribe(name, interactionEvent));
+        } catch {
+          return Promise.resolve(false);
+        }
+      })).then((results) => {
+        if (results.some(Boolean)) setInteractionEventsState("subscribed");
+      });
     }
   } catch {
     // Hosts can omit event subscriptions or the SDK can still be binding.
@@ -3651,6 +4055,6 @@ export default async function plugin(bb: BbPluginApi) {
   });
   bb.onDispose(async () => {
     active = false;
-    try { await unsubscribe?.(); } catch { /* Optional host subscription. */ }
+    try { await unsubscribe(); } catch { /* Optional host subscription. */ }
   });
 }

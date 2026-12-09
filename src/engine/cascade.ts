@@ -1,0 +1,105 @@
+import { z } from "zod";
+import type { CatalogModel, TeamTemplate } from "./types";
+
+export const MAX_CASCADE_ENTRIES = 24;
+export const CASCADE_LISTS = ["workerCascade", "reserveCascade", "reviewerCascade"] as const;
+export type CascadeList = typeof CASCADE_LISTS[number];
+
+// D-H5-1 = (a): only these labs start ON in the seed; every other lab starts OFF.
+export const SEED_ENABLED_LABS = ["anthropic", "openai"] as const;
+
+export const cascadeEntrySchema = z.strictObject({ modelId: z.string().min(1), enabled: z.boolean() });
+export type CascadeEntry = z.infer<typeof cascadeEntrySchema>;
+
+const cascadeList = z.array(cascadeEntrySchema).max(MAX_CASCADE_ENTRIES).refine(
+  (list) => new Set(list.map(({ modelId }) => modelId)).size === list.length,
+  { message: "Duplicate model in cascade" },
+);
+
+export const cascadesSchema = z.strictObject({
+  workerCascade: cascadeList,
+  reserveCascade: cascadeList,
+  reviewerCascade: cascadeList,
+}).refine(
+  ({ workerCascade, reserveCascade }) => {
+    const reserve = new Set(reserveCascade.map(({ modelId }) => modelId));
+    return !workerCascade.some(({ modelId }) => reserve.has(modelId));
+  },
+  { path: ["reserveCascade"], message: "A model cannot be in both workerCascade and reserveCascade" },
+);
+export type Cascades = z.infer<typeof cascadesSchema>;
+
+export type ViewCascadeEntry = CascadeEntry & { unknown?: true };
+export type ViewCascades = Record<CascadeList, ViewCascadeEntry[]>;
+
+type SeedTemplate = Pick<TeamTemplate, "roles">;
+type SeedModel = Pick<CatalogModel, "id" | "lab" | "tiers" | "reviewerTiers" | "qualityScore">;
+type SeedScheduling = { readonly executorReserveOnly: readonly string[] };
+
+const labOn = (lab: string) => (SEED_ENABLED_LABS as readonly string[]).includes(lab);
+const byQuality = (a: SeedModel, b: SeedModel) => b.qualityScore - a.qualityScore || a.id.localeCompare(b.id);
+
+function ordered(first: string, rest: readonly SeedModel[], enabledFor: (model: SeedModel) => boolean, firstOn: boolean,
+  labs: ReadonlyMap<string, SeedModel>): CascadeEntry[] {
+  const seen = new Set<string>([first]);
+  const entries: CascadeEntry[] = [{ modelId: first, enabled: firstOn || (labs.has(first) && enabledFor(labs.get(first)!)) }];
+  for (const model of rest) {
+    if (seen.has(model.id)) continue;
+    seen.add(model.id);
+    entries.push({ modelId: model.id, enabled: enabledFor(model) });
+  }
+  return entries.slice(0, MAX_CASCADE_ENTRIES);
+}
+
+export function seedCascades(
+  template: SeedTemplate, models: readonly SeedModel[], scheduling: SeedScheduling,
+): Cascades {
+  const reserveIds = new Set(scheduling.executorReserveOnly);
+  const byId = new Map(models.map((model) => [model.id, model]));
+  const workers = models.filter((m) => m.tiers.length > 0 && !reserveIds.has(m.id)).sort(byQuality);
+  const reviewers = models.filter((m) => m.reviewerTiers.length > 0).sort(byQuality);
+  const enabled = (model: SeedModel) => labOn(model.lab);
+  const workerFirst = template.roles.worker;
+  const workerList = reserveIds.has(workerFirst)
+    ? workers.map((m) => ({ modelId: m.id, enabled: enabled(m) })).slice(0, MAX_CASCADE_ENTRIES)
+    : ordered(workerFirst, workers, enabled, false, byId);
+  return {
+    workerCascade: workerList,
+    reserveCascade: [...new Set(scheduling.executorReserveOnly)].map((modelId) => ({ modelId, enabled: true })),
+    reviewerCascade: ordered(template.roles.reviewer, reviewers, enabled, true, byId),
+  };
+}
+
+export function moveEntry<T>(list: readonly T[], index: number, delta: number): T[] {
+  const target = index + delta;
+  if (index < 0 || index >= list.length || target < 0 || target >= list.length || target === index) return [...list];
+  const next = [...list];
+  [next[index], next[target]] = [next[target], next[index]];
+  return next;
+}
+
+export function toggleEntry(list: readonly CascadeEntry[], index: number): CascadeEntry[] {
+  return list.map((entry, i) => i === index ? { ...entry, enabled: !entry.enabled } : { ...entry });
+}
+
+export function effectiveCascades(
+  stored: { cascades?: Cascades; cascadesInvalid?: unknown; cascadeRevision: number },
+  template: SeedTemplate, models: readonly SeedModel[], scheduling: SeedScheduling,
+): { cascades: ViewCascades | null; source: "stored" | "seed" | "invalid"; revision: number } {
+  // A stored-but-invalid value is never replaced by the seed: the caller must see it.
+  if (stored.cascadesInvalid !== undefined) return { cascades: null, source: "invalid", revision: stored.cascadeRevision };
+  const source = stored.cascades ? "stored" : "seed";
+  const base = stored.cascades ?? seedCascades(template, models, scheduling);
+  const known = new Set(models.map(({ id }) => id));
+  const annotate = (list: readonly CascadeEntry[]): ViewCascadeEntry[] =>
+    list.map((entry) => known.has(entry.modelId) ? { ...entry } : { ...entry, unknown: true as const });
+  return {
+    cascades: {
+      workerCascade: annotate(base.workerCascade),
+      reserveCascade: annotate(base.reserveCascade),
+      reviewerCascade: annotate(base.reviewerCascade),
+    },
+    source,
+    revision: stored.cascadeRevision,
+  };
+}

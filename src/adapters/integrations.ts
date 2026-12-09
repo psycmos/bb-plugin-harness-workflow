@@ -270,3 +270,67 @@ export async function probeOptionalIntegrations(
     integrations, capacity, models, errors, crewAttention,
   };
 }
+
+export const WAVE_GRAPH_ID = "onda-limitada";
+const ACTIVE_GRAPH_RUN_STATUSES = ["running", "waiting-human"] as const;
+const RUNS_PAGE_LIMIT = 200;
+const RUNS_MAX_PAGES = 5;
+const MAX_CHILD_THREADS = 500;
+
+export interface ActiveGraphRun {
+  runId: string;
+  graphId: string;
+  status: (typeof ACTIVE_GRAPH_RUN_STATUSES)[number];
+  startedAt: string | null;
+}
+
+export interface ActiveGraphRunsSnapshot {
+  runs: ActiveGraphRun[];
+  /** Child threads of the node runs of the active wave runs: the only threads the plugin raises questions for. */
+  childThreadIds: string[];
+}
+
+function isoTimestamp(value: unknown): string | null {
+  const millis = typeof value === "number" ? value : typeof value === "string" ? Date.parse(value) : NaN;
+  return Number.isFinite(millis) && millis > 0 ? new Date(millis).toISOString() : null;
+}
+
+/**
+ * Reads the active `onda-limitada` runs from Graph Studio (`listRuns`, read-only).
+ * `null` when Graph Studio cannot be reached; a partial read is never reported as complete.
+ */
+export async function readActiveGraphRuns(probe: BbRuntimeProbe): Promise<ActiveGraphRunsSnapshot | null> {
+  if (!probe.callPluginRpc) return null;
+  const byId = new Map<string, ActiveGraphRun>();
+  const childThreadIds = new Set<string>();
+  try {
+    for (const status of ACTIVE_GRAPH_RUN_STATUSES) {
+      let cursor: string | null = null;
+      for (let page = 0; page < RUNS_MAX_PAGES; page++) {
+        const payload = record(await probe.callPluginRpc(graphStudioId, "listRuns", {
+          status, limit: RUNS_PAGE_LIMIT, ...(cursor ? { cursor } : {}),
+        }));
+        if (!Array.isArray(payload?.runs)) return null;
+        for (const entry of payload.runs) {
+          const run = record(entry);
+          if (!run || typeof run.id !== "string" || run.graphId !== WAVE_GRAPH_ID || run.status !== status) continue;
+          byId.set(run.id, {
+            runId: run.id, graphId: WAVE_GRAPH_ID, status, startedAt: isoTimestamp(run.createdAt ?? run.startedAt),
+          });
+          for (const nodeRun of Array.isArray(run.nodeRuns) ? run.nodeRuns : []) {
+            const child = record(nodeRun)?.childThreadId;
+            if (typeof child === "string" && child !== "" && childThreadIds.size < MAX_CHILD_THREADS) childThreadIds.add(child);
+          }
+        }
+        const next: unknown = payload.nextCursor;
+        if (typeof next !== "string" || next === "") break;
+        if (page === RUNS_MAX_PAGES - 1) return null;
+        cursor = next;
+      }
+    }
+  } catch {
+    return null;
+  }
+  const runs = [...byId.values()].sort((a, b) => (b.startedAt ?? "").localeCompare(a.startedAt ?? ""));
+  return { runs, childThreadIds: [...childThreadIds] };
+}

@@ -22,6 +22,7 @@ const INTEGRATION_LABEL = {
   "firstmate-crew": "FirstMate Crew",
   "graph-studio": "Graph Studio",
 };
+const MAX_GRAPH_RUNS_SHOWN = 6;
 const SEVERITY_ORDER: Record<Severity, number> = { critical: 0, high: 1, medium: 2, info: 3 };
 const SOURCE_LABEL: Record<HarnessAlert["source"], { en: string; pt: string }> = {
   guard: { en: "Guard", pt: "Guarda" },
@@ -35,6 +36,11 @@ export function OverviewTab() {
   const { locale, m, overview } = useHarness();
   const t = useT(locale);
   const connected = overview?.integrations.filter((item) => item.status === "connected").length ?? 0;
+  // `null`: the store reply has not arrived. Afterwards the integrations probe is checking, ready or unavailable.
+  const integrationsState = overview === null ? null : overview.integrationsState ?? "ready";
+  const integrationsReady = integrationsState === "ready";
+  const integrationsPlaceholder = integrationsState === "error" ? m.common.unavailable : m.overview.checking;
+  const graphRuns = overview?.activeGraphRuns ?? null;
   const telemetry = overview?.triageTelemetry;
   const guard = overview?.guardSummary;
   const watchdog = overview?.watchdogSummary;
@@ -64,10 +70,16 @@ export function OverviewTab() {
     { label: m.overview.pendingAttention, value: pending, hint: attentionHint },
     {
       label: m.overview.connectedIntegrations,
-      value: `${connected} / 3`,
-      hint: overview === null ? m.common.loading : overview.mode === "enhanced" ? m.overview.enhanced : m.overview.standalone,
+      value: integrationsReady ? `${connected} / 3` : "–",
+      hint: overview === null ? m.common.loading
+        : !integrationsReady ? integrationsPlaceholder
+        : overview.mode === "enhanced" ? m.overview.enhanced : m.overview.standalone,
     },
-    { label: m.overview.availableModels, value: overview?.modelsCount ?? "–", hint: t("Catalog and ACP", "Catálogo e ACP") },
+    {
+      label: m.overview.availableModels,
+      value: overview?.modelsCount ?? "–",
+      hint: overview === null || integrationsReady ? t("Catalog and ACP", "Catálogo e ACP") : m.overview.localCatalog,
+    },
     {
       label: m.overview.decisions,
       value: telemetry?.total ?? "–",
@@ -100,6 +112,26 @@ export function OverviewTab() {
         ))}
       </section>
       <AttentionInbox />
+      {graphRuns !== null && (
+        <Panel title={m.overview.parallelGraphs} description={m.overview.parallelGraphsDescription}>
+          {graphRuns.length === 0 ? <EmptyState>{m.overview.parallelGraphsEmpty}</EmptyState> : (
+            <ul className="space-y-2" data-testid="active-graph-runs">
+              {graphRuns.slice(0, MAX_GRAPH_RUNS_SHOWN).map((run) => (
+                <li key={run.runId} className="flex flex-wrap items-center justify-between gap-2 rounded-md border border-border p-3">
+                  <div className="min-w-0 [overflow-wrap:anywhere]">
+                    <div className="font-mono text-sm">{run.runId}</div>
+                    <div className="text-xs text-muted-foreground">
+                      {run.graphId}
+                      {run.startedAt === null ? null : <> · <time dateTime={run.startedAt} title={run.startedAt}>{formatTime(run.startedAt, locale)}</time></>}
+                    </div>
+                  </div>
+                  <Badge tone={run.status === "waiting-human" ? "medium" : "info"}>{m.overview.graphRunStatus[run.status]}</Badge>
+                </li>
+              ))}
+            </ul>
+          )}
+        </Panel>
+      )}
       <div className="grid min-h-0 flex-1 grid-cols-1 gap-4 @4xl:grid-cols-2">
         <Panel
           title={m.overview.errorsAndAlerts}
@@ -162,6 +194,9 @@ export function OverviewTab() {
               );
             })}
             {overview === null ? <li className="text-sm text-muted-foreground">{m.common.loading}</li> : null}
+            {overview !== null && !integrationsReady
+              ? <li className="text-sm text-muted-foreground" data-testid="integrations-placeholder">{integrationsPlaceholder}</li>
+              : null}
           </ul>
           <div className="mt-3 flex items-start gap-2 text-xs text-muted-foreground">
             <Icon name="Info" className="mt-0.5 size-3.5 shrink-0" />

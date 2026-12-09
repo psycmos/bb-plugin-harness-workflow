@@ -124,7 +124,16 @@ afterAll(async () => {
 });
 
 function createHarnessService(options: Parameters<typeof rawCreateHarnessService>[0]) {
-  return rawCreateHarnessService({ roleCatalogPath: sharedCatalogPath, ...options });
+  const service = rawCreateHarnessService({ roleCatalogPath: sharedCatalogPath, ...options });
+  // `get_overview` answers from the store only (plus the warm memo). The assertions below read the integrations too,
+  // so this adapter warms the memo first, the way the UI's parallel `get_overview_runtime` call does.
+  return {
+    ...service,
+    async get_overview(input: null) {
+      await service.get_overview_runtime({ refresh: true });
+      return service.get_overview(input);
+    },
+  };
 }
 
 it("starts in standalone advisory mode with no stored state", async () => {
@@ -156,6 +165,7 @@ const mockModel = { id: "sample/new-model", provider: "sample", model: "new-mode
 const executionPolicyDefaults = {
   dualReview: false, dualReviewOnRework: false, maxSlots: 10, batchMinTasks: 4,
   batchMaxTasks: 6, batchMaxWaitMinutes: 6, maxReworkAttempts: 2,
+  intakeBatchSize: 4, intakeMaxWaitMinutes: 5,
 };
 
 function setup(
@@ -456,7 +466,7 @@ it("merges dynamic models and falls back only for unavailable catalog overrides"
     peixe: { modelo: mockModel.id, origem: "dono", desde: "2026-12-08", task: null },
     triador: { modelo: DEFAULT_MODELS[0].id, origem: "dono", desde: "2026-12-08", task: null },
   }), async (catalogPath) => {
-    const { service } = setup({ listPlugins: async () => [], listProviderModels: async () => discovered }, { roleCatalogPath: catalogPath });
+    const { service } = setup({ listPlugins: async () => [], listProviderModels: async () => discovered }, { roleCatalogPath: catalogPath, runtimeTtlMs: 0 });
     const base = await service.team_get(null);
     expect(base.templates).toHaveLength(4);
     expect(base.roleGuide).toHaveLength(7);
@@ -583,7 +593,7 @@ it("assigns a dynamic worker override from the catalog unless its pool usage exc
       listPlugins: async () => [{ id: "account-pool-balanced", status: "running" }],
       listProviderModels: async () => [mockModel, liveAlternative],
       callPluginRpc: async <T>() => ({ pools: [], usageMap: { [mockModel.id]: usage } }) as T,
-    }, { roleCatalogPath: catalogPath });
+    }, { roleCatalogPath: catalogPath, runtimeTtlMs: 0 });
     const chosen = await service.plan_assign({ content: plan });
     expect(chosen).toMatchObject({ ok: true, result: { assignments: [{ author: { modelId: mockModel.id } }] } });
     const excluded = await service.plan_assign({ content: plan, excludeProviders: ["SAMPLE"] });
@@ -843,7 +853,7 @@ it("returns an empty Crew mirror when the SDK is unbound, listing fails or Crew 
   }
 });
 
-it("registers 35 RPCs and one CLI with the SDK, honors defaults and broadcasts mutations", async () => {
+it("registers 37 RPCs and one CLI with the SDK, honors defaults and broadcasts mutations", async () => {
   const { bb, harness } = createFakePluginHost({ settings: { defaultLocale: "pt", defaultGuardMode: "enforce" } });
   const registerCli = vi.spyOn(bb.cli, "register");
   const onDispose = vi.spyOn(bb, "onDispose");
@@ -854,7 +864,7 @@ it("registers 35 RPCs and one CLI with the SDK, honors defaults and broadcasts m
       commands: expect.arrayContaining([expect.objectContaining({ name: "attention", usage: expect.stringContaining("bb harness attention clear") })]),
     }));
     expect(harness.registrations.rpcMethods).toEqual(Object.keys(rpcContract));
-    expect(harness.registrations.rpcMethods).toHaveLength(35);
+    expect(harness.registrations.rpcMethods).toHaveLength(38);
     expect(harness.registrations.settingsDescriptors).toEqual({
       defaultLocale: { type: "string", label: "Default language (en or pt)", default: "en" },
     });
@@ -1040,7 +1050,7 @@ it("reads and updates dual T3 review through the team RPC and templates CLI", as
     exitCode: 0, stdout: JSON.stringify({ dualReview: true }),
   });
   expect(await kv.get("harness:team")).toEqual({
-    activeTemplateId: "quality", roleOverrides: {}, executionPolicy: expect.objectContaining({ dualReview: true }),
+    activeTemplateId: "quality", roleOverrides: {}, executionPolicy: expect.objectContaining({ dualReview: true }), cascadeRevision: 1,
   });
   expect(await service.team_apply_template({ templateId: "economy", clearOverrides: true }))
     .toMatchObject({ dualReview: true });
@@ -1110,7 +1120,7 @@ it("retains the selected template but retires legacy KV overrides even when old 
     worker: "claude-code/claude-opus-5-5", integrator: "codex/gpt-6.2-astra",
   });
   expect(await kv.get("harness:team")).toEqual({
-    activeTemplateId: "quality", roleOverrides: {}, executionPolicy: executionPolicyDefaults,
+    activeTemplateId: "quality", roleOverrides: {}, executionPolicy: executionPolicyDefaults, cascadeRevision: 1,
   });
 });
 
@@ -1992,15 +2002,15 @@ it("records supported SDK context events passively and unsubscribes on disposal"
   let listener: Listener | undefined;
   const unsubscribe = vi.fn();
   const subscribe = vi.fn((event: string, callback: Listener) => {
-    expect(event).toBe("thread/contextWindowUsage/updated");
-    listener = callback;
+    expect(["thread/contextWindowUsage/updated", "system/interaction/lifecycle", "system/userQuestion/lifecycle"]).toContain(event);
+    if (event === "thread/contextWindowUsage/updated") listener = callback;
     return unsubscribe;
   });
   Object.defineProperty(bb, "sdk", { value: { events: { subscribe } } });
   await plugin(bb);
   const threadId = "thread-live";
   try {
-    expect(subscribe).toHaveBeenCalledOnce();
+    expect(subscribe).toHaveBeenCalledTimes(3);
     await listener?.({ threadId, contextWindowUsage: { usedTokens: null, modelContextWindow: null } });
     expect(await harness.callRpc("watchdog_get", null)).toMatchObject({ snapshots: [] });
     await listener?.({ type: "thread/contextWindowUsage/updated", threadId,
@@ -2012,8 +2022,42 @@ it("records supported SDK context events passively and unsubscribes on disposal"
   } finally {
     await harness.lifecycle.dispose();
   }
-  expect(unsubscribe).toHaveBeenCalledOnce();
+  expect(unsubscribe).toHaveBeenCalledTimes(3);
   await expect(listener?.({ threadId, usedTokens: 200_000, modelContextWindow: 500_000 })).resolves.toBeUndefined();
+});
+
+it("opens no attention item when the question resolves while the graph runs are being read", async () => {
+  const { bb, harness } = createFakePluginHost();
+  type Listener = (event: unknown) => Promise<void>;
+  const listeners: Listener[] = [];
+  let release!: () => void;
+  const gate = new Promise<void>((resolve) => { release = resolve; });
+  const callRpc = vi.fn(async ({ method, input }: { method: string; input?: { status?: string } }) => {
+    if (method !== "listRuns") return {};
+    await gate;
+    return input?.status === "running"
+      ? { runs: [{ id: "run-1", graphId: "onda-limitada", status: "running", createdAt: 1, nodeRuns: [{ childThreadId: "thread-fish" }] }], nextCursor: null }
+      : { runs: [], nextCursor: null };
+  });
+  Object.defineProperty(bb, "sdk", { value: {
+    events: { subscribe: vi.fn((_event: string, callback: Listener) => { listeners.push(callback); return () => undefined; }) },
+    plugins: { list: async () => [], callRpc },
+  } });
+  await plugin(bb);
+  try {
+    const flat = (status: string) => ({
+      threadId: "thread-fish", interactionId: "int-1", status, providerId: "p", providerRequestId: "r",
+      payload: { kind: "user_question", questions: [{ id: "q", prompt: "Continue?", multiSelect: false, allowFreeText: true, required: true }] },
+    });
+    const listener = listeners[0];
+    const pending = listener(flat("pending"));
+    const resolved = listener(flat("resolved"));
+    release();
+    await Promise.all([pending, resolved]);
+    expect(await harness.callRpc("attention_list", { status: "open" })).toMatchObject({ items: [] });
+  } finally {
+    await harness.lifecycle.dispose();
+  }
 });
 
 it("round-trips dispatch, compliance and Watchdog RPC outputs through the SDK JSON boundary", async () => {
@@ -4354,7 +4398,7 @@ it("purges legacy mapped role overrides from KV idempotently on startup and refl
     expect(await svc.purgeMappedRoleOverrides()).toBe(1);
     expect(await svc.purgeMappedRoleOverrides()).toBe(0);
     expect(await kv.get("harness:team")).toEqual({
-      activeTemplateId: "balanced", roleOverrides: {}, executionPolicy: executionPolicyDefaults,
+      activeTemplateId: "balanced", roleOverrides: {}, executionPolicy: executionPolicyDefaults, cascadeRevision: 1,
     });
     expect(await svc.diagnostics()).toMatchObject({
       purgedMappedOverrides: 1,
@@ -4397,7 +4441,7 @@ it("purges legacy mapped role overrides from KV idempotently on startup and refl
     try {
       await plugin(bb);
       expect(await bb.storage.kv.get("harness:team")).toEqual({
-        activeTemplateId: "economy", roleOverrides: {}, executionPolicy: executionPolicyDefaults,
+        activeTemplateId: "economy", roleOverrides: {}, executionPolicy: executionPolicyDefaults, cascadeRevision: 1,
       });
       const doctor = await harness.runCli(["doctor", "--json"]);
       expect(doctor.exitCode).toBe(0);
@@ -4410,4 +4454,216 @@ it("purges legacy mapped role overrides from KV idempotently on startup and refl
       await harness.lifecycle.dispose();
     }
   });
+});
+
+// --- W1-P: cascade ON/OFF CRUD and intake policy ---
+const cascadeModelIds = {
+  sonnet: "claude-code/claude-sonnet-5-5",
+  opus: "claude-code/claude-opus-5-5",
+  sol: "codex/gpt-6.2-sol",
+  glm: "acp-opencode-zai/zai-coding-plan/glm-5.4",
+};
+
+it("serves the seed cascades by default without persisting them", async () => {
+  const { kv, run, service } = cliFixture([]);
+  const team = await service.team_get(null);
+  expect(team).toMatchObject({ cascadeVersion: 1, cascadeRevision: 0, cascadeSource: "seed" });
+  expect(team.triager).toBe(team.effectivePolicy.triager.id);
+  const glm = team.cascades.workerCascade.find(({ modelId }) => modelId === cascadeModelIds.glm);
+  expect(glm).toMatchObject({ enabled: false });
+  expect(team.cascades.workerCascade[0]).toMatchObject({ modelId: team.templates.find(({ id }) => id === team.activeTemplateId)!.roles.worker, enabled: true });
+  expect(await kv.get("harness:team")).toBeUndefined();
+
+  const cli = JSON.parse((await run(["templates"], true)).stdout!);
+  expect(cli).toMatchObject({ cascadeVersion: 1, cascadeRevision: 0, cascadeSource: "seed", triager: team.triager });
+  expect(cli.executionPolicy).toMatchObject({ intakeBatchSize: 4, intakeMaxWaitMinutes: 5 });
+  expect(Object.keys(cli).slice(0, 5)).toEqual(["activeTemplateId", "roleOverrides", "templates", "dualReview", "executionPolicy"]);
+  for (const list of Object.values(cli.cascades) as Array<Array<Record<string, unknown>>>) {
+    for (const entry of list) expect(Object.keys(entry).sort()).toEqual(["enabled", "modelId"]);
+  }
+});
+
+it("sets and resets cascades with a monotonic revision and optimistic conflict detection", async () => {
+  const { kv, service } = cliFixture([]);
+  const first = await service.team_set_cascade({
+    list: "workerCascade", expectedRevision: 0,
+    entries: [{ modelId: cascadeModelIds.sol, enabled: true }, { modelId: cascadeModelIds.glm, enabled: false }],
+  });
+  expect(first).toMatchObject({ cascadeRevision: 1, cascadeSource: "stored" });
+  expect(first.cascades.workerCascade).toEqual([
+    { modelId: cascadeModelIds.sol, enabled: true }, { modelId: cascadeModelIds.glm, enabled: false },
+  ]);
+  // The first save materializes the other two lists from the seed.
+  expect(first.cascades.reserveCascade.length).toBeGreaterThan(0);
+  expect(first.cascades.reviewerCascade.length).toBeGreaterThan(0);
+  expect(await kv.get("harness:team")).toMatchObject({ cascadeRevision: 1, cascades: first.cascades });
+
+  await expect(service.team_set_cascade({ list: "reviewerCascade", entries: [], expectedRevision: 0 }))
+    .rejects.toThrow("Cascade revision changed");
+  expect((await service.team_get(null))).toMatchObject({ cascadeRevision: 1, cascadeSource: "stored" });
+  const second = await service.team_set_cascade({ list: "reviewerCascade", entries: [], expectedRevision: 1 });
+  expect(second.cascadeRevision).toBe(2);
+
+  const reset = await service.team_reset_cascades(null);
+  expect(reset).toMatchObject({ cascadeRevision: 3, cascadeSource: "seed" });
+  expect(await kv.get("harness:team")).not.toHaveProperty("cascades");
+  expect(await service.team_get(null)).toMatchObject({ cascadeRevision: 3, cascadeSource: "seed" });
+});
+
+it("rejects unknown models, duplicates and worker/reserve overlap without saving", async () => {
+  const { kv, service } = cliFixture([]);
+  await expect(service.team_set_cascade({ list: "workerCascade", entries: [{ modelId: "nope/missing", enabled: true }] }))
+    .rejects.toThrow("Unknown model");
+  await expect(service.team_set_cascade({
+    list: "workerCascade",
+    entries: [{ modelId: cascadeModelIds.sol, enabled: true }, { modelId: cascadeModelIds.sol, enabled: false }],
+  })).rejects.toThrow();
+  const { reserveCascade } = (await service.team_get(null)).cascades;
+  await expect(service.team_set_cascade({
+    list: "workerCascade", entries: [{ modelId: reserveCascade[0].modelId, enabled: true }],
+  })).rejects.toThrow();
+  expect(await kv.get("harness:team")).toBeUndefined();
+});
+
+it("keeps cascades across template changes and policy saves, and migrates old records to intake defaults", async () => {
+  const { kv, service } = cliFixture([]);
+  await kv.set("harness:team", { activeTemplateId: "quality", executionPolicy: { maxSlots: 12 } });
+  expect((await service.team_get(null)).executionPolicy).toMatchObject({ maxSlots: 12, intakeBatchSize: 4, intakeMaxWaitMinutes: 5 });
+  const saved = await service.team_set_cascade({ list: "workerCascade", entries: [{ modelId: cascadeModelIds.sonnet, enabled: true }] });
+  await service.team_set_execution_policy({ intakeBatchSize: 7 });
+  await service.team_apply_template({ templateId: "economy" });
+  expect(await service.team_get(null)).toMatchObject({
+    cascadeRevision: saved.cascadeRevision + 2, cascadeSource: "stored", cascades: saved.cascades,
+    executionPolicy: { intakeBatchSize: 7, maxSlots: 12 },
+  });
+});
+
+it("manages cascades and intake through the templates CLI verbs", async () => {
+  const { run, service } = cliFixture([]);
+  const set = await run(["templates", "cascade", "worker", "--set", `${cascadeModelIds.sol},${cascadeModelIds.glm}:off,${cascadeModelIds.sonnet}:on`], true);
+  expect(set.exitCode).toBe(0);
+  expect(JSON.parse(set.stdout!)).toMatchObject({
+    cascadeRevision: 1, cascadeSource: "stored",
+    cascades: { workerCascade: [
+      { modelId: cascadeModelIds.sol, enabled: true },
+      { modelId: cascadeModelIds.glm, enabled: false },
+      { modelId: cascadeModelIds.sonnet, enabled: true },
+    ] },
+  });
+  const cli = JSON.parse((await run(["templates"], true)).stdout!);
+  expect(cli.cascades.workerCascade).toEqual([
+    { modelId: cascadeModelIds.sol, enabled: true },
+    { modelId: cascadeModelIds.glm, enabled: false },
+    { modelId: cascadeModelIds.sonnet, enabled: true },
+  ]);
+  expect(cli).toMatchObject({ cascadeRevision: 1, cascadeSource: "stored" });
+
+  const bad = await run(["templates", "cascade", "worker", "--set", "nope/missing"], true);
+  expect(bad.exitCode).toBe(1);
+  expect(bad.stderr).toContain("Unknown model");
+  expect((await run(["templates", "cascade", "worker"], true)).exitCode).toBe(1);
+  expect((await run(["templates", "cascade", "bogus", "--set", "x"], true)).exitCode).toBe(1);
+
+  const text = await run(["templates", "cascade", "reserve", "--set", ""]);
+  expect(text).toMatchObject({ exitCode: 0, stdout: "reserveCascade: empty" });
+
+  const reset = await run(["templates", "cascade", "reset"], true);
+  expect(reset.exitCode).toBe(0);
+  expect(JSON.parse(reset.stdout!)).toMatchObject({ cascadeSource: "seed", cascadeRevision: 3 });
+  expect(await service.team_get(null)).toMatchObject({ cascadeSource: "seed" });
+
+  expect((await run(["templates", "set", "intakeBatchSize", "8"], true)).exitCode).toBe(0);
+  expect((await run(["templates", "set", "intakeMaxWaitMinutes", "30"], true)).exitCode).toBe(0);
+  expect((await service.team_get(null)).executionPolicy).toMatchObject({ intakeBatchSize: 8, intakeMaxWaitMinutes: 30 });
+  expect((await run(["templates", "set", "intakeBatchSize", "13"], true)).exitCode).toBe(1);
+  expect((await run(["templates", "set", "intakeMaxWaitMinutes", "0"], true)).exitCode).toBe(1);
+});
+
+it("never exports the view-only unknown flag through the CLI", async () => {
+  const { kv, run } = cliFixture([]);
+  await kv.set("harness:team", {
+    activeTemplateId: "balanced", cascadeRevision: 4,
+    cascades: { workerCascade: [{ modelId: "gone/model", enabled: true }], reserveCascade: [], reviewerCascade: [] },
+  });
+  const cli = JSON.parse((await run(["templates"], true)).stdout!);
+  expect(cli.cascades.workerCascade).toEqual([{ modelId: "gone/model", enabled: true }]);
+  expect(cli.cascadeRevision).toBe(4);
+});
+
+// --- W1-P rework 1: revision per team write, override promotion, invalid stored cascades ---
+it("bumps the cascade revision on every harness:team write so a stale seed edit is rejected", async () => {
+  const { service } = cliFixture([]);
+  const before = await service.team_get(null);
+  expect(before).toMatchObject({ cascadeSource: "seed", cascadeRevision: 0 });
+  await service.team_apply_template({ templateId: "economy" });
+  const after = await service.team_get(null);
+  expect(after.cascadeRevision).toBeGreaterThan(before.cascadeRevision);
+  await expect(service.team_set_cascade({
+    list: "workerCascade", entries: [{ modelId: cascadeModelIds.sol, enabled: true }], expectedRevision: before.cascadeRevision,
+  })).rejects.toThrow("Cascade revision changed");
+  await service.team_set_execution_policy({ intakeBatchSize: 6 });
+  expect((await service.team_get(null)).cascadeRevision).toBe(after.cascadeRevision + 1);
+});
+
+it("promotes worker/reviewer overrides to the top of the stored cascade, and stays read-only otherwise", async () => {
+  const { service } = cliFixture([]);
+  await expect(service.team_set_override({ role: "worker", modelId: cascadeModelIds.sol }))
+    .rejects.toThrow("CATALOG_OVERRIDE_READONLY");
+  const stored = await service.team_set_cascade({
+    list: "workerCascade",
+    entries: [{ modelId: cascadeModelIds.sonnet, enabled: true }, { modelId: cascadeModelIds.glm, enabled: false }, { modelId: cascadeModelIds.opus, enabled: true }],
+  });
+  const result = await service.team_set_override({ role: "worker", modelId: cascadeModelIds.glm });
+  expect(result).toMatchObject({ activeTemplateId: expect.any(String) });
+  const team = await service.team_get(null);
+  expect(team.cascadeRevision).toBeGreaterThan(stored.cascadeRevision);
+  expect(team.cascades!.workerCascade).toEqual([
+    { modelId: cascadeModelIds.glm, enabled: true },
+    { modelId: cascadeModelIds.sonnet, enabled: true },
+    { modelId: cascadeModelIds.opus, enabled: true },
+  ]);
+  const reviewer = await service.team_set_override({ role: "reviewer", modelId: cascadeModelIds.sol });
+  expect(reviewer).toBeDefined();
+  expect((await service.team_get(null)).cascades!.reviewerCascade[0]).toEqual({ modelId: cascadeModelIds.sol, enabled: true });
+  await expect(service.team_set_override({ role: "worker", modelId: "nope/missing" })).rejects.toThrow("Unknown model");
+  await expect(service.team_set_override({ role: "coordinator", modelId: cascadeModelIds.sol })).rejects.toThrow("CATALOG_OVERRIDE_READONLY");
+  await expect(service.team_set_override({ role: "worker", modelId: null })).rejects.toThrow("CATALOG_OVERRIDE_READONLY");
+});
+
+it("keeps an invalid stored cascade invalid through storage, RPC and CLI instead of publishing the seed", async () => {
+  const { kv, run, service } = cliFixture([]);
+  const dup = { modelId: cascadeModelIds.sol, enabled: true };
+  await kv.set("harness:team", {
+    activeTemplateId: "balanced", cascadeRevision: 2,
+    cascades: { workerCascade: [dup, dup], reserveCascade: [], reviewerCascade: [] },
+  });
+  const team = await service.team_get(null);
+  expect(team).toMatchObject({ cascadeSource: "invalid", cascades: null, cascadeRevision: 2 });
+  const cli = JSON.parse((await run(["templates"], true)).stdout!);
+  expect(cli).toMatchObject({ cascadeSource: "invalid", cascades: null, cascadeVersion: 1 });
+  // Other saves must not launder the invalid state into a seed.
+  await service.team_set_execution_policy({ intakeBatchSize: 5 });
+  expect(await service.team_get(null)).toMatchObject({ cascadeSource: "invalid", cascades: null });
+  await expect(service.team_set_cascade({ list: "workerCascade", entries: [] })).rejects.toThrow("invalid");
+  const reset = await service.team_reset_cascades(null);
+  expect(reset.cascadeSource).toBe("seed");
+  expect(await service.team_get(null)).toMatchObject({ cascadeSource: "seed" });
+});
+
+it("treats an explicit null or non-cascade stored value as invalid, preserved until reset", async () => {
+  for (const raw of [null, "oops", 7, []]) {
+    const { kv, run, service } = cliFixture([]);
+    await kv.set("harness:team", { activeTemplateId: "balanced", cascadeRevision: 1, cascades: raw });
+    expect(JSON.parse((await run(["templates"], true)).stdout!)).toMatchObject({ cascadeSource: "invalid", cascades: null });
+    await service.team_set_execution_policy({ intakeBatchSize: 5 });
+    await service.team_apply_template({ templateId: "economy" });
+    expect(await service.team_get(null)).toMatchObject({ cascadeSource: "invalid", cascades: null });
+    expect(await kv.get("harness:team")).toHaveProperty("cascades", raw);
+    expect((await service.team_reset_cascades(null)).cascadeSource).toBe("seed");
+    expect(await kv.get("harness:team")).not.toHaveProperty("cascades");
+  }
+  // Only a missing property means "no stored cascades".
+  const { kv, service } = cliFixture([]);
+  await kv.set("harness:team", { activeTemplateId: "balanced" });
+  expect(await service.team_get(null)).toMatchObject({ cascadeSource: "seed" });
 });
