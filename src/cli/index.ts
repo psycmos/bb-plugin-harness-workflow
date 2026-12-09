@@ -54,7 +54,7 @@ const commands = [
   { name: "compliance close", summary: "Archive the threads of a receipt that has no pending blind reviews", usage: "bb harness compliance close <receiptId> [--no-archive] [--json]" },
   { name: "templates", summary: "List team templates and overrides", usage: "bb harness templates [--json]" },
   { name: "templates dual-review", summary: "Enable or disable dual T3 review", usage: "bb harness templates dual-review <on|off> [--json]" },
-  { name: "templates set", summary: "Set an execution policy field", usage: "bb harness templates set <field> <true|false|integer> [--json]" },
+  { name: "templates set", summary: "Set an execution policy field", usage: "bb harness templates set <field> <true|false|number> [--json]" },
   { name: "templates cascade", summary: "Set a model cascade list, or reset to the seed", usage: "bb harness templates cascade <worker|reserve|reviewer> --set \"<id>[:off],<id>...\" [--json] | bb harness templates cascade reset [--json]" },
   { name: "templates reset", summary: "Restore the execution policy defaults", usage: "bb harness templates reset [--json]" },
   { name: "guard status", summary: "Show guard mode, packs and audit totals", usage: "bb harness guard status [--json]" },
@@ -528,7 +528,9 @@ export async function runHarnessCli(
         const raw = args[1];
         const value = field === "dualReview" || field === "dualReviewOnRework"
           ? z.enum(["true", "false"]).parse(raw) === "true"
-          : Number(z.string().regex(/^[0-9]+$/, `${field} must be an integer`).parse(raw));
+          : field === "intakeConfidenceMin"
+            ? Number(z.string().regex(/^(?:[0-9]+(?:\.[0-9]+)?|\.[0-9]+)$/, `${field} must be a decimal number`).parse(raw))
+            : Number(z.string().regex(/^[0-9]+$/, `${field} must be an integer`).parse(raw));
         const result = await service.team_set_execution_policy({ [field]: value });
         return reply(result, `${field}: ${result.executionPolicy[field]}`);
       }

@@ -1,4 +1,4 @@
-import type { WatchdogLimitLabels } from "./types";
+import type { ParametersAndContractsMessages, WatchdogLimitLabels } from "./types";
 
 export const en = {
   plugin: {
@@ -15,6 +15,7 @@ export const en = {
     teamAndTemplates: "Team & Templates",
     shadowDecider: "Shadow Decider",
     capacityAndGuard: "Capacity & Guard",
+    parametersAndContracts: "Parameters & Contracts",
   },
   overview: {
     pendingAttention: "Pending attention",
@@ -65,6 +66,282 @@ export const en = {
     alerts: "Context alerts",
     pendingReviews: "Pending blind reviews",
   },
+  parametersAndContracts: {
+    reset: "Reset defaults",
+    sections: {
+      findingsQuality: "Findings & Quality",
+      parallelGraphs: "Parallel Graphs",
+      basePesado: "Base & pesado",
+      diskWorktreeGc: "Disk & Worktree GC",
+      intakeReview: "Intake & Review",
+    },
+    parameters: {
+      maxWorkerFindingsPerUnit: {
+        section: "findingsQuality", label: "Findings per unit", unit: "findings",
+        help: {
+          contract: "Caps the findings retained for each worker unit.",
+          raise: "Retains more distinct findings.",
+          lower: "Keeps the ledger narrower.",
+          alerts: "Any overflow above zero raises an Attention item.",
+        },
+      },
+      maxWorkerLedgerKb: {
+        section: "findingsQuality", label: "Worker ledger size", unit: "KB",
+        help: {
+          contract: "Caps each worker ledger at KB × 1024 bytes.",
+          raise: "Leaves more room for structured evidence.",
+          lower: "Reduces receipt size.",
+          alerts: "Watch ledger overflow in Attention.",
+        },
+      },
+      maxBusinessVisits: {
+        section: "findingsQuality", label: "Business visits", unit: "visits",
+        help: {
+          contract: "Caps business visits before the normal route is exhausted.",
+          raise: "Allows more rounds to converge.",
+          lower: "Escalates unresolved work sooner.",
+          alerts: "Watch for units that repeatedly exhaust visits.",
+        },
+      },
+      arbitroExtraVisits: {
+        section: "findingsQuality", label: "Extra arbiter visits", unit: "visits",
+        help: {
+          contract: "Sets the additional visits available to the arbiter.",
+          raise: "Gives arbitration more room to resolve disagreements.",
+          lower: "Resolves or escalates sooner. Zero removes the extra visits.",
+          alerts: "Watch repeated arbitration and unresolved disagreements.",
+        },
+      },
+      maxWorkerRetries: {
+        section: "findingsQuality", label: "Worker retries", unit: "retries",
+        help: {
+          contract: "Caps retries of a worker unit.",
+          raise: "Allows more recovery from transient failures.",
+          lower: "Stops repeated worker failures sooner.",
+          alerts: "Watch retry exhaustion and recurring provider errors.",
+        },
+      },
+      maxReviewFallbacks: {
+        section: "findingsQuality", label: "Review fallback attempts", unit: "attempts",
+        help: {
+          contract: "Caps fallback attempts among eligible ON reviewers.",
+          raise: "Tries more eligible alternatives.",
+          lower: "Escalates a missing review route sooner.",
+          alerts: "Does not relax cross-lab quorum. Watch blocked review routes.",
+        },
+      },
+      defaultChunkMax: {
+        section: "parallelGraphs", label: "Default chunk size", unit: "units",
+        help: {
+          contract: "Sets the default maximum units per parallel graph chunk.",
+          raise: "Groups more units in each run.",
+          lower: "Creates smaller chunks with more isolation.",
+          alerts: "Watch chunk duration and queued chunks.",
+        },
+      },
+      defaultMaxRuns: {
+        section: "parallelGraphs", label: "Default maximum runs", unit: "runs",
+        help: {
+          contract: "Caps the initial partition by default. Capacity still governs simultaneous runs.",
+          raise: "Allows more chunks in the initial partition.",
+          lower: "Limits the number of initial chunks.",
+          alerts: "Watch queued chunks and BB capacity.",
+        },
+      },
+      launchTimeoutSeconds: {
+        section: "parallelGraphs", label: "Graph launch timeout", unit: "s",
+        help: {
+          contract: "Limits the time waiting for the launch command.",
+          raise: "Allows slower launches to return.",
+          lower: "Reports slow launches sooner.",
+          alerts: "Reconcile an uncertain launch before retrying.",
+        },
+      },
+      maxSlots: {
+        section: "parallelGraphs", label: "Maximum slots", unit: "slots",
+        help: {
+          contract: "Limits the requested worker capacity without overriding physical limits.",
+          raise: "Lets more work run when capacity is available.",
+          lower: "Reduces contention by queuing more work.",
+          alerts: "Check BB, pesado and provider headroom.",
+        },
+      },
+      baseMeasureBudgetSeconds: {
+        section: "basePesado", label: "Base measurement budget", unit: "s",
+        help: {
+          contract: "Sets the time budget for base measurement.",
+          raise: "Gives slower base checks time to finish.",
+          lower: "Returns sooner when base measurement is slow.",
+          alerts: "Watch measurement timeouts.",
+        },
+      },
+      baseLockWaitSeconds: {
+        section: "basePesado", label: "Base lock wait", unit: "s",
+        help: {
+          contract: "Limits how long to wait for the base measurement lock.",
+          raise: "Allows a longer wait under contention.",
+          lower: "Gives up on the lock sooner.",
+          alerts: "Watch lock timeouts and contention.",
+        },
+      },
+      baseQueueMarginSeconds: {
+        section: "basePesado", label: "Base queue margin", unit: "s",
+        help: {
+          contract: "Adds time for queuing beyond the base measurement and lock budgets.",
+          raise: "Allows more scheduling overhead.",
+          lower: "Reduces spare waiting time.",
+          alerts: "Watch timeouts when the pesado queue is busy.",
+        },
+      },
+      gcMinFreeGb: {
+        section: "diskWorktreeGc", label: "Minimum free disk space", unit: "GB",
+        help: {
+          contract: "Enters pressure mode below this free-space threshold.",
+          raise: "Triggers pressure mode with more space remaining.",
+          lower: "Allows more disk use before pressure mode.",
+          alerts: "Check free space and pressure-mode activity.",
+        },
+      },
+      gcMaxEffects: {
+        section: "diskWorktreeGc", label: "GC effects per pass", unit: "effects",
+        help: {
+          contract: "Caps cleanup effects in a normal pass.",
+          raise: "Lets each pass reclaim more.",
+          lower: "Keeps each normal pass smaller.",
+          alerts: "Watch eligible worktrees left behind after a pass.",
+        },
+      },
+      gcPressureMaxEffects: {
+        section: "diskWorktreeGc", label: "GC effects under pressure", unit: "effects",
+        help: {
+          contract: "Caps cleanup effects per pass in pressure mode.",
+          raise: "Lets pressure-mode passes reclaim more.",
+          lower: "Reduces the cleanup performed per pressure-mode pass.",
+          alerts: "Check whether free space recovers.",
+        },
+      },
+      gcGraceMinutes: {
+        section: "diskWorktreeGc", label: "Normal GC grace period", unit: "min",
+        help: {
+          contract: "Sets the grace period before normal cleanup of eligible worktrees.",
+          raise: "Keeps eligible worktrees available longer.",
+          lower: "Lets normal cleanup reclaim them sooner.",
+          alerts: "Eligibility and worktree safety checks still apply.",
+        },
+      },
+      gcPressureGraceMinutes: {
+        section: "diskWorktreeGc", label: "GC grace period under pressure", unit: "min",
+        help: {
+          contract: "Sets the grace period before pressure-mode cleanup of eligible worktrees.",
+          raise: "Keeps eligible worktrees longer during pressure.",
+          lower: "Reclaims space sooner during pressure.",
+          alerts: "Check both free space and retained worktrees.",
+        },
+      },
+      gcPeriodicAgeHours: {
+        section: "diskWorktreeGc", label: "Minimum age for periodic GC", unit: "h",
+        help: {
+          contract: "Sets the age threshold used by periodic cleanup.",
+          raise: "Retains eligible worktrees longer.",
+          lower: "Lets periodic GC consider newer eligible worktrees.",
+          alerts: "Check disk growth between cleanup passes.",
+        },
+      },
+      intakeConfidenceMin: {
+        section: "intakeReview", label: "Minimum intake confidence", unit: "score (0–1)",
+        help: {
+          contract: "An intake route must meet this confidence threshold.",
+          raise: "Leaves more uncertain routes for review.",
+          lower: "Accepts routes with less confidence.",
+          alerts: "Watch parked intake and route quality.",
+        },
+      },
+      intakeBatchSize: {
+        section: "intakeReview", label: "Tasks per intake window", unit: "tasks",
+        help: {
+          contract: "Closes the per-repository intake window once it reaches this size or its wait limit.",
+          raise: "Groups more tasks if they arrive in time.",
+          lower: "Closes a busy window with fewer tasks.",
+          alerts: "Watch window latency and plan size.",
+        },
+      },
+      intakeMaxWaitMinutes: {
+        section: "intakeReview", label: "Maximum intake wait", unit: "min",
+        help: {
+          contract: "Limits the time allowed to fill an intake window.",
+          raise: "Gives more time for related tasks to arrive.",
+          lower: "Produces plans earlier with fewer tasks.",
+          alerts: "A closed window does not authorise a launch.",
+        },
+      },
+      dualReview: {
+        section: "intakeReview", label: "Dual T3 review", unit: "on/off",
+        help: {
+          contract: "Opts into a second independent lab for T3. The default is one cross-lab reviewer.",
+          raise: "Enable to require two independent reviewer labs in T3.",
+          lower: "Disable to require one cross-lab reviewer by default.",
+          alerts: "Insufficient independent labs leave review blocked.",
+        },
+      },
+      dualReviewOnRework: {
+        section: "intakeReview", label: "Dual review on rework", unit: "on/off",
+        help: {
+          contract: "Controls dual review on eligible rework.",
+          raise: "Enable to request the extra independent review on rework.",
+          lower: "Disable to use the normal review policy on rework.",
+          alerts: "This setting never removes mandatory cross-lab review.",
+        },
+      },
+      batchMinTasks: {
+        section: "intakeReview", label: "Minimum review batch size", unit: "tasks",
+        help: {
+          contract: "Sets the minimum target for a review batch.",
+          raise: "Waits for more tasks before batching.",
+          lower: "Allows smaller batches.",
+          alerts: "Must not exceed the maximum batch size.",
+        },
+      },
+      batchMaxTasks: {
+        section: "intakeReview", label: "Maximum review batch size", unit: "tasks",
+        help: {
+          contract: "Caps the tasks in a review batch.",
+          raise: "Allows more tasks in a single review.",
+          lower: "Splits reviews into smaller batches.",
+          alerts: "Must be at least the minimum batch size.",
+        },
+      },
+      batchMaxWaitMinutes: {
+        section: "intakeReview", label: "Maximum review batch wait", unit: "min",
+        help: {
+          contract: "Caps how long a review batch can wait for more tasks.",
+          raise: "Allows more time to assemble a batch.",
+          lower: "Starts reviews sooner.",
+          alerts: "Watch pending reviews and batch latency.",
+        },
+      },
+      maxReworkAttempts: {
+        section: "intakeReview", label: "Maximum rework attempts", unit: "attempts",
+        help: {
+          contract: "Caps the number of rework attempts.",
+          raise: "Allows more correction cycles.",
+          lower: "Escalates unresolved defects sooner.",
+          alerts: "Watch repeated review failures and exhausted attempts.",
+        },
+      },
+    },
+    findingsContract: "findings[] → worker.json → lot_review workerFindings[] → harvest_exit → BB Tasks. Severity ranges from 1 to 10. Active security findings stop integration. Any overflow above zero raises an Attention item.",
+    pendingBlindReviewsHelp: "The pending blind review count comes from accumulated receipt history. It is not a count of active graph runs.",
+    securityInvariants: {
+      title: "Safety Invariants (Locked in Code)",
+      items: {
+        crossLabQuorum: { label: "Mandatory cross-lab quorum", help: "Blind review requires a lab different from the author’s. A shortfall blocks the gate." },
+        physicalWorkerCap: { label: "Physical cap of 16 workers per host", help: "This cap holds regardless of configured slots or parallel graphs." },
+        z1z2Confinement: { label: "Z1/Z2 confinement", help: "Free text is treated as data and control markers are neutralised (Z1). Receipt paths are resolved and checked against the authorised root (Z2)." },
+        activeSecurityStop: { label: "Automatic stop on active security findings", help: "Integration stops automatically while active security findings remain." },
+        worktreeAndRemote: { label: "Worktree and remote restrictions", help: "Never delete worktrees with rm -rf. Only the integrator may push to the remote." },
+      },
+    },
+  } satisfies ParametersAndContractsMessages,
   teamAndTemplates: {
     models: "Provider and ACP models",
     selectModel: "Select a model",

@@ -15,6 +15,7 @@ export const pt: Messages = {
     teamAndTemplates: "Equipa & Templates",
     shadowDecider: "Decisor Sombra",
     capacityAndGuard: "Capacidade & Guarda",
+    parametersAndContracts: "Parâmetros & Contratos",
   },
   overview: {
     pendingAttention: "Atenção pendente",
@@ -64,6 +65,282 @@ export const pt: Messages = {
     empty: "Ainda não há relatórios de contexto.",
     alerts: "Alertas de contexto",
     pendingReviews: "Revisões cegas pendentes",
+  },
+  parametersAndContracts: {
+    reset: "Repor omissões",
+    sections: {
+      findingsQuality: "Achados & Qualidade",
+      parallelGraphs: "Grafos Paralelos",
+      basePesado: "Base & pesado",
+      diskWorktreeGc: "Disco & Worktree GC",
+      intakeReview: "Entrada & Revisão",
+    },
+    parameters: {
+      maxWorkerFindingsPerUnit: {
+        section: "findingsQuality", label: "Achados por unidade", unit: "achados",
+        help: {
+          contract: "Limita os achados retidos por unidade do Peixe.",
+          raise: "Retém mais achados distintos.",
+          lower: "Reduz o número de achados retidos.",
+          alerts: "Overflow superior a zero gera um item na Atenção.",
+        },
+      },
+      maxWorkerLedgerKb: {
+        section: "findingsQuality", label: "Tamanho do ledger do Peixe", unit: "KB",
+        help: {
+          contract: "Limita cada ledger do Peixe a KB × 1024 bytes.",
+          raise: "Dá mais espaço à evidência estruturada.",
+          lower: "Reduz o tamanho do recibo.",
+          alerts: "Acompanhe o overflow do ledger na Atenção.",
+        },
+      },
+      maxBusinessVisits: {
+        section: "findingsQuality", label: "Visitas de negócio", unit: "visitas",
+        help: {
+          contract: "Limita as visitas de negócio antes de esgotar a rota normal.",
+          raise: "Permite mais rondas para convergir.",
+          lower: "Escala mais cedo o trabalho por resolver.",
+          alerts: "Acompanhe unidades que esgotam repetidamente as visitas.",
+        },
+      },
+      arbitroExtraVisits: {
+        section: "findingsQuality", label: "Visitas extra do árbitro", unit: "visitas",
+        help: {
+          contract: "Define as visitas adicionais disponíveis para o árbitro.",
+          raise: "Dá mais margem para resolver divergências.",
+          lower: "Resolve ou escala mais cedo. Zero retira as visitas extra.",
+          alerts: "Acompanhe arbitragens repetidas e divergências por resolver.",
+        },
+      },
+      maxWorkerRetries: {
+        section: "findingsQuality", label: "Repetições do Peixe", unit: "repetições",
+        help: {
+          contract: "Limita as repetições de uma unidade do Peixe.",
+          raise: "Permite recuperar de mais falhas transitórias.",
+          lower: "Trava mais cedo as falhas repetidas.",
+          alerts: "Acompanhe o esgotamento das repetições e erros recorrentes dos fornecedores.",
+        },
+      },
+      maxReviewFallbacks: {
+        section: "findingsQuality", label: "Tentativas de recurso na revisão", unit: "tentativas",
+        help: {
+          contract: "Limita as tentativas de recurso entre revisores elegíveis e ON.",
+          raise: "Tenta mais alternativas elegíveis.",
+          lower: "Escala mais cedo a falta de rota de revisão.",
+          alerts: "Não relaxa o quórum cross-lab. Acompanhe rotas de revisão bloqueadas.",
+        },
+      },
+      defaultChunkMax: {
+        section: "parallelGraphs", label: "Tamanho máximo por fatia", unit: "unidades",
+        help: {
+          contract: "Define o máximo de unidades por fatia de grafo, por omissão.",
+          raise: "Agrupa mais unidades em cada run.",
+          lower: "Cria fatias menores e mais isoladas.",
+          alerts: "Acompanhe a duração das fatias e as que ficam em fila.",
+        },
+      },
+      defaultMaxRuns: {
+        section: "parallelGraphs", label: "Máximo de runs por omissão", unit: "runs",
+        help: {
+          contract: "Limita a partição inicial por omissão. A capacidade continua a reger a simultaneidade.",
+          raise: "Permite mais fatias na partição inicial.",
+          lower: "Limita o número de fatias iniciais.",
+          alerts: "Acompanhe fatias em fila e a capacidade do BB.",
+        },
+      },
+      launchTimeoutSeconds: {
+        section: "parallelGraphs", label: "Tempo limite de lançamento", unit: "s",
+        help: {
+          contract: "Limita a espera pelo comando de lançamento.",
+          raise: "Dá margem a lançamentos mais lentos.",
+          lower: "Sinaliza mais cedo os lançamentos lentos.",
+          alerts: "Reconcilie um lançamento incerto antes de repetir.",
+        },
+      },
+      maxSlots: {
+        section: "parallelGraphs", label: "Máximo de slots", unit: "slots",
+        help: {
+          contract: "Limita a capacidade pedida para os Peixes sem ultrapassar os tectos físicos.",
+          raise: "Permite mais trabalho quando há capacidade.",
+          lower: "Reduz a contenção mantendo mais trabalho em fila.",
+          alerts: "Confira a margem no BB, no pesado e nos fornecedores.",
+        },
+      },
+      baseMeasureBudgetSeconds: {
+        section: "basePesado", label: "Orçamento de medição da base", unit: "s",
+        help: {
+          contract: "Define o orçamento de tempo para medir a base.",
+          raise: "Dá tempo a verificações mais lentas da base.",
+          lower: "Termina mais cedo quando a medição demora.",
+          alerts: "Acompanhe os tempos limite da medição.",
+        },
+      },
+      baseLockWaitSeconds: {
+        section: "basePesado", label: "Espera pelo bloqueio da base", unit: "s",
+        help: {
+          contract: "Limita a espera pelo bloqueio de medição da base.",
+          raise: "Tolera uma espera maior quando há contenção.",
+          lower: "Desiste mais cedo de obter o bloqueio.",
+          alerts: "Acompanhe tempos limite e contenção no bloqueio.",
+        },
+      },
+      baseQueueMarginSeconds: {
+        section: "basePesado", label: "Margem de fila da base", unit: "s",
+        help: {
+          contract: "Acrescenta tempo para a fila além dos orçamentos de medição e bloqueio.",
+          raise: "Tolera mais atraso de agendamento.",
+          lower: "Reduz a margem de espera.",
+          alerts: "Acompanhe tempos limite quando a fila do pesado está ocupada.",
+        },
+      },
+      gcMinFreeGb: {
+        section: "diskWorktreeGc", label: "Espaço livre mínimo", unit: "GB",
+        help: {
+          contract: "Activa o modo de pressão abaixo deste limiar de espaço livre.",
+          raise: "Activa o modo de pressão com mais espaço ainda livre.",
+          lower: "Permite ocupar mais disco antes do modo de pressão.",
+          alerts: "Confira o espaço livre e a actividade em modo de pressão.",
+        },
+      },
+      gcMaxEffects: {
+        section: "diskWorktreeGc", label: "Efeitos de GC por passagem", unit: "efeitos",
+        help: {
+          contract: "Limita os efeitos de limpeza numa passagem normal.",
+          raise: "Permite recuperar mais espaço por passagem.",
+          lower: "Mantém cada passagem normal mais pequena.",
+          alerts: "Acompanhe worktrees elegíveis que ficam por limpar.",
+        },
+      },
+      gcPressureMaxEffects: {
+        section: "diskWorktreeGc", label: "Efeitos de GC sob pressão", unit: "efeitos",
+        help: {
+          contract: "Limita os efeitos de limpeza por passagem em modo de pressão.",
+          raise: "Permite recuperar mais espaço em cada passagem sob pressão.",
+          lower: "Reduz a limpeza por passagem sob pressão.",
+          alerts: "Confira se o espaço livre recupera.",
+        },
+      },
+      gcGraceMinutes: {
+        section: "diskWorktreeGc", label: "Período de graça normal do GC", unit: "min",
+        help: {
+          contract: "Define a espera antes da limpeza normal de worktrees elegíveis.",
+          raise: "Mantém as worktrees elegíveis disponíveis por mais tempo.",
+          lower: "Permite que a limpeza normal actue mais cedo.",
+          alerts: "Mantêm-se os critérios de elegibilidade e segurança.",
+        },
+      },
+      gcPressureGraceMinutes: {
+        section: "diskWorktreeGc", label: "Período de graça do GC sob pressão", unit: "min",
+        help: {
+          contract: "Define a espera antes da limpeza de worktrees elegíveis em modo de pressão.",
+          raise: "Mantém as worktrees elegíveis por mais tempo sob pressão.",
+          lower: "Recupera espaço mais cedo sob pressão.",
+          alerts: "Confira o espaço livre e as worktrees retidas.",
+        },
+      },
+      gcPeriodicAgeHours: {
+        section: "diskWorktreeGc", label: "Idade mínima para GC periódico", unit: "h",
+        help: {
+          contract: "Define o limiar de idade usado pela limpeza periódica.",
+          raise: "Retém as worktrees elegíveis por mais tempo.",
+          lower: "Permite que o GC periódico considere worktrees elegíveis mais recentes.",
+          alerts: "Confira o crescimento do uso de disco entre passagens.",
+        },
+      },
+      intakeConfidenceMin: {
+        section: "intakeReview", label: "Confiança mínima de entrada", unit: "pontuação (0–1)",
+        help: {
+          contract: "Uma rota de entrada tem de atingir este limiar de confiança.",
+          raise: "Deixa mais rotas incertas para revisão.",
+          lower: "Aceita rotas com menos confiança.",
+          alerts: "Acompanhe entradas estacionadas e a qualidade das rotas.",
+        },
+      },
+      intakeBatchSize: {
+        section: "intakeReview", label: "Tarefas por janela de entrada", unit: "tarefas",
+        help: {
+          contract: "Fecha a janela por repositório ao atingir este tamanho ou o limite de espera.",
+          raise: "Agrupa mais tarefas se chegarem a tempo.",
+          lower: "Fecha uma janela movimentada com menos tarefas.",
+          alerts: "Acompanhe a espera na janela e o tamanho dos planos.",
+        },
+      },
+      intakeMaxWaitMinutes: {
+        section: "intakeReview", label: "Espera máxima na entrada", unit: "min",
+        help: {
+          contract: "Limita o tempo para preencher uma janela de entrada.",
+          raise: "Dá mais tempo à chegada de tarefas relacionadas.",
+          lower: "Produz planos mais cedo com menos tarefas.",
+          alerts: "Uma janela fechada não autoriza um lançamento.",
+        },
+      },
+      dualReview: {
+        section: "intakeReview", label: "Revisão dupla em T3", unit: "ligado/desligado",
+        help: {
+          contract: "Activa um segundo laboratório independente em T3. Por omissão há um revisor cross-lab.",
+          raise: "Ligue para exigir dois laboratórios de revisão independentes em T3.",
+          lower: "Desligue para exigir por omissão um revisor cross-lab.",
+          alerts: "Sem laboratórios independentes suficientes, a revisão fica bloqueada.",
+        },
+      },
+      dualReviewOnRework: {
+        section: "intakeReview", label: "Revisão dupla em retrabalho", unit: "ligado/desligado",
+        help: {
+          contract: "Controla a revisão dupla em retrabalho elegível.",
+          raise: "Ligue para pedir a revisão independente adicional no retrabalho.",
+          lower: "Desligue para aplicar a política normal de revisão no retrabalho.",
+          alerts: "Este parâmetro nunca retira a revisão cross-lab obrigatória.",
+        },
+      },
+      batchMinTasks: {
+        section: "intakeReview", label: "Mínimo de tarefas por lote de revisão", unit: "tarefas",
+        help: {
+          contract: "Define o mínimo pretendido para um lote de revisão.",
+          raise: "Espera por mais tarefas antes de agrupar.",
+          lower: "Permite lotes menores.",
+          alerts: "Não pode exceder o tamanho máximo do lote.",
+        },
+      },
+      batchMaxTasks: {
+        section: "intakeReview", label: "Máximo de tarefas por lote de revisão", unit: "tarefas",
+        help: {
+          contract: "Limita as tarefas num lote de revisão.",
+          raise: "Permite mais tarefas numa única revisão.",
+          lower: "Divide a revisão em lotes menores.",
+          alerts: "Tem de ser pelo menos igual ao tamanho mínimo do lote.",
+        },
+      },
+      batchMaxWaitMinutes: {
+        section: "intakeReview", label: "Espera máxima por lote de revisão", unit: "min",
+        help: {
+          contract: "Limita a espera por mais tarefas num lote de revisão.",
+          raise: "Dá mais tempo para compor o lote.",
+          lower: "Arranca mais cedo a revisão.",
+          alerts: "Acompanhe as revisões pendentes e a espera dos lotes.",
+        },
+      },
+      maxReworkAttempts: {
+        section: "intakeReview", label: "Máximo de tentativas de retrabalho", unit: "tentativas",
+        help: {
+          contract: "Limita o número de tentativas de retrabalho.",
+          raise: "Permite mais ciclos de correcção.",
+          lower: "Escala mais cedo os defeitos por resolver.",
+          alerts: "Acompanhe falhas repetidas de revisão e tentativas esgotadas.",
+        },
+      },
+    },
+    findingsContract: "findings[] → worker.json → lot_review workerFindings[] → harvest_exit → BB Tasks. A severidade vai de 1 a 10. Achados de segurança activos suspendem a integração. Overflow superior a zero gera um item na Atenção.",
+    pendingBlindReviewsHelp: "A contagem de revisões cegas pendentes vem do histórico acumulado de recibos. Não é uma contagem de runs activos.",
+    securityInvariants: {
+      title: "Invariantes de Segurança (Bloqueados em Código)",
+      items: {
+        crossLabQuorum: { label: "Quórum cross-lab obrigatório", help: "A revisão cega exige um laboratório diferente do autor. A falta de quórum bloqueia o portão." },
+        physicalWorkerCap: { label: "Tecto físico de 16 Peixes no host", help: "Este tecto mantém-se independentemente dos slots configurados ou dos grafos paralelos." },
+        z1z2Confinement: { label: "Confinamento Z1/Z2", help: "O texto livre é tratado como dados e os marcadores de controlo são neutralizados (Z1). Os caminhos dos recibos são resolvidos e confinados à raiz autorizada (Z2)." },
+        activeSecurityStop: { label: "Paragem automática com segurança activa", help: "A integração pára automaticamente enquanto houver achados de segurança activos." },
+        worktreeAndRemote: { label: "Restrições de worktrees e remoto", help: "Nunca apague worktrees com rm -rf. Só o integrador pode enviar alterações para o remoto." },
+      },
+    },
   },
   teamAndTemplates: {
     models: "Modelos dos fornecedores e do ACP",
