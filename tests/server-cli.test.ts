@@ -124,7 +124,16 @@ afterAll(async () => {
 });
 
 function createHarnessService(options: Parameters<typeof rawCreateHarnessService>[0]) {
-  return rawCreateHarnessService({ roleCatalogPath: sharedCatalogPath, ...options });
+  const service = rawCreateHarnessService({ roleCatalogPath: sharedCatalogPath, ...options });
+  // `get_overview` answers from the store only (plus the warm memo). The assertions below read the integrations too,
+  // so this adapter warms the memo first, the way the UI's parallel `get_overview_runtime` call does.
+  return {
+    ...service,
+    async get_overview(input: null) {
+      await service.get_overview_runtime({ refresh: true });
+      return service.get_overview(input);
+    },
+  };
 }
 
 it("starts in standalone advisory mode with no stored state", async () => {
@@ -457,7 +466,7 @@ it("merges dynamic models and falls back only for unavailable catalog overrides"
     peixe: { modelo: mockModel.id, origem: "dono", desde: "2026-12-08", task: null },
     triador: { modelo: DEFAULT_MODELS[0].id, origem: "dono", desde: "2026-12-08", task: null },
   }), async (catalogPath) => {
-    const { service } = setup({ listPlugins: async () => [], listProviderModels: async () => discovered }, { roleCatalogPath: catalogPath });
+    const { service } = setup({ listPlugins: async () => [], listProviderModels: async () => discovered }, { roleCatalogPath: catalogPath, runtimeTtlMs: 0 });
     const base = await service.team_get(null);
     expect(base.templates).toHaveLength(4);
     expect(base.roleGuide).toHaveLength(7);
@@ -584,7 +593,7 @@ it("assigns a dynamic worker override from the catalog unless its pool usage exc
       listPlugins: async () => [{ id: "account-pool-balanced", status: "running" }],
       listProviderModels: async () => [mockModel, liveAlternative],
       callPluginRpc: async <T>() => ({ pools: [], usageMap: { [mockModel.id]: usage } }) as T,
-    }, { roleCatalogPath: catalogPath });
+    }, { roleCatalogPath: catalogPath, runtimeTtlMs: 0 });
     const chosen = await service.plan_assign({ content: plan });
     expect(chosen).toMatchObject({ ok: true, result: { assignments: [{ author: { modelId: mockModel.id } }] } });
     const excluded = await service.plan_assign({ content: plan, excludeProviders: ["SAMPLE"] });
@@ -855,7 +864,7 @@ it("registers 37 RPCs and one CLI with the SDK, honors defaults and broadcasts m
       commands: expect.arrayContaining([expect.objectContaining({ name: "attention", usage: expect.stringContaining("bb harness attention clear") })]),
     }));
     expect(harness.registrations.rpcMethods).toEqual(Object.keys(rpcContract));
-    expect(harness.registrations.rpcMethods).toHaveLength(37);
+    expect(harness.registrations.rpcMethods).toHaveLength(38);
     expect(harness.registrations.settingsDescriptors).toEqual({
       defaultLocale: { type: "string", label: "Default language (en or pt)", default: "en" },
     });
@@ -1993,15 +2002,15 @@ it("records supported SDK context events passively and unsubscribes on disposal"
   let listener: Listener | undefined;
   const unsubscribe = vi.fn();
   const subscribe = vi.fn((event: string, callback: Listener) => {
-    expect(event).toBe("thread/contextWindowUsage/updated");
-    listener = callback;
+    expect(["thread/contextWindowUsage/updated", "system/interaction/lifecycle", "system/userQuestion/lifecycle"]).toContain(event);
+    if (event === "thread/contextWindowUsage/updated") listener = callback;
     return unsubscribe;
   });
   Object.defineProperty(bb, "sdk", { value: { events: { subscribe } } });
   await plugin(bb);
   const threadId = "thread-live";
   try {
-    expect(subscribe).toHaveBeenCalledOnce();
+    expect(subscribe).toHaveBeenCalledTimes(3);
     await listener?.({ threadId, contextWindowUsage: { usedTokens: null, modelContextWindow: null } });
     expect(await harness.callRpc("watchdog_get", null)).toMatchObject({ snapshots: [] });
     await listener?.({ type: "thread/contextWindowUsage/updated", threadId,
@@ -2013,7 +2022,7 @@ it("records supported SDK context events passively and unsubscribes on disposal"
   } finally {
     await harness.lifecycle.dispose();
   }
-  expect(unsubscribe).toHaveBeenCalledOnce();
+  expect(unsubscribe).toHaveBeenCalledTimes(3);
   await expect(listener?.({ threadId, usedTokens: 200_000, modelContextWindow: 500_000 })).resolves.toBeUndefined();
 });
 
