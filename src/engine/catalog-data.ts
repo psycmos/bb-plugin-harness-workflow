@@ -162,7 +162,7 @@ export const DEFAULT_ROLE_GUIDE: readonly RoleGuideEntry[] = [
     id: "coordinator", order: 2,
     title: text("Coordinator", "Coordenador"),
     subtitle: text("Organises the wave", "Organiza a onda"),
-    responsibility: text("Sequences independent tasks and tracks dependencies, available slots and blockers.", "Ordena as tarefas independentes e acompanha dependências, lugares disponíveis e bloqueios."),
+    responsibility: text("Sequences independent tasks and tracks dependencies, available slots and blockers across 1–6 parallel onda-limitada runs.", "Ordena tarefas independentes e acompanha dependências, slots e bloqueios em 1–6 runs paralelos de onda-limitada."),
     recommendation: text("Use a balanced model that can keep a coherent plan across several tasks.", "Escolha um modelo equilibrado que mantenha um plano coerente entre várias tarefas."),
     guarantees: text("A valid plan places each dependency in an earlier wave and gives parallel tasks disjoint paths.", "Um plano válido coloca cada dependência numa onda anterior e atribui caminhos distintos a tarefas em paralelo."),
   },
@@ -179,7 +179,7 @@ export const DEFAULT_ROLE_GUIDE: readonly RoleGuideEntry[] = [
     title: text("Reviewer", "Revisor"),
     subtitle: text("Provides independent review", "Faz a revisão independente"),
     responsibility: text("Checks the change against the requirements and reports defects with evidence.", "Confere a alteração face aos requisitos e regista defeitos com evidência."),
-    recommendation: text("Use a qualified model from a different lab and reserve two distinct labs for T3.", "Escolha um modelo qualificado de outro laboratório e reserve dois laboratórios distintos para T3."),
+    recommendation: text("Use one qualified blind reviewer from a different lab by default, including in T3. A second lab in T3 requires explicit dualReview opt-in.", "Use por omissão um revisor cego qualificado de outro laboratório, incluindo em T3. Um segundo laboratório em T3 exige activar dualReview explicitamente."),
     guarantees: text("Assignments exclude the author's lab and report any shortfall in independent reviewers.", "As atribuições excluem o laboratório do autor e sinalizam qualquer falta de revisores independentes."),
   },
   {
@@ -188,7 +188,7 @@ export const DEFAULT_ROLE_GUIDE: readonly RoleGuideEntry[] = [
     subtitle: text("Delivers a scoped task", "Entrega uma tarefa delimitada"),
     responsibility: text("Implements the task in its assigned paths and runs its verification command.", "Implementa a tarefa nos caminhos atribuídos e corre o comando de verificação."),
     recommendation: text("Use a fast or balanced model for bounded work and a qualified model for critical work.", "Escolha um modelo rápido ou equilibrado para trabalho circunscrito e um modelo qualificado para trabalho crítico."),
-    guarantees: text("Assignments retain the task scope and select an author eligible for its tier.", "As atribuições preservam o âmbito da tarefa e seleccionam um autor elegível para o seu nível."),
+    guarantees: text("The UI cascades use only ON entries, in order. With no eligible route, the unit waits without a hidden fallback.", "As cascatas da UI usam apenas entradas ON, pela ordem definida. Sem rota elegível, a unidade aguarda sem recurso oculto."),
   },
   {
     id: "triager", order: 6,

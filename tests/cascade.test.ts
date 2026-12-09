@@ -145,3 +145,22 @@ describe("intake execution policy", () => {
     expect(executionPolicyFields.shape.intakeMaxWaitMinutes.maxValue).toBe(30);
   });
 });
+
+it.each([
+  ["maxWorkerFindingsPerUnit", 1, 20], ["maxWorkerLedgerKb", 8, 128],
+  ["maxBusinessVisits", 2, 8], ["arbitroExtraVisits", 0, 4],
+  ["maxWorkerRetries", 1, 6], ["maxReviewFallbacks", 1, 4],
+  ["defaultChunkMax", 1, 6], ["defaultMaxRuns", 1, 6], ["launchTimeoutSeconds", 60, 600],
+  ["baseMeasureBudgetSeconds", 120, 1200], ["baseLockWaitSeconds", 60, 600],
+  ["baseQueueMarginSeconds", 5, 120], ["gcMinFreeGb", 20, 500],
+  ["gcMaxEffects", 5, 50], ["gcPressureMaxEffects", 20, 200],
+  ["gcGraceMinutes", 5, 120], ["gcPressureGraceMinutes", 1, 30], ["gcPeriodicAgeHours", 1, 168],
+  ["intakeConfidenceMin", 0.3, 0.95],
+] as const)("enforces the H5.4 bounds for %s", (key, min, max) => {
+  const accepts = (value: number) => executionPolicySchema.safeParse({ ...DEFAULT_EXECUTION_POLICY, [key]: value }).success;
+  expect(accepts(min)).toBe(true);
+  expect(accepts(max)).toBe(true);
+  expect(accepts(min - 0.01)).toBe(false);
+  expect(accepts(max + 0.01)).toBe(false);
+  expect(accepts(min + 0.5)).toBe(key === "intakeConfidenceMin");
+});

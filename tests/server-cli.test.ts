@@ -19,7 +19,16 @@ import { createHarnessStore, HARNESS_CHANGED_CHANNEL, KV_VALUE_LIMIT, type KvLik
 
 vi.mock("node:child_process", async (importOriginal) => {
   const original = await importOriginal<typeof import("node:child_process")>();
-  return { ...original, execFile: vi.fn(original.execFile) };
+  // Model an unavailable CLI unless a test explicitly scripts its response.
+  // Never delegate to the host executable, even after mockReset().
+  const unavailable: typeof original.execFile = ((_file, ...args) => {
+    const callback = args.at(-1);
+    if (typeof callback === "function") {
+      queueMicrotask(() => callback(Object.assign(new Error("Fixture CLI unavailable"), { code: "ENOENT" }), "", ""));
+    }
+    return {} as ReturnType<typeof original.execFile>;
+  }) as typeof original.execFile;
+  return { ...original, execFile: vi.fn(unavailable) };
 });
 
 function memoryKv(): KvLike {
@@ -166,6 +175,13 @@ const executionPolicyDefaults = {
   dualReview: false, dualReviewOnRework: false, maxSlots: 10, batchMinTasks: 4,
   batchMaxTasks: 6, batchMaxWaitMinutes: 6, maxReworkAttempts: 2,
   intakeBatchSize: 4, intakeMaxWaitMinutes: 5,
+  maxWorkerFindingsPerUnit: 8, maxWorkerLedgerKb: 32, maxBusinessVisits: 4,
+  arbitroExtraVisits: 2, maxWorkerRetries: 4, maxReviewFallbacks: 2,
+  defaultChunkMax: 4, defaultMaxRuns: 4, launchTimeoutSeconds: 180,
+  baseMeasureBudgetSeconds: 600, baseLockWaitSeconds: 280, baseQueueMarginSeconds: 5,
+  gcMinFreeGb: 100, gcMaxEffects: 20, gcPressureMaxEffects: 100,
+  gcGraceMinutes: 20, gcPressureGraceMinutes: 5, gcPeriodicAgeHours: 24,
+  intakeConfidenceMin: 0.6,
 };
 
 function setup(
@@ -4666,4 +4682,37 @@ it("treats an explicit null or non-cascade stored value as invalid, preserved un
   const { kv, service } = cliFixture([]);
   await kv.set("harness:team", { activeTemplateId: "balanced" });
   expect(await service.team_get(null)).toMatchObject({ cascadeSource: "seed" });
+});
+
+it("hydrates H5.4 defaults without discarding unrelated valid settings in a legacy record", async () => {
+  const { kv, run, service } = cliFixture([]);
+  const warn = vi.spyOn(console, "warn").mockImplementation(() => {});
+  try {
+    await kv.set("harness:team", {
+      activeTemplateId: "quality",
+      executionPolicy: { maxSlots: 12, maxWorkerLedgerKb: 64, gcMinFreeGb: 501, futureField: true },
+    });
+    const expected = { ...executionPolicyDefaults, maxSlots: 12, maxWorkerLedgerKb: 64 };
+    expect((await service.team_get(null)).executionPolicy).toEqual(expected);
+    expect(JSON.parse((await run(["templates"], true)).stdout!).executionPolicy).toEqual(expected);
+    expect(warn.mock.calls.flat().join(" ")).toContain("gcMinFreeGb");
+    expect(warn.mock.calls.flat().join(" ")).toContain("baseMeasureBudgetSeconds");
+  } finally {
+    warn.mockRestore();
+  }
+});
+
+it("persists H5.4 fields through RPC and CLI and resets them without replacing the cascade", async () => {
+  const { run, service } = cliFixture([]);
+  const saved = await service.team_set_cascade({ list: "workerCascade", entries: [{ modelId: cascadeModelIds.sonnet, enabled: true }] });
+  expect(await service.team_set_execution_policy({ arbitroExtraVisits: 0, launchTimeoutSeconds: 240 }))
+    .toMatchObject({ executionPolicy: { arbitroExtraVisits: 0, launchTimeoutSeconds: 240 } });
+  expect((await run(["templates", "set", "intakeConfidenceMin", "0.75"], true)).exitCode).toBe(0);
+  expect((await run(["templates", "set", "intakeConfidenceMin", "0.99"], true)).exitCode).toBe(1);
+  expect((await run(["templates", "set", "defaultMaxRuns", "2.5"], true)).exitCode).toBe(1);
+  expect((await service.team_get(null)).executionPolicy.intakeConfidenceMin).toBe(0.75);
+  expect((await run(["templates", "reset"], true)).exitCode).toBe(0);
+  expect(await service.team_get(null)).toMatchObject({
+    executionPolicy: executionPolicyDefaults, cascadeSource: "stored", cascades: saved.cascades,
+  });
 });

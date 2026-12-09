@@ -2,6 +2,7 @@ import { describe, expect, it, vi } from "vitest";
 import { probeOptionalIntegrations } from "../src/adapters/index";
 import { en, getMessages, pt, resolveLocale } from "../src/i18n/index";
 import { localizeIntegrationDetail } from "../src/i18n/pt";
+import { DEFAULT_EXECUTION_POLICY } from "../src/engine/model-catalog";
 
 describe("optional integrations", () => {
   it("runs standalone with no optional plugins", async () => {
@@ -302,8 +303,8 @@ describe("bilingual messages", () => {
 
   it("has identical recursive keys and nonempty messages in both languages", () => {
     expect(messagePaths(en).sort()).toEqual(messagePaths(pt).sort());
-    expect(Object.values(en.tabs)).toEqual(["Overview", "Team & Templates", "Shadow Decider", "Capacity & Guard"]);
-    expect(Object.values(pt.tabs)).toEqual(["Resumo", "Equipa & Templates", "Decisor Sombra", "Capacidade & Guarda"]);
+    expect(Object.values(en.tabs)).toEqual(["Overview", "Team & Templates", "Shadow Decider", "Capacity & Guard", "Parameters & Contracts"]);
+    expect(Object.values(pt.tabs)).toEqual(["Resumo", "Equipa & Templates", "Decisor Sombra", "Capacidade & Guarda", "Parâmetros & Contratos"]);
   });
 
   it.each([
@@ -313,4 +314,22 @@ describe("bilingual messages", () => {
     expect(resolveLocale(input)).toBe(locale);
     expect(getMessages(input)).toBe(locale === "pt" ? pt : en);
   });
+});
+
+it("provides complete localized H5.4 parameter help and security invariants", () => {
+  for (const [locale, messages] of [["en", en], ["pt", pt]] as const) {
+    const copy = messages.parametersAndContracts;
+    expect(messages.tabs.parametersAndContracts).toBe(locale === "en" ? "Parameters & Contracts" : "Parâmetros & Contratos");
+    expect(Object.keys(copy.sections)).toHaveLength(5);
+    expect(Object.keys(copy.parameters).sort()).toEqual(Object.keys(DEFAULT_EXECUTION_POLICY).sort());
+    for (const { label, unit, help } of Object.values(copy.parameters)) {
+      expect(label).toBeTruthy();
+      expect(unit).toBeTruthy();
+      expect(help).toEqual({ contract: expect.any(String), raise: expect.any(String), lower: expect.any(String), alerts: expect.any(String) });
+      expect(Object.values(help).every(Boolean)).toBe(true);
+    }
+    expect(Object.keys(copy.securityInvariants.items)).toHaveLength(5);
+    expect(copy.findingsContract).toContain("findings[] → worker.json → lot_review workerFindings[] → harvest_exit → BB Tasks");
+    expect(copy.pendingBlindReviewsHelp).toBeTruthy();
+  }
 });
