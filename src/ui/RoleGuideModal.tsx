@@ -1,4 +1,5 @@
 import { useRef, useState } from "react";
+import { DEFAULT_ROLE_GUIDE } from "../engine/catalog-data";
 import type { RoleId } from "../engine/index";
 import { Button } from "../../components/ui/button";
 import { Icon } from "../../components/ui/icon";
@@ -13,26 +14,12 @@ import {
   type RoleGuideEntry,
 } from "./shared";
 
-const FALLBACK_TITLE: Record<RoleId, { en: string; pt: string }> = {
-  firstMate: { en: "FirstMate", pt: "FirstMate" },
-  coordinator: { en: "Coordinator", pt: "Coordenador" },
-  integrator: { en: "Integrator", pt: "Integrador" },
-  reviewer: { en: "Reviewer", pt: "Revisor" },
-  worker: { en: "Worker", pt: "Executor" },
-  triager: { en: "Triager", pt: "Triagem" },
-  arbiter: { en: "Arbiter", pt: "Árbitro" },
-};
+export function guideFor(guide: readonly RoleGuideEntry[], roleId: RoleId): RoleGuideEntry {
+  return guide.find((entry) => entry.id === roleId) ?? DEFAULT_ROLE_GUIDE.find((entry) => entry.id === roleId)!;
+}
 
-export function guideFor(guide: RoleGuideEntry[], roleId: RoleId): RoleGuideEntry {
-  return guide.find((entry) => entry.id === roleId) ?? {
-    id: roleId,
-    order: 0,
-    title: FALLBACK_TITLE[roleId],
-    subtitle: { en: "", pt: "" },
-    responsibility: { en: "", pt: "" },
-    recommendation: { en: "", pt: "" },
-    guarantees: { en: "", pt: "" },
-  };
+export function orderedGuide(guide: readonly RoleGuideEntry[]): RoleGuideEntry[] {
+  return ROLES.map((roleId) => guideFor(guide, roleId)).sort((a, b) => a.order - b.order);
 }
 
 export function RoleGuideModal({
@@ -83,8 +70,8 @@ export function RoleGuideModal({
       </div>
       <div className="grid grid-cols-1 gap-4 sm:grid-cols-[11rem_minmax(0,1fr)]">
         <nav className="flex min-w-0 flex-row gap-1 overflow-x-auto overscroll-x-contain pb-1 sm:flex-col" aria-label={m.teamAndTemplates.roleGuideTitle}>
-          {ROLES.map((roleId) => {
-            const item = guideFor(guide, roleId);
+          {orderedGuide(guide).map((item) => {
+            const roleId = item.id;
             const isActive = roleId === active;
             return (
               <button

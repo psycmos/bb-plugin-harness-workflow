@@ -10,7 +10,9 @@ import { TeamTemplatesTab } from "./src/ui/TeamTemplatesTab";
 import { ShadowDeciderTab } from "./src/ui/ShadowDeciderTab";
 import { CapacityGuardTab } from "./src/ui/CapacityGuardTab";
 
-type TabId = "overview" | "team" | "decider" | "guard";
+import { ParametersTab } from "./src/ui/ParametersTab";
+
+type TabId = "overview" | "team" | "decider" | "guard" | "parameters";
 
 function Header({ tab, onTab }: { tab: TabId; onTab: (tab: TabId) => void }) {
   const { locale, m, overview, refresh, setLocale, error } = useHarness();
@@ -20,6 +22,7 @@ function Header({ tab, onTab }: { tab: TabId; onTab: (tab: TabId) => void }) {
     { id: "team", label: m.tabs.teamAndTemplates },
     { id: "decider", label: m.tabs.shadowDecider },
     { id: "guard", label: m.tabs.capacityAndGuard },
+    { id: "parameters", label: m.tabs.parametersAndContracts },
   ];
   const tabRefs = useRef<Record<string, HTMLButtonElement | null>>({});
   const [dismissed, setDismissed] = useState<string | null>(null);
@@ -141,6 +144,7 @@ function HarnessWorkflowPage() {
             {tab === "team" ? <TeamTemplatesTab /> : null}
             {tab === "decider" ? <ShadowDeciderTab /> : null}
             {tab === "guard" ? <CapacityGuardTab /> : null}
+            {tab === "parameters" ? <ParametersTab /> : null}
           </div>
         </main>
       </div>

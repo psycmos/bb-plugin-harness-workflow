@@ -4,20 +4,20 @@ import type { rpcContract } from "../../server";
 import type { RoleId } from "../engine/index";
 import { CascadeEditor } from "./CascadeEditor";
 import type { Cascades, CascadeList, ViewCascades } from "../engine/cascade";
-import { DEFAULT_EXECUTION_POLICY, executionPolicyFields, executionPolicySchema, type ExecutionPolicy } from "../engine/model-catalog";
+import { executionPolicyFields } from "../engine/model-catalog";
 import { Button } from "../../components/ui/button";
 import { Icon } from "../../components/ui/icon";
 import { cn } from "../../lib/utils";
-import { guideFor, RoleGuideModal } from "./RoleGuideModal";
+import { guideFor, orderedGuide, RoleGuideModal } from "./RoleGuideModal";
 import {
   Badge,
   Panel,
   inputClass,
   modelLabel,
-  ROLES,
   pick,
   selectClass,
   useHarness,
+  useExecutionPolicyEditor,
   useT,
   type OverrideRoleId,
 } from "./shared";
@@ -31,18 +31,15 @@ type CascadeRpc = Pick<typeof rpcContract, "team_set_cascade" | "team_reset_casc
 
 export function TeamTemplatesTab() {
   const { rpc, locale, m, team, setTeam, report } = useHarness();
-  const policyRpc = useRpc<Pick<typeof rpcContract, "team_set_execution_policy">>();
   const cascadeRpc = useRpc<CascadeRpc>();
   const t = useT(locale);
   const [guideRole, setGuideRole] = useState<RoleId | null>(null);
   const [guideOpen, setGuideOpen] = useState(false);
   const [busy, setBusy] = useState<string | null>(null);
-  const [policyPatch, setPolicyPatch] = useState<Partial<ExecutionPolicy>>({});
   const reviewNoteId = useId();
   const policyLabels = m.teamAndTemplates.executionPolicy;
-  const storedPolicy = team && "executionPolicy" in team ? team.executionPolicy : undefined;
-  const policy = { ...(executionPolicySchema.safeParse(storedPolicy).data ?? DEFAULT_EXECUTION_POLICY), ...policyPatch };
-  const invalidBatch = policy.batchMaxTasks < policy.batchMinTasks;
+  const editor = useExecutionPolicyEditor();
+  const { policy } = editor;
 
   // `reload` re-reads the team after a write that does not return the cascade revision,
   // so the next cascade edit never carries a stale expectedRevision.
@@ -59,20 +56,12 @@ export function TeamTemplatesTab() {
     }
   };
   const applyTemplate = (templateId: string) =>
-    run(`template:${templateId}`, rpc.call("team_apply_template", { templateId }), (value) => setTeam({ ...(team as NonNullable<typeof team>), ...value }), true);
+    run(`template:${templateId}`, rpc.call("team_apply_template", { templateId }), (value) => setTeam((current) => current === null ? current : { ...current, ...value }), true);
   const setOverride = (role: OverrideRoleId, modelId: string | null) =>
-    run(`override:${role}`, rpc.call("team_set_override", { role, modelId }), (value) => setTeam({ ...(team as NonNullable<typeof team>), ...value }), true);
-  const updateExecutionPolicy = (input: Partial<ExecutionPolicy> | { reset: true }) => {
-    if (team === null || busy !== null) return;
-    return run("execution-policy", policyRpc.call("team_set_execution_policy", input), (value) => {
-      setTeam({ ...team, ...value });
-      setPolicyPatch({});
-    }, true);
-  };
-
+    run(`override:${role}`, rpc.call("team_set_override", { role, modelId }), (value) => setTeam((current) => current === null ? current : { ...current, ...value }), true);
   const cascadeState = team !== null && "cascades" in team ? (team as unknown as CascadeState) : null;
   const applyCascade = (value: { cascades: Cascades; cascadeRevision: number; cascadeSource: "stored" | "seed" }) =>
-    setTeam({ ...(team as NonNullable<typeof team>), ...value } as NonNullable<typeof team>);
+    setTeam((current) => current === null ? current : { ...current, ...value });
   const saveCascade = (list: CascadeList, entries: Array<{ modelId: string; enabled: boolean }>) => {
     if (cascadeState === null) return;
     return run(`cascade:${list}`, cascadeRpc.call("team_set_cascade", {
@@ -96,9 +85,8 @@ export function TeamTemplatesTab() {
   const templateDefaultLabel = t("Template default", "Omissão do template");
   const actionsLabel = t("Actions", "Acções");
   const activeTemplate = templates.find((item) => item.id === team?.activeTemplateId);
-  const orderOf = (roleId: RoleId) => guide.find((entry) => entry.id === roleId)?.order ?? 99;
   const guide = team?.roleGuide ?? [];
-  const roles: RoleId[] = [...ROLES].sort((a, b) => orderOf(a) - orderOf(b));
+  const roles = orderedGuide(guide).map(({ id }) => id);
   return (
     <div className="flex h-full min-h-0 flex-1 flex-col gap-4 overflow-y-auto" data-testid="tab-team">
       <div className="flex flex-wrap items-center justify-between gap-2">
@@ -139,16 +127,16 @@ export function TeamTemplatesTab() {
       <Panel title={policyLabels.title}>
         <form onSubmit={(event) => {
           event.preventDefault();
-          if (!invalidBatch && Object.keys(policyPatch).length > 0) void updateExecutionPolicy(policyPatch);
-        }} className="space-y-4">
-          <fieldset disabled={team === null || busy !== null} className="space-y-4">
+          if (!editor.invalid && editor.dirty) void editor.save();
+        }} noValidate className="space-y-4">
+          <fieldset disabled={editor.disabled || busy !== null} className="space-y-4">
             <div className="space-y-2">
               <label className="flex items-center gap-2 text-sm font-medium">
                 <input type="checkbox" role="switch" className="size-4 shrink-0 accent-primary"
                   aria-describedby={reviewNoteId} checked={policy.dualReview}
                   onChange={(event) => {
                     const dualReview = event.currentTarget.checked;
-                    setPolicyPatch((patch) => ({ ...patch, dualReview }));
+                    editor.edit("dualReview", dualReview);
                   }} />
                 {policyLabels.dualReview}
               </label>
@@ -158,7 +146,7 @@ export function TeamTemplatesTab() {
                   checked={policy.dualReviewOnRework}
                   onChange={(event) => {
                     const dualReviewOnRework = event.currentTarget.checked;
-                    setPolicyPatch((patch) => ({ ...patch, dualReviewOnRework }));
+                    editor.edit("dualReviewOnRework", dualReviewOnRework);
                   }} />
                 {policyLabels.dualReviewOnRework}
               </label>
@@ -173,7 +161,7 @@ export function TeamTemplatesTab() {
                     value={Number.isNaN(policy[field]) ? "" : policy[field]}
                     onChange={(event) => {
                       const value = event.currentTarget.valueAsNumber;
-                      setPolicyPatch((patch) => ({ ...patch, [field]: value }));
+                      editor.edit(field, value);
                     }} />
                 </label>
               ))}
@@ -189,15 +177,19 @@ export function TeamTemplatesTab() {
                     value={Number.isNaN(policy[field]) ? "" : policy[field]}
                     onChange={(event) => {
                       const value = event.currentTarget.valueAsNumber;
-                      setPolicyPatch((patch) => ({ ...patch, [field]: value }));
+                      editor.edit(field, value);
                     }} />
                 </label>
               ))}
             </div>
-            {invalidBatch ? <p role="alert" className="text-sm text-destructive">{policyLabels.batchRangeError}</p> : null}
+            {Object.entries(editor.errors).map(([field, message]) => (
+              <p key={field} role="alert" className="text-sm text-destructive">
+                {m.parametersAndContracts.parameters[field as keyof typeof policy].label} — {message}
+              </p>
+            ))}
             <div className="flex flex-wrap gap-2">
-              <Button type="submit" size="sm" disabled={invalidBatch || Object.keys(policyPatch).length === 0}>{m.common.save}</Button>
-              <Button type="button" variant="outline" size="sm" onClick={() => updateExecutionPolicy({ reset: true })}>
+              <Button type="submit" size="sm" disabled={editor.invalid || !editor.dirty}>{m.common.save}</Button>
+              <Button type="button" variant="outline" size="sm" onClick={() => void editor.reset()}>
                 {policyLabels.reset}
               </Button>
             </div>

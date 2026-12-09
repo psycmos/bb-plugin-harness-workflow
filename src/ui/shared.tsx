@@ -3,6 +3,7 @@ import {
   useCallback,
   useContext,
   useEffect,
+  useId,
   useMemo,
   useRef,
   useState,
@@ -12,6 +13,7 @@ import {
   type SetStateAction,
 } from "react";
 import { useRealtime, useRpc } from "@get-bb/plugin-sdk/app";
+import { DEFAULT_EXECUTION_POLICY, executionPolicyFields, executionPolicySchema, type ExecutionPolicy } from "../engine/model-catalog";
 import type { RoleGuideEntry, RoleId, TeamTemplate, TriageRecord, TriageVariant } from "../engine/index";
 import type {
   GuardAuditEvent,
@@ -156,6 +158,7 @@ export interface TeamResult {
   models: CatalogModelLike[];
   templates: TeamTemplate[];
   roleGuide: RoleGuideEntry[];
+  executionPolicy?: ExecutionPolicy;
   effectivePolicy: EffectivePolicy;
 }
 export interface TriageResult {
@@ -203,6 +206,7 @@ export type HarnessRpcContract = {
   readonly get_overview: Method<null, OverviewResult>;
   readonly get_overview_runtime: Method<{ refresh?: boolean } | null, OverviewRuntimeResult>;
   readonly set_locale: Method<{ locale: Locale }, { locale: Locale }>;
+  readonly team_set_execution_policy: Method<Partial<ExecutionPolicy> | { reset: true }, { executionPolicy: ExecutionPolicy }>;
   readonly team_get: Method<null, TeamResult>;
   readonly team_apply_template: Method<{ templateId: string; clearOverrides?: boolean }, Pick<TeamResult, "activeTemplateId" | "roleOverrides" | "effectivePolicy">>;
   readonly team_set_override: Method<{ role: OverrideRoleId; modelId: string | null }, Pick<TeamResult, "activeTemplateId" | "roleOverrides" | "effectivePolicy">>;
@@ -269,7 +273,11 @@ export interface HarnessContextValue {
   refresh: () => void;
   setLocale: (locale: Locale) => Promise<void>;
   setOverview: (value: OverviewResult) => void;
-  setTeam: (value: TeamResult) => void;
+  setTeam: Dispatch<SetStateAction<TeamResult | null>>;
+  policyPatch: Partial<ExecutionPolicy>;
+  setPolicyPatch: Dispatch<SetStateAction<Partial<ExecutionPolicy>>>;
+  policyBusy: boolean;
+  writeExecutionPolicy: (input: Partial<ExecutionPolicy> | { reset: true }) => Promise<void>;
   setDecisor: (value: DecisorListResult) => void;
   setGuard: Dispatch<SetStateAction<GuardResult | null>>;
   setWatchdog: Dispatch<SetStateAction<WatchdogResult | null>>;
@@ -287,6 +295,9 @@ export function HarnessProvider({ children }: { children: ReactNode }) {
   const [overviewRuntimeFailed, setOverviewRuntimeFailed] = useState(false);
   const forceRuntimeRefresh = useRef(false);
   const [team, setTeam] = useState<TeamResult | null>(null);
+  const [policyPatch, setPolicyPatch] = useState<Partial<ExecutionPolicy>>({});
+  const [policyBusy, setPolicyBusy] = useState(false);
+  const policyWriting = useRef(false);
   const [decisor, setDecisor] = useState<DecisorListResult | null>(null);
   const [guard, setGuard] = useState<GuardResult | null>(null);
   const [watchdog, setWatchdog] = useState<WatchdogResult | null>(null);
@@ -411,10 +422,28 @@ export function HarnessProvider({ children }: { children: ReactNode }) {
 
   const report = useCallback((cause: unknown) => setError(errorMessage(cause)), []);
 
+  const writeExecutionPolicy = useCallback(async (input: Partial<ExecutionPolicy> | { reset: true }) => {
+    if (team === null || policyWriting.current) return;
+    if (!("reset" in input) && !executionPolicySchema.safeParse({ ...readPolicy(team), ...input }).success) return;
+    policyWriting.current = true;
+    setPolicyBusy(true);
+    try {
+      const result = await rpc.call("team_set_execution_policy", input);
+      setTeam((current) => current === null ? current : { ...current, ...result });
+      setPolicyPatch({});
+    } catch (cause) {
+      report(cause);
+    } finally {
+      policyWriting.current = false;
+      setPolicyBusy(false);
+    }
+  }, [rpc, team, report]);
+
   const value = useMemo<HarnessContextValue>(() => ({
     rpc, locale, m: getMessages(locale), overview, team, decisor, guard, guardStatus, watchdog, watchdogLoadError, attention, attentionError, error,
     refresh, setLocale, setOverview, setTeam, setDecisor, setGuard, setWatchdog, setAttention, report,
-  }), [rpc, locale, overview, team, decisor, guard, guardStatus, watchdog, watchdogLoadError, attention, attentionError, error, refresh, setLocale, report]);
+    policyPatch, setPolicyPatch, policyBusy, writeExecutionPolicy,
+  }), [rpc, locale, overview, team, decisor, guard, guardStatus, watchdog, watchdogLoadError, attention, attentionError, error, refresh, setLocale, report, policyPatch, policyBusy, writeExecutionPolicy]);
 
   return <HarnessContext.Provider value={value}>{children}</HarnessContext.Provider>;
 }
@@ -423,6 +452,53 @@ export function useHarness(): HarnessContextValue {
   const value = useContext(HarnessContext);
   if (value === null) throw new Error("useHarness must be used inside HarnessProvider");
   return value;
+}
+
+const policyKeys = executionPolicyFields.keyof().options;
+
+function readPolicy(team: TeamResult | null): ExecutionPolicy {
+  const policy = { ...DEFAULT_EXECUTION_POLICY };
+  for (const key of policyKeys) {
+    const field = executionPolicyFields.shape[key].safeParse(team?.executionPolicy?.[key]);
+    if (field.success) Object.assign(policy, { [key]: field.data });
+  }
+  if (policy.batchMaxTasks < policy.batchMinTasks) {
+    policy.batchMinTasks = DEFAULT_EXECUTION_POLICY.batchMinTasks;
+    policy.batchMaxTasks = DEFAULT_EXECUTION_POLICY.batchMaxTasks;
+  }
+  return policy;
+}
+
+export function useExecutionPolicyEditor() {
+  const { team, locale, m, policyPatch, setPolicyPatch, policyBusy, writeExecutionPolicy } = useHarness();
+  const t = useT(locale);
+  const policy = { ...readPolicy(team), ...policyPatch };
+  const errors: Partial<Record<keyof ExecutionPolicy, string>> = {};
+  for (const key of policyKeys) {
+    const field = executionPolicyFields.shape[key];
+    if (field.safeParse(policy[key]).success) continue;
+    if ("minValue" in field) {
+      const range = `${field.minValue}–${field.maxValue}`;
+      errors[key] = key === "intakeConfidenceMin"
+        ? t(`Enter a number in the range ${range}.`, `Introduza um número no intervalo ${range}.`)
+        : t(`Enter an integer in the range ${range}.`, `Introduza um número inteiro no intervalo ${range}.`);
+    }
+  }
+  if (!errors.batchMinTasks && !errors.batchMaxTasks && policy.batchMaxTasks < policy.batchMinTasks) {
+    errors.batchMaxTasks = m.teamAndTemplates.executionPolicy.batchRangeError;
+  }
+  return {
+    policy,
+    errors,
+    disabled: team === null || policyBusy,
+    dirty: Object.keys(policyPatch).length > 0,
+    invalid: !executionPolicySchema.safeParse(policy).success,
+    edit: <K extends keyof ExecutionPolicy>(key: K, value: ExecutionPolicy[K]) => {
+      setPolicyPatch((patch) => ({ ...patch, [key]: value }));
+    },
+    save: () => writeExecutionPolicy(policyPatch),
+    reset: () => writeExecutionPolicy({ reset: true }),
+  };
 }
 
 const EMPTY_ATTENTION_SUMMARY: AttentionSummary = {
@@ -496,6 +572,25 @@ export function Panel({
       </CardHeader>
       <CardContent className={cn("min-w-0 px-4 pb-4", bodyClassName)}>{children}</CardContent>
     </Card>
+  );
+}
+
+export function InfoDisclosure({ label, heading, children }: { label: string; heading: ReactNode; children: ReactNode }) {
+  const id = useId();
+  const [open, setOpen] = useState(false);
+  return (
+    <div className="min-w-0">
+      <div className="flex items-center gap-1">
+        {heading}
+        <Button type="button" variant="ghost" size="icon" className="size-7 shrink-0"
+          aria-label={label} aria-expanded={open} aria-controls={id} onClick={() => setOpen((value) => !value)}>
+          <Icon name="Info" className="size-4" />
+        </Button>
+      </div>
+      <div id={id} hidden={!open} className="mt-1 break-words rounded-md bg-muted p-2 text-xs text-muted-foreground">
+        {open ? children : null}
+      </div>
+    </div>
   );
 }
 
