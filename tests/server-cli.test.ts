@@ -2026,6 +2026,40 @@ it("records supported SDK context events passively and unsubscribes on disposal"
   await expect(listener?.({ threadId, usedTokens: 200_000, modelContextWindow: 500_000 })).resolves.toBeUndefined();
 });
 
+it("opens no attention item when the question resolves while the graph runs are being read", async () => {
+  const { bb, harness } = createFakePluginHost();
+  type Listener = (event: unknown) => Promise<void>;
+  const listeners: Listener[] = [];
+  let release!: () => void;
+  const gate = new Promise<void>((resolve) => { release = resolve; });
+  const callRpc = vi.fn(async ({ method, input }: { method: string; input?: { status?: string } }) => {
+    if (method !== "listRuns") return {};
+    await gate;
+    return input?.status === "running"
+      ? { runs: [{ id: "run-1", graphId: "onda-limitada", status: "running", createdAt: 1, nodeRuns: [{ childThreadId: "thread-fish" }] }], nextCursor: null }
+      : { runs: [], nextCursor: null };
+  });
+  Object.defineProperty(bb, "sdk", { value: {
+    events: { subscribe: vi.fn((_event: string, callback: Listener) => { listeners.push(callback); return () => undefined; }) },
+    plugins: { list: async () => [], callRpc },
+  } });
+  await plugin(bb);
+  try {
+    const flat = (status: string) => ({
+      threadId: "thread-fish", interactionId: "int-1", status, providerId: "p", providerRequestId: "r",
+      payload: { kind: "user_question", questions: [{ id: "q", prompt: "Continue?", multiSelect: false, allowFreeText: true, required: true }] },
+    });
+    const listener = listeners[0];
+    const pending = listener(flat("pending"));
+    const resolved = listener(flat("resolved"));
+    release();
+    await Promise.all([pending, resolved]);
+    expect(await harness.callRpc("attention_list", { status: "open" })).toMatchObject({ items: [] });
+  } finally {
+    await harness.lifecycle.dispose();
+  }
+});
+
 it("round-trips dispatch, compliance and Watchdog RPC outputs through the SDK JSON boundary", async () => {
   vi.stubEnv("BB_ROLE_CATALOG_PATH", sharedCatalogPath);
   const { bb, harness } = createFakePluginHost();

@@ -3979,28 +3979,46 @@ export default async function plugin(bb: BbPluginApi) {
     closedInteractions.add(id);
     if (closedInteractions.size > 500) closedInteractions.delete(closedInteractions.values().next().value as string);
   };
+  // Transitions are serialised per interaction id. A terminal state is recorded the moment it arrives, so a
+  // `pending` still reading the graphs re-checks it (and `active`) right before writing, and `resolved` then
+  // waits for any write already in flight before it dismisses the item.
+  const interactionChains = new Map<string, Promise<void>>();
   const interactionEvent = async (payload: unknown) => {
     try {
       if (!active) return;
       const event = normalizeInteractionEvent(payload);
       if (!event || event.status === "resolving") return;
-      const dedupeKey = `interaction:${event.interactionId}`;
-      if (event.status === "pending") {
-        if (closedInteractions.has(event.interactionId) || !await isWaveChildThread(event.threadId)) return;
-        await service.attention_add({
-          kind: "blocker", severity: "high", source: "agent",
-          title: "Pergunta pendente numa thread",
-          detail: sanitizeAttentionText(event.question, 600),
-          dedupeKey, replyThreadId: event.threadId,
-        });
-        return;
-      }
-      rememberClosed(event.interactionId);
-      const { items } = await service.attention_list({ status: "open" });
-      const open = items.find((item) => item.dedupeKey === dedupeKey);
-      if (open) await service.attention_resolve({ id: open.id, status: "dismissed" });
+      const { interactionId, threadId, status } = event;
+      const dedupeKey = `interaction:${interactionId}`;
+      const terminal = status !== "pending";
+      if (terminal) rememberClosed(interactionId);
+      const step = async () => {
+        try {
+          if (!terminal) {
+            if (closedInteractions.has(interactionId) || !active || !await isWaveChildThread(threadId)) return;
+            if (closedInteractions.has(interactionId) || !active) return;
+            await service.attention_add({
+              kind: "blocker", severity: "high", source: "agent",
+              title: "Pergunta pendente numa thread",
+              detail: sanitizeAttentionText(event.question, 600),
+              dedupeKey, replyThreadId: threadId,
+            });
+            return;
+          }
+          if (!active) return;
+          const { items } = await service.attention_list({ status: "open" });
+          const open = items.find((item) => item.dedupeKey === dedupeKey);
+          if (open) await service.attention_resolve({ id: open.id, status: "dismissed" });
+        } catch {
+          // Provider telemetry is best effort; on-demand reconciliation still covers a missed event.
+        }
+      };
+      const run = (interactionChains.get(interactionId) ?? Promise.resolve()).then(step);
+      interactionChains.set(interactionId, run);
+      await run;
+      if (interactionChains.get(interactionId) === run) interactionChains.delete(interactionId);
     } catch {
-      // Provider telemetry is best effort; on-demand reconciliation still covers a missed event.
+      // Best effort.
     }
   };
   const stops: Array<() => unknown> = [];
