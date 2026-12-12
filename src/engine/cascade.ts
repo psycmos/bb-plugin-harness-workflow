@@ -68,10 +68,11 @@ export function seedCascades(
   const workerList = reserveIds.has(workerFirst)
     ? workers.map((m) => ({ modelId: m.id, enabled: enabled(m) })).slice(0, MAX_CASCADE_ENTRIES)
     : ordered(workerFirst, workers, enabled, false, byId);
+  const reviewerFirst = template.roles.reviewer;
   return {
     workerCascade: workerList,
     reserveCascade: [...new Set(scheduling.executorReserveOnly)].map((modelId) => ({ modelId, enabled: true })),
-    reviewerCascade: ordered(template.roles.reviewer, reviewers, enabled, true, byId),
+    reviewerCascade: ordered(reviewerFirst, reviewers, enabled, reserveIds.has(reviewerFirst), byId),
   };
 }
 

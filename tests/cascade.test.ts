@@ -2,7 +2,7 @@ import { describe, expect, it } from "vitest";
 import {
   cascadeEntrySchema, cascadesSchema, effectiveCascades, moveEntry, seedCascades, SEED_ENABLED_LABS, toggleEntry,
 } from "../src/engine/cascade";
-import { DEFAULT_EXECUTION_POLICY, executionPolicyFields, executionPolicySchema, mergeDynamicModels } from "../src/engine/model-catalog";
+import { DEFAULT_EXECUTION_POLICY, executionPolicyFields, executionPolicySchema, mergeDynamicModels, resolveTeamTemplates } from "../src/engine/model-catalog";
 import { DEFAULT_MODELS, DEFAULT_TEAM_TEMPLATES, H4_SCHEDULING_DEFAULTS } from "../src/engine/catalog-data";
 import type { CatalogModel, TeamTemplate } from "../src/engine/types";
 
@@ -109,6 +109,20 @@ describe("seedCascades with a dynamic template role", () => {
   });
 });
 
+describe("seedCascades with a single live bundled reviewer", () => {
+  it.each([
+    "acp-opencode-zai/zai-coding-plan/glm-5.4",
+    "acp-opencode-ifm/ifm/IFM/K2-Horizon-375B-A23B",
+  ])("keeps %s OFF after template resolution", (modelId) => {
+    const models = mergeDynamicModels(DEFAULT_MODELS, [modelId]);
+    const resolved = resolveTeamTemplates(models)[0];
+    expect(resolved.roles.reviewer).toBe(modelId);
+
+    const { reviewerCascade } = seedCascades(resolved, models, H4_SCHEDULING_DEFAULTS);
+    expect(reviewerCascade).toContainEqual({ modelId, enabled: false });
+  });
+});
+
 describe("seedCascades with many discovered models", () => {
   const discovered = [
     ...["4", "4-1", "4-5", "4-6", "5", "5-1", "5-2", "5-3", "5-4", "5-6"].map((v) => `claude-code/claude-opus-${v}`),
@@ -118,9 +132,15 @@ describe("seedCascades with many discovered models", () => {
     ...Array.from({ length: 24 }, (_, i) => `acp-nvidia/nvidia/model-${i}`),
   ];
   const models = mergeDynamicModels(DEFAULT_MODELS, discovered);
-  const real = DEFAULT_TEAM_TEMPLATES[0];
+  const real = resolveTeamTemplates(models)[0];
   const result = seedCascades(real, models, H4_SCHEDULING_DEFAULTS);
   const dynamicIds = new Set(models.filter((m) => m.dynamic).map((m) => m.id));
+  it("keeps the approved worker and reviewer first after template resolution", () => {
+    expect(real.roles.worker).toBe("claude-code/claude-opus-5-6");
+    expect(real.roles.reviewer).toBe("acp-antigravity/gemini-pro-orchestrator-2");
+    expect(result.workerCascade[0]).toEqual({ modelId: "claude-code/claude-opus-5-5", enabled: true });
+    expect(result.reviewerCascade[0]).toEqual({ modelId: "claude-code/claude-opus-5-5", enabled: true });
+  });
   it("has 40+ dynamic models and keeps zero of them ON", () => {
     expect(dynamicIds.size).toBeGreaterThanOrEqual(40);
     for (const list of [result.workerCascade, result.reviewerCascade]) {
