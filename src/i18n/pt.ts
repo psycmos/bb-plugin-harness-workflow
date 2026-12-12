@@ -256,6 +256,60 @@ export const pt: Messages = {
           alerts: "Acompanhe entradas estacionadas e a qualidade das rotas.",
         },
       },
+      intakeAutoLaunch: {
+        section: "intakeReview", label: "Lançamento automático da entrada", unit: "on/off",
+        help: {
+          contract: "Permite que uma janela de entrada fechada lance o seu plano sem execução manual. Desligado por omissão.",
+          raise: "Os planos lançam sem esperar pelo dono.",
+          lower: "Cada lançamento aguarda aprovação do dono.",
+          alerts: "Acompanhe lançamentos que dispensam revisão manual.",
+        },
+      },
+      loopDescobertas: {
+        section: "intakeReview", label: "Ciclo de descobertas", unit: "on/off",
+        help: {
+          contract: "Activa o ciclo de descobertas que transforma achados em trabalho seguinte. Desligado por omissão.",
+          raise: "Os achados alimentam novo trabalho automaticamente.",
+          lower: "Os achados ficam no backlog para triagem manual.",
+          alerts: "Acompanhe o número de itens criados pelo ciclo.",
+        },
+      },
+      loopMaxAttempts: {
+        section: "intakeReview", label: "Máximo de tentativas do ciclo", unit: "tentativas",
+        help: {
+          contract: "Máximo de tentativas do ciclo de descobertas por item.",
+          raise: "Repete itens com falha mais vezes.",
+          lower: "Desiste dos itens mais cedo.",
+          alerts: "Acompanhe falhas repetidas no mesmo item.",
+        },
+      },
+      loopCooldownMinutes: {
+        section: "intakeReview", label: "Pausa do ciclo", unit: "min",
+        help: {
+          contract: "Espera mínima antes de o ciclo de descobertas revisitar o mesmo item.",
+          raise: "Espaça as tentativas repetidas.",
+          lower: "Revisita itens mais depressa, gastando mais capacidade.",
+          alerts: "Acompanhe o uso de quota quando a pausa é curta.",
+        },
+      },
+      loopMaxDepth: {
+        section: "intakeReview", label: "Profundidade máxima do ciclo", unit: "níveis",
+        help: {
+          contract: "Profundidade máxima da cadeia de itens seguintes que o ciclo pode criar a partir de achados.",
+          raise: "Permite cadeias mais profundas de trabalho seguinte.",
+          lower: "Interrompe as cadeias mais cedo.",
+          alerts: "Acompanhe o crescimento de itens encadeados.",
+        },
+      },
+      loopMaxActiveItems: {
+        section: "intakeReview", label: "Itens activos do ciclo", unit: "itens",
+        help: {
+          contract: "Máximo de itens que o ciclo de descobertas mantém activos em simultâneo.",
+          raise: "Corre mais itens do ciclo em paralelo.",
+          lower: "Serializa o trabalho do ciclo.",
+          alerts: "Acompanhe a capacidade partilhada com as ondas normais.",
+        },
+      },
       intakeBatchSize: {
         section: "intakeReview", label: "Tarefas por janela de entrada", unit: "tarefas",
         help: {

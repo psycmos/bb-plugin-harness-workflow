@@ -2,7 +2,7 @@ import { describe, expect, it } from "vitest";
 import {
   cascadeEntrySchema, cascadesSchema, effectiveCascades, moveEntry, seedCascades, SEED_ENABLED_LABS, toggleEntry,
 } from "../src/engine/cascade";
-import { DEFAULT_EXECUTION_POLICY, executionPolicyFields, executionPolicySchema } from "../src/engine/model-catalog";
+import { DEFAULT_EXECUTION_POLICY, executionPolicyFields, executionPolicySchema, mergeDynamicModels } from "../src/engine/model-catalog";
 import { DEFAULT_MODELS, DEFAULT_TEAM_TEMPLATES, H4_SCHEDULING_DEFAULTS } from "../src/engine/catalog-data";
 import type { CatalogModel, TeamTemplate } from "../src/engine/types";
 
@@ -91,6 +91,65 @@ describe("seedCascades", () => {
     }
     const workerIds = new Set(result.workerCascade.map((e) => e.modelId));
     expect(result.reserveCascade.some((e) => workerIds.has(e.modelId))).toBe(false);
+  });
+});
+
+describe("seedCascades with many discovered models", () => {
+  const discovered = [
+    ...["4", "4-1", "4-5", "4-6", "5", "5-1", "5-2", "5-3", "5-4", "5-6"].map((v) => `claude-code/claude-opus-${v}`),
+    ...["gpt-6-astra", "gpt-6-sol", "gpt-6.1-sol", "gpt-6.1-astra", "gpt-7-astra", "gpt-7-sol"].map((m) => `codex/${m}`),
+    "acp-opencode-zai/zai-coding-plan/glm-5.3", "acp-opencode-zai/zai-coding-plan/glm-5.2",
+    "acp-antigravity/gemini-pro-orchestrator", "acp-antigravity/gemini-pro-orchestrator-2",
+    ...Array.from({ length: 24 }, (_, i) => `acp-nvidia/nvidia/model-${i}`),
+  ];
+  const models = mergeDynamicModels(DEFAULT_MODELS, discovered);
+  const real = DEFAULT_TEAM_TEMPLATES[0];
+  const result = seedCascades(real, models, H4_SCHEDULING_DEFAULTS);
+  const dynamicIds = new Set(models.filter((m) => m.dynamic).map((m) => m.id));
+  it("has 40+ dynamic models and keeps zero of them ON", () => {
+    expect(dynamicIds.size).toBeGreaterThanOrEqual(40);
+    for (const list of [result.workerCascade, result.reviewerCascade]) {
+      expect(list.filter((e) => dynamicIds.has(e.modelId) && e.enabled)).toEqual([]);
+    }
+  });
+  it("never ranks a dynamic model above an approved one", () => {
+    for (const list of [result.workerCascade, result.reviewerCascade]) {
+      const firstDynamic = list.findIndex((e) => dynamicIds.has(e.modelId));
+      if (firstDynamic >= 0) expect(list.slice(firstDynamic).every((e) => dynamicIds.has(e.modelId))).toBe(true);
+    }
+  });
+  it("preserves glm-5.4 (OFF), haiku-5-5 and luna in the worker seed", () => {
+    const get = (id: string) => result.workerCascade.find((e) => e.modelId === id);
+    expect(get("acp-opencode-zai/zai-coding-plan/glm-5.4")).toEqual({ modelId: "acp-opencode-zai/zai-coding-plan/glm-5.4", enabled: false });
+    expect(get("claude-code/claude-haiku-5-5")?.enabled).toBe(true);
+    expect(get("codex/gpt-6-luna")?.enabled).toBe(true);
+  });
+  it("keeps the seed valid against the schema", () => {
+    expect(cascadesSchema.safeParse(result).success).toBe(true);
+  });
+});
+
+describe("loop execution policy (H5.4 loop)", () => {
+  it("defaults", () => {
+    expect(DEFAULT_EXECUTION_POLICY).toMatchObject({
+      intakeAutoLaunch: false, loopDescobertas: false, loopMaxAttempts: 2,
+      loopCooldownMinutes: 360, loopMaxDepth: 3, loopMaxActiveItems: 2,
+    });
+    expect(executionPolicySchema.safeParse(DEFAULT_EXECUTION_POLICY).success).toBe(true);
+  });
+  it.each([["intakeAutoLaunch"], ["loopDescobertas"]] as const)("%s is boolean", (key) => {
+    expect(executionPolicySchema.safeParse({ ...DEFAULT_EXECUTION_POLICY, [key]: true }).success).toBe(true);
+    expect(executionPolicySchema.safeParse({ ...DEFAULT_EXECUTION_POLICY, [key]: 1 }).success).toBe(false);
+  });
+  it.each([
+    ["loopMaxAttempts", 1, 3], ["loopCooldownMinutes", 30, 1440], ["loopMaxDepth", 1, 3], ["loopMaxActiveItems", 1, 4],
+  ] as const)("enforces integer bounds for %s", (key, min, max) => {
+    const accepts = (value: number) => executionPolicySchema.safeParse({ ...DEFAULT_EXECUTION_POLICY, [key]: value }).success;
+    expect(accepts(min)).toBe(true);
+    expect(accepts(max)).toBe(true);
+    expect(accepts(min - 1)).toBe(false);
+    expect(accepts(max + 1)).toBe(false);
+    expect(accepts(min + 0.5)).toBe(false);
   });
 });
 
