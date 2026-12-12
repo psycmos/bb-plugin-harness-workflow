@@ -94,6 +94,21 @@ describe("seedCascades", () => {
   });
 });
 
+describe("seedCascades with a dynamic template role", () => {
+  const dyn = fake("p/dyn-rev", "anthropic", { dynamic: true, qualityScore: 99 } as Partial<CatalogModel>);
+  const models = [...arbitrary, dyn];
+  const dynTemplate = { ...template, roles: { ...template.roles, worker: "p/dyn-rev", reviewer: "p/dyn-rev" } } as TeamTemplate;
+  const result = seedCascades(dynTemplate, models, scheduling);
+  it("never promotes or enables a discovered template role", () => {
+    for (const list of [result.workerCascade, result.reviewerCascade]) {
+      expect(list.find((e) => e.modelId === "p/dyn-rev")).toEqual({ modelId: "p/dyn-rev", enabled: false });
+      expect(list[list.length - 1].modelId).toBe("p/dyn-rev");
+      expect(list[0].modelId).not.toBe("p/dyn-rev");
+      expect(list.some((e) => e.enabled)).toBe(true);
+    }
+  });
+});
+
 describe("seedCascades with many discovered models", () => {
   const discovered = [
     ...["4", "4-1", "4-5", "4-6", "5", "5-1", "5-2", "5-3", "5-4", "5-6"].map((v) => `claude-code/claude-opus-${v}`),

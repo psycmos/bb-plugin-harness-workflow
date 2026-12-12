@@ -42,8 +42,12 @@ const byQuality = (a: SeedModel, b: SeedModel) => Number(!!a.dynamic) - Number(!
 
 function ordered(first: string, rest: readonly SeedModel[], enabledFor: (model: SeedModel) => boolean, firstOn: boolean,
   labs: ReadonlyMap<string, SeedModel>): CascadeEntry[] {
-  const seen = new Set<string>([first]);
-  const entries: CascadeEntry[] = [{ modelId: first, enabled: firstOn || (labs.has(first) && enabledFor(labs.get(first)!)) }];
+  // A discovered (dynamic) template role is never promoted: it stays OFF in its sorted slot after the approved ones.
+  const promote = !labs.get(first)?.dynamic;
+  const seen = new Set<string>(promote ? [first] : []);
+  const entries: CascadeEntry[] = promote
+    ? [{ modelId: first, enabled: firstOn || (labs.has(first) && enabledFor(labs.get(first)!)) }]
+    : [];
   for (const model of rest) {
     if (seen.has(model.id)) continue;
     seen.add(model.id);
