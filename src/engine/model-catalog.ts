@@ -31,6 +31,12 @@ export const executionPolicyFields = z.strictObject({
   gcPressureGraceMinutes: z.int().min(1).max(30),
   gcPeriodicAgeHours: z.int().min(1).max(168),
   intakeConfidenceMin: z.number().min(0.3).max(0.95),
+  intakeAutoLaunch: z.boolean(),
+  loopDescobertas: z.boolean(),
+  loopMaxAttempts: z.int().min(1).max(3),
+  loopCooldownMinutes: z.int().min(30).max(1440),
+  loopMaxDepth: z.int().min(1).max(3),
+  loopMaxActiveItems: z.int().min(1).max(4),
 });
 
 export const executionPolicySchema = executionPolicyFields.refine(
@@ -69,6 +75,12 @@ export const DEFAULT_EXECUTION_POLICY: Readonly<ExecutionPolicy> = {
   gcPressureGraceMinutes: 5,
   gcPeriodicAgeHours: 24,
   intakeConfidenceMin: 0.6,
+  intakeAutoLaunch: false,
+  loopDescobertas: false,
+  loopMaxAttempts: 2,
+  loopCooldownMinutes: 360,
+  loopMaxDepth: 3,
+  loopMaxActiveItems: 2,
 };
 
 export const schedulingTemplateSchema = teamTemplateSchema.extend({
@@ -153,7 +165,7 @@ export function isNativeProviderForLab(provider: string, lab: string): boolean {
 }
 
 function isNonCodingMediaModel(model: string): boolean {
-  return /(?:^|[\W_])(?:whisper|flux|tts|image|video|voice|paligemma|speaker-detection|safety-guard|content-safety|bevformer|sparsedrive|streampetr|embedding|rerank)(?:$|[\W_])/i.test(model);
+  return /(?:^|[\W_])(?:whisper|flux|tts|image|video|voice|paligemma|speaker-detection|safety-guard|content-safety|bevformer|sparsedrive|streampetr|embedding|rerank|studiovoice|riva-translate[\w.-]*)(?:$|[\W_])/i.test(model);
 }
 
 function modelLab(provider: string, model: string): string {
