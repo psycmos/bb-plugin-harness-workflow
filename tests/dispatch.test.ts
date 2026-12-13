@@ -76,6 +76,52 @@ describe("dispatch schemas", () => {
       expect(parse(invalid).success).toBe(false);
     }
   });
+
+  it("rejects scalar priorRoundsUsed on multi-unit manifests while allowing per-unit maps and single-unit scalars", () => {
+    const unit1 = { id: "u1", title: "First", prompt: "Implement u1" };
+    const unit2 = { id: "u2", title: "Second", prompt: "Implement u2" };
+
+    const multiScalar = DispatchManifestSchema.safeParse({
+      taskKey: "EX-70",
+      request: "Run two units",
+      priorRoundsUsed: 2,
+      units: [unit1, unit2],
+    });
+    expect(multiScalar.success).toBe(false);
+    if (!multiScalar.success) {
+      expect(multiScalar.error.issues.some((issue) => issue.path.join(".") === "priorRoundsUsed")).toBe(true);
+    }
+
+    const multiZeroScalar = DispatchManifestSchema.safeParse({
+      taskKey: "EX-70",
+      request: "Run two units with zero scalar",
+      priorRoundsUsed: 0,
+      units: [unit1, unit2],
+    });
+    expect(multiZeroScalar.success).toBe(false);
+
+    const multiMap = DispatchManifestSchema.safeParse({
+      taskKey: "EX-70",
+      request: "Run two units with map",
+      priorRoundsUsed: { u1: 2, u2: 1 },
+      units: [unit1, unit2],
+    });
+    expect(multiMap.success).toBe(true);
+    if (multiMap.success) {
+      expect(multiMap.data.priorRoundsUsed).toEqual({ u1: 2, u2: 1 });
+    }
+
+    const singleScalar = DispatchManifestSchema.safeParse({
+      taskKey: "EX-70",
+      request: "Run single unit with scalar",
+      priorRoundsUsed: 2,
+      units: [unit1],
+    });
+    expect(singleScalar.success).toBe(true);
+    if (singleScalar.success) {
+      expect(singleScalar.data.priorRoundsUsed).toBe(2);
+    }
+  });
 });
 
 describe("resolveUnitWorkspace", () => {

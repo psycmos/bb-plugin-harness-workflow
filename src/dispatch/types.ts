@@ -121,6 +121,13 @@ export const DispatchManifestSchema = z.object({
       seen.add(unit.id);
     }
   }
+  if (typeof manifest.priorRoundsUsed === "number" && manifest.units.length > 1) {
+    ctx.addIssue({
+      code: "custom",
+      path: ["priorRoundsUsed"],
+      message: "priorRoundsUsed must be a per-unit map when a manifest has multiple units",
+    });
+  }
 });
 
 export type DispatchMode = z.infer<typeof DispatchModeSchema>;

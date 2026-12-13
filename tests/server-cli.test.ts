@@ -4065,6 +4065,200 @@ it("accepts prompt files only inside server-authorized roots and denies sensitiv
   }
 });
 
+it("marks receipt executed on partial multi-unit resume after a post-confirmation saveReceipt failure", async () => {
+  const kv = memoryKv();
+  const set = kv.set.bind(kv);
+  let confirmedReport = false;
+  let failReceiptWrite = true;
+  kv.set = async (key, value) => {
+    if (failReceiptWrite && confirmedReport && key === "harness:dispatch:receipts") {
+      throw new Error("Simulated saveReceipt failure after report confirmation");
+    }
+    await set(key, value);
+    if (key.startsWith("harness:dispatch:idempotency:key:") &&
+        (value as { units?: Record<string, { status: string }> }).units?.report?.status === "confirmed") {
+      confirmedReport = true;
+    }
+  };
+
+  const spawnThread = vi.fn()
+    .mockResolvedValueOnce(JSON.stringify({ id: "thread-report-live" }))
+    .mockRejectedValueOnce(new Error("Provider unavailable on first attempt"))
+    .mockRejectedValueOnce(new Error("Provider still unavailable on partial resume"));
+
+  const firstService = createHarnessService({ store: createHarnessStore(kv), spawnThread });
+  const first = await firstService.dispatch_execute({ manifest: dispatchManifest });
+  expect(confirmedReport).toBe(true);
+  expect(first.status).toBe("failed");
+
+  // Confirm the persisted receipt was left with executed: false by the simulated saveReceipt failure.
+  const [beforeResume] = (await firstService.dispatch_list(null)).receipts;
+  expect(beforeResume.executed).toBe(false);
+
+  failReceiptWrite = false;
+  const resumedService = createHarnessService({
+    store: createHarnessStore(kv),
+    spawnThread,
+    isThreadAlive: async (id) => id === "thread-report-live",
+  });
+  const resumed = await resumedService.dispatch_execute({ manifest: dispatchManifest });
+  expect(resumed).toMatchObject({
+    status: "partial",
+    executed: true,
+    unitThreads: { report: "thread-report-live" },
+  });
+  expect(spawnThread).toHaveBeenCalledTimes(3);
+
+  const [afterResume] = (await resumedService.dispatch_list(null)).receipts;
+  expect(afterResume).toMatchObject({
+    executed: true,
+    units: expect.arrayContaining([
+      expect.objectContaining({ id: "report", spawnedThreadId: "thread-report-live" }),
+    ]),
+  });
+});
+
+it("confines dispatch_harvest outDir to authorized roots, blocks sensitive paths and rejects escaping or sensitive symlinks", async () => {
+  const dir = await mkdtemp(join(tmpdir(), "bb-harness-harvest-boundary-"));
+  try {
+    const harvestRoot = join(dir, "harvests");
+    const promptRoot = join(dir, "prompts");
+    const outside = join(dir, "outside");
+    const siblingPrefix = join(dir, "harvests-evil");
+    const fakeSsh = join(dir, "fake-home", ".ssh");
+    const fakeGh = join(dir, "fake-home", ".config", "gh");
+    await Promise.all([
+      mkdir(harvestRoot, { recursive: true }),
+      mkdir(promptRoot, { recursive: true }),
+      mkdir(outside, { recursive: true }),
+      mkdir(siblingPrefix, { recursive: true }),
+      mkdir(fakeSsh, { recursive: true }),
+      mkdir(fakeGh, { recursive: true }),
+    ]);
+
+    const escapeLink = join(harvestRoot, "escape-link");
+    const sshLink = join(harvestRoot, "ssh-link");
+    const ghLink = join(harvestRoot, "gh-link");
+    const danglingEscape = join(harvestRoot, "dangling-escape");
+    const promptEscapeLink = join(promptRoot, "escape-link");
+    const standaloneLink = join(dir, "standalone-link");
+    await Promise.all([
+      symlink(outside, escapeLink),
+      symlink(fakeSsh, sshLink),
+      symlink(fakeGh, ghLink),
+      symlink(join(outside, "does-not-exist"), danglingEscape),
+      symlink(outside, promptEscapeLink),
+      symlink(outside, standaloneLink),
+    ]);
+
+    const service = createHarnessService({
+      store: createHarnessStore(memoryKv()),
+      harvestDir: harvestRoot,
+      promptRoots: [promptRoot],
+    });
+
+    // Rejects outDir outside authorized roots (direct, sibling prefix, traversal).
+    await expect(service.dispatch_harvest({
+      taskKey: "EX-72", replayKey: "evt-outside", outDir: outside, status: "done",
+    })).rejects.toThrow(/authorized|root/i);
+    await expect(service.dispatch_harvest({
+      taskKey: "EX-72", replayKey: "evt-sibling", outDir: siblingPrefix, status: "done",
+    })).rejects.toThrow(/authorized|root/i);
+    await expect(service.dispatch_harvest({
+      taskKey: "EX-72", replayKey: "evt-traversal", outDir: join(harvestRoot, "..", "outside"), status: "done",
+    })).rejects.toThrow(/authorized|root/i);
+
+    // Rejects sensitive paths detected by isSensitivePromptPath.
+    for (const sensitiveDir of [
+      join(homedir(), ".ssh"),
+      join(homedir(), ".config", "gh"),
+      join(harvestRoot, ".ssh"),
+      join(harvestRoot, ".config", "gh"),
+    ]) {
+      await expect(service.dispatch_harvest({
+        taskKey: "EX-72", replayKey: `evt-sens-${sensitiveDir}`, outDir: sensitiveDir, status: "done",
+      })).rejects.toThrow(/sensitive/i);
+    }
+
+    // Rejects symlinks inside authorized roots that escape or point to sensitive paths.
+    await expect(service.dispatch_harvest({
+      taskKey: "EX-72", replayKey: "evt-link-escape", outDir: escapeLink, status: "done",
+    })).rejects.toThrow(/symlink|symbolic link|authorized/i);
+    await expect(service.dispatch_harvest({
+      taskKey: "EX-72", replayKey: "evt-link-escape-sub", outDir: join(escapeLink, "nested"), status: "done",
+    })).rejects.toThrow(/symlink|symbolic link|authorized/i);
+    await expect(service.dispatch_harvest({
+      taskKey: "EX-72", replayKey: "evt-link-ssh", outDir: sshLink, status: "done",
+    })).rejects.toThrow(/sensitive/i);
+    await expect(service.dispatch_harvest({
+      taskKey: "EX-72", replayKey: "evt-link-gh", outDir: ghLink, status: "done",
+    })).rejects.toThrow(/sensitive/i);
+    await expect(service.dispatch_harvest({
+      taskKey: "EX-72", replayKey: "evt-link-dangling", outDir: danglingEscape, status: "done",
+    })).rejects.toThrow(/symlink|symbolic link/i);
+    await expect(service.dispatch_harvest({
+      taskKey: "EX-72", replayKey: "evt-prompt-link-escape", outDir: promptEscapeLink, status: "done",
+    })).rejects.toThrow(/symlink|symbolic link|authorized/i);
+
+    // Rejects a pre-existing symlink at targetPath itself.
+    const symlinkTargetDir = join(harvestRoot, "symlink-file-check");
+    await mkdir(symlinkTargetDir, { recursive: true });
+    const fileReplayKey = "evt-target-file-symlink";
+    const expectedHarvestId = `hrv-${createHash("sha256").update(JSON.stringify(["ex-72", fileReplayKey])).digest("hex").slice(0, 12)}`;
+    const victimFile = join(outside, "victim.json");
+    await writeFile(victimFile, "{\"untouched\":true}\n");
+    await symlink(victimFile, join(symlinkTargetDir, `${expectedHarvestId}.json`));
+    await expect(service.dispatch_harvest({
+      taskKey: "EX-72", replayKey: fileReplayKey, outDir: symlinkTargetDir, status: "done",
+    })).rejects.toThrow(/symlink|symbolic link/i);
+    expect(await readFile(victimFile, "utf8")).toBe("{\"untouched\":true}\n");
+
+    // Verify nothing was written to outside, siblingPrefix, fakeSsh or fakeGh.
+    expect(await readdir(outside)).toEqual(["victim.json"]);
+    expect(await readdir(siblingPrefix)).toEqual([]);
+    expect(await readdir(fakeSsh)).toEqual([]);
+    expect(await readdir(fakeGh)).toEqual([]);
+
+    // Allows default harvestDir and legitimate subdirectories inside harvestDir and promptRoots.
+    const defaultWrite = await service.dispatch_harvest({
+      taskKey: "EX-72", replayKey: "evt-default-root", status: "done",
+    });
+    expect(defaultWrite.receiptPath).toBe(join(harvestRoot, `${defaultWrite.receipt.harvestId}.json`));
+
+    const subHarvestDir = join(harvestRoot, "wave-1", "nested");
+    const subHarvestWrite = await service.dispatch_harvest({
+      taskKey: "EX-72", replayKey: "evt-sub-harvest", outDir: subHarvestDir, status: "done",
+    });
+    expect(subHarvestWrite.receiptPath).toBe(join(subHarvestDir, `${subHarvestWrite.receipt.harvestId}.json`));
+
+    const subPromptDir = join(promptRoot, "harvest-out");
+    const subPromptWrite = await service.dispatch_harvest({
+      taskKey: "EX-72", replayKey: "evt-sub-prompt", outDir: subPromptDir, status: "done",
+    });
+    expect(subPromptWrite.receiptPath).toBe(join(subPromptDir, `${subPromptWrite.receipt.harvestId}.json`));
+
+    // Without configured roots (authorizedRoots.length === 0), still enforces sensitive paths + anti-symlink.
+    const unrooted = createHarnessService({ store: createHarnessStore(memoryKv()) });
+    await expect(unrooted.dispatch_harvest({
+      taskKey: "EX-72", replayKey: "evt-unrooted-ssh", outDir: join(homedir(), ".ssh"), status: "done",
+    })).rejects.toThrow(/sensitive/i);
+    await expect(unrooted.dispatch_harvest({
+      taskKey: "EX-72", replayKey: "evt-unrooted-gh", outDir: join(homedir(), ".config", "gh"), status: "done",
+    })).rejects.toThrow(/sensitive/i);
+    await expect(unrooted.dispatch_harvest({
+      taskKey: "EX-72", replayKey: "evt-unrooted-symlink", outDir: standaloneLink, status: "done",
+    })).rejects.toThrow(/symlink|symbolic link/i);
+
+    const standaloneOk = join(dir, "standalone-ok");
+    const unrootedWrite = await unrooted.dispatch_harvest({
+      taskKey: "EX-72", replayKey: "evt-unrooted-ok", outDir: standaloneOk, status: "done",
+    });
+    expect(unrootedWrite.receiptPath).toBe(join(standaloneOk, `${unrootedWrite.receipt.harvestId}.json`));
+  } finally {
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
 it("resolves default roleCatalogPath outside VITEST, returns null under VITEST, and rejects relative paths with invalid_path", async () => {
   const expectedDefault = join(homedir(), ".agents", "locais", "fluxo", "model-catalog.json");
   expect(resolveDefaultRoleCatalogPath({})).toBe(expectedDefault);

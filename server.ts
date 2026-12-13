@@ -1,7 +1,7 @@
 import { createHash, randomUUID } from "node:crypto";
 import { execFile } from "node:child_process";
 import { constants, existsSync } from "node:fs";
-import { mkdir, mkdtemp, open, readFile, realpath, rename, rm, stat, unlink, writeFile } from "node:fs/promises";
+import { lstat, mkdir, mkdtemp, open, readFile, readlink, realpath, rename, rm, stat, unlink, writeFile } from "node:fs/promises";
 import { homedir, tmpdir } from "node:os";
 import { basename, delimiter, dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -930,7 +930,12 @@ function manifestPriorRoundsForUnit(
   unitCount: number,
 ): number {
   if (priorRoundsUsed === undefined) return 0;
-  if (typeof priorRoundsUsed === "number") return unitCount === 1 ? priorRoundsUsed : 0;
+  if (typeof priorRoundsUsed === "number") {
+    if (unitCount !== 1) {
+      throw new Error("priorRoundsUsed must be a per-unit map when a manifest has multiple units.");
+    }
+    return priorRoundsUsed;
+  }
   return priorRoundsUsed[unitId] ?? 0;
 }
 
@@ -1071,12 +1076,160 @@ function isSensitivePromptPath(path: string): boolean {
   const portable = path.replaceAll("\\", "/");
   return isSensitiveFilePath(portable)
     || /(?:^|\/)(?:\.credentials\.json|auth\.json|hosts\.yml|id_(?:rsa|dsa|ecdsa|ed25519)(?:_[\w-]+)?)(?:\/|$)/i.test(portable)
-    || /(?:^|\/)(?:\.ssh|\.gnupg|\.aws)(?:\/|$)/i.test(portable);
+    || /(?:^|\/)(?:\.ssh|\.gnupg|\.aws|\.config\/gh)(?:\/|$)/i.test(portable);
 }
 
 function insidePromptRoot(path: string, root: string): boolean {
   const suffix = relative(root, path);
   return suffix !== "" && suffix !== ".." && !suffix.startsWith(`..${sep}`) && !isAbsolute(suffix);
+}
+
+function withinOrEqualRoot(path: string, root: string): boolean {
+  return path === root || insidePromptRoot(path, root);
+}
+
+function pathPrefixes(normalized: string): string[] {
+  const prefixes: string[] = [];
+  let current = normalized;
+  while (true) {
+    const parent = dirname(current);
+    if (parent === current) break;
+    prefixes.push(current);
+    current = parent;
+  }
+  return prefixes.reverse();
+}
+
+async function resolveWithExistingAncestor(target: string): Promise<string> {
+  const normalized = resolve(target);
+  const trailing: string[] = [];
+  let current = normalized;
+  while (true) {
+    try {
+      const real = await realpath(current);
+      return trailing.length === 0 ? real : join(real, ...trailing);
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException)?.code !== "ENOENT") throw error;
+      const parent = dirname(current);
+      if (parent === current) {
+        return trailing.length === 0 ? current : join(current, ...trailing);
+      }
+      trailing.unshift(basename(current));
+      current = parent;
+    }
+  }
+}
+
+async function resolveSafeHarvestOutDir(
+  rawOutDir: string,
+  configuredRoots: readonly string[],
+): Promise<{ outDir: string; resolvedRoots: string[] }> {
+  const sensitiveError = () => new Error("Refusing to write a harvest receipt to a sensitive path.");
+  const symlinkError = () => new Error("Refusing to write a harvest receipt through an unauthorized symbolic link.");
+  const unauthorizedError = () => new Error("Harvest outDir must be inside a server-authorized root.");
+
+  const normalized = resolve(rawOutDir);
+  if (isSensitivePromptPath(rawOutDir) || isSensitivePromptPath(normalized)) {
+    throw sensitiveError();
+  }
+
+  const rawRoots = configuredRoots
+    .filter((root): root is string => typeof root === "string" && isAbsolute(root))
+    .map((root) => resolve(root));
+  const resolvedRoots = await Promise.all(rawRoots.map((root) => resolveWithExistingAncestor(root)));
+  if (
+    resolvedRoots.length > 0 &&
+    !rawRoots.some((root) => withinOrEqualRoot(normalized, root)) &&
+    !resolvedRoots.some((root) => withinOrEqualRoot(normalized, root))
+  ) {
+    throw unauthorizedError();
+  }
+  const resolvedTmpDir = resolve(tmpdir());
+
+  for (const segment of pathPrefixes(normalized)) {
+    let segStat: Awaited<ReturnType<typeof lstat>>;
+    try {
+      segStat = await lstat(segment);
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException)?.code === "ENOENT") break;
+      throw error;
+    }
+    if (!segStat.isSymbolicLink()) continue;
+
+    const linkTarget = await readlink(segment);
+    const logicalTarget = resolve(dirname(segment), linkTarget);
+    if (isSensitivePromptPath(linkTarget) || isSensitivePromptPath(logicalTarget)) {
+      throw sensitiveError();
+    }
+    let segReal: string;
+    try {
+      segReal = await realpath(segment);
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException)?.code === "ENOENT") {
+        const danglingResolved = await resolveWithExistingAncestor(logicalTarget).catch(() => logicalTarget);
+        if (isSensitivePromptPath(danglingResolved)) throw sensitiveError();
+        throw symlinkError();
+      }
+      throw error;
+    }
+    if (isSensitivePromptPath(segReal)) {
+      throw sensitiveError();
+    }
+    if (resolvedRoots.length > 0) {
+      const isRootOrAncestor = rawRoots.some((root) => withinOrEqualRoot(root, segment))
+        && resolvedRoots.some((root) => withinOrEqualRoot(root, segReal));
+      if (!isRootOrAncestor && !resolvedRoots.some((root) => withinOrEqualRoot(segReal, root))) {
+        throw symlinkError();
+      }
+    } else {
+      const isTmpAncestor = withinOrEqualRoot(resolvedTmpDir, segment);
+      if (!isTmpAncestor) {
+        throw symlinkError();
+      }
+    }
+  }
+
+  const resolvedOutDir = await resolveWithExistingAncestor(normalized);
+  if (isSensitivePromptPath(resolvedOutDir)) {
+    throw sensitiveError();
+  }
+  if (resolvedRoots.length > 0 && !resolvedRoots.some((root) => withinOrEqualRoot(resolvedOutDir, root))) {
+    throw unauthorizedError();
+  }
+  return { outDir: resolvedOutDir, resolvedRoots };
+}
+
+async function assertSafeHarvestFilePath(targetPath: string, resolvedRoots: readonly string[]): Promise<void> {
+  if (isSensitivePromptPath(targetPath)) {
+    throw new Error("Refusing to write a harvest receipt to a sensitive path.");
+  }
+  let targetStat: Awaited<ReturnType<typeof lstat>>;
+  try {
+    targetStat = await lstat(targetPath);
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException)?.code === "ENOENT") return;
+    throw error;
+  }
+  if (targetStat.isSymbolicLink()) {
+    const linkTarget = await readlink(targetPath);
+    const logicalTarget = resolve(dirname(targetPath), linkTarget);
+    if (isSensitivePromptPath(linkTarget) || isSensitivePromptPath(logicalTarget)) {
+      throw new Error("Refusing to write a harvest receipt to a sensitive path.");
+    }
+    throw new Error("Refusing to write a harvest receipt through an unauthorized symbolic link.");
+  }
+  if (!targetStat.isFile()) {
+    throw new Error("Harvest receipt path must be a regular file.");
+  }
+  if (resolvedRoots.length > 0) {
+    const realTarget = await realpath(targetPath);
+    if (isSensitivePromptPath(realTarget)) {
+      throw new Error("Refusing to write a harvest receipt to a sensitive path.");
+    }
+    if (!resolvedRoots.some((root) => insidePromptRoot(realTarget, root))) {
+      throw new Error("Harvest receipt path must stay inside a server-authorized root.");
+    }
+  }
 }
 
 async function loadPromptFileContents(
@@ -2750,7 +2903,7 @@ export function createHarnessService({
         id: finalPrepared.receiptId, receiptHash: finalPrepared.receiptHash, createdAt: previous?.createdAt ?? timestamp,
         mode: finalPrepared.mode, operationKind: finalPrepared.operationKind, taskKey, profile: finalPrepared.profile,
         excludedProviders: finalPrepared.excludedProviders,
-        executed: previous?.executed ?? ((confirmedLiveByUnitId?.size ?? 0) > 0),
+        executed: Boolean(previous?.executed) || (confirmedLiveByUnitId?.size ?? 0) > 0,
         coordinatorThreadId: resolvedCoordinatorThreadId,
         archivedThreadIds: previous?.archivedThreadIds,
         overrideContextReason: overrideReason ?? previous?.overrideContextReason ?? null,
@@ -3729,10 +3882,15 @@ export function createHarnessService({
     },
     async dispatch_harvest(input: RpcInput<"dispatch_harvest">) {
       const parsed = rpcContract.dispatch_harvest.input.parse(input);
-      const targetOutDir = parsed.outDir ?? harvestDir ?? null;
-      if (targetOutDir && isSensitiveFilePath(targetOutDir)) {
-        throw new Error("Refusing to write a harvest receipt to a sensitive path.");
-      }
+      const rawTargetOutDir = parsed.outDir ?? harvestDir ?? null;
+      const authorizedRoots = [harvestDir, ...promptRoots].filter(
+        (root): root is string => typeof root === "string" && isAbsolute(root),
+      );
+      const safeHarvestTarget = rawTargetOutDir
+        ? await resolveSafeHarvestOutDir(rawTargetOutDir, authorizedRoots)
+        : null;
+      const targetOutDir = safeHarvestTarget?.outDir ?? null;
+      const resolvedHarvestRoots = safeHarvestTarget?.resolvedRoots ?? [];
       return executeDispatch(async () => {
         if (taskRoundStore) {
           await syncPendingTaskVisits(parsed.taskKey);
@@ -3759,6 +3917,9 @@ export function createHarnessService({
           }
 
           const targetPath = targetOutDir ? join(targetOutDir, `${harvestId}.json`) : null;
+          if (targetPath) {
+            await assertSafeHarvestFilePath(targetPath, resolvedHarvestRoots);
+          }
           async function readHarvestFile(path: string): Promise<NativeHarvestReceipt | null> {
             try {
               const handle = await open(path, constants.O_RDONLY | constants.O_NONBLOCK | constants.O_NOFOLLOW);
@@ -3783,6 +3944,17 @@ export function createHarnessService({
             if (!targetPath || !targetOutDir) return null;
             if (isDeepStrictEqual(fromDisk, receipt)) return targetPath;
             await mkdir(targetOutDir, { recursive: true });
+            const realOutDir = await realpath(targetOutDir);
+            if (isSensitivePromptPath(realOutDir)) {
+              throw new Error("Refusing to write a harvest receipt to a sensitive path.");
+            }
+            if (realOutDir !== targetOutDir) {
+              throw new Error("Refusing to write a harvest receipt through an unauthorized symbolic link.");
+            }
+            if (resolvedHarvestRoots.length > 0 && !resolvedHarvestRoots.some((root) => withinOrEqualRoot(realOutDir, root))) {
+              throw new Error("Harvest outDir must be inside a server-authorized root.");
+            }
+            await assertSafeHarvestFilePath(targetPath, resolvedHarvestRoots);
             const tmpPath = `${targetPath}.${randomUUID()}.tmp`;
             try {
               await writeFile(tmpPath, JSON.stringify(receipt, null, 2) + "\n", { encoding: "utf8", mode: 0o600, flag: "wx" });
