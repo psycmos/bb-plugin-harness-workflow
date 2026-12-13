@@ -113,7 +113,12 @@ const legacyTemplateModels = new Set([
   "acp-opencode/ollama/qwen3-coder",
 ]);
 
+export function isOrchestratorAliasModel(model: string): boolean {
+  return /(?:^|[\W_])orchestrator(?:$|[\W_])/i.test(model);
+}
+
 export function isCodingCatalogModel(model: CatalogModel): boolean {
+  if (isOrchestratorAliasModel(model.model) || isOrchestratorAliasModel(model.id)) return false;
   return model.tiers.length > 0 || model.reviewerTiers.length > 0;
 }
 

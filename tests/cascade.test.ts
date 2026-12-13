@@ -1,9 +1,16 @@
+import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import { describe, expect, it } from "vitest";
 import {
   cascadeEntrySchema, cascadesSchema, effectiveCascades, moveEntry, seedCascades, SEED_ENABLED_LABS, toggleEntry,
 } from "../src/engine/cascade";
-import { DEFAULT_EXECUTION_POLICY, executionPolicyFields, executionPolicySchema, mergeDynamicModels, resolveTeamTemplates } from "../src/engine/model-catalog";
+import {
+  DEFAULT_EXECUTION_POLICY, executionPolicyFields, executionPolicySchema, isCodingCatalogModel, mergeDynamicModels, resolveTeamTemplates,
+} from "../src/engine/model-catalog";
 import { DEFAULT_MODELS, DEFAULT_TEAM_TEMPLATES, H4_SCHEDULING_DEFAULTS } from "../src/engine/catalog-data";
+import { createHarnessService } from "../server";
+import { createHarnessStore } from "../src/server/storage";
 import type { CatalogModel, TeamTemplate } from "../src/engine/types";
 
 const base = DEFAULT_MODELS[0];
@@ -128,7 +135,7 @@ describe("seedCascades with many discovered models", () => {
     ...["4", "4-1", "4-5", "4-6", "5", "5-1", "5-2", "5-3", "5-4", "5-6"].map((v) => `claude-code/claude-opus-${v}`),
     ...["gpt-6-astra", "gpt-6-sol", "gpt-6.1-sol", "gpt-6.1-astra", "gpt-7-astra", "gpt-7-sol"].map((m) => `codex/${m}`),
     "acp-opencode-zai/zai-coding-plan/glm-5.3", "acp-opencode-zai/zai-coding-plan/glm-5.2",
-    "acp-antigravity/gemini-pro-orchestrator", "acp-antigravity/gemini-pro-orchestrator-2",
+    "acp-antigravity/gemini-4-pro", "acp-antigravity/gemini-5-pro",
     ...Array.from({ length: 24 }, (_, i) => `acp-nvidia/nvidia/model-${i}`),
   ];
   const models = mergeDynamicModels(DEFAULT_MODELS, discovered);
@@ -137,7 +144,7 @@ describe("seedCascades with many discovered models", () => {
   const dynamicIds = new Set(models.filter((m) => m.dynamic).map((m) => m.id));
   it("keeps the approved worker and reviewer first after template resolution", () => {
     expect(real.roles.worker).toBe("claude-code/claude-opus-5-6");
-    expect(real.roles.reviewer).toBe("acp-antigravity/gemini-pro-orchestrator-2");
+    expect(real.roles.reviewer).toBe("acp-antigravity/gemini-5-pro");
     expect(result.workerCascade[0]).toEqual({ modelId: "claude-code/claude-opus-5-5", enabled: true });
     expect(result.reviewerCascade[0]).toEqual({ modelId: "claude-code/claude-opus-5-5", enabled: true });
   });
@@ -257,4 +264,425 @@ it.each([
   expect(accepts(min - 0.01)).toBe(false);
   expect(accepts(max + 0.01)).toBe(false);
   expect(accepts(min + 0.5)).toBe(key === "intakeConfidenceMin");
+});
+
+function memoryKv() {
+  const map = new Map<string, unknown>();
+  return {
+    async get<T>(key: string): Promise<T | undefined> { return map.get(key) as T | undefined; },
+    async set(key: string, value: unknown): Promise<void> { map.set(key, value); },
+    async delete(key: string): Promise<void> { map.delete(key); },
+  };
+}
+
+describe("HAR-CASCATA-RESPEITO-TOTAL-PLUGIN: Neon dinâmico, exclusão de orchestrator e respeito pela cascata", () => {
+  it("expõe acp-antigravity/gemini-4-neon com tiers T1/T2/T3 e textos sem hardcode de reserva fixa", () => {
+    const neon = DEFAULT_MODELS.find((m) => m.id === "acp-antigravity/gemini-4-neon");
+    expect(neon).toBeDefined();
+    expect(neon!.label).toBe("Gemini 4 Neon");
+    expect(neon!.tiers).toEqual(["T1", "T2", "T3"]);
+    expect(neon!.reviewerTiers).toEqual(["T1", "T2", "T3"]);
+    const texts = [
+      neon!.usageNote.en, neon!.usageNote.pt,
+      neon!.whenToUse.en, neon!.whenToUse.pt,
+      neon!.whenNotToUse.en, neon!.whenNotToUse.pt,
+    ].join(" ");
+    expect(texts).not.toMatch(/reserve executor only|executor apenas em reserva|primary execution|execução primária|orchestrator/i);
+  });
+
+  it("preserva aliases *-orchestrator* no catálogo completo em mergeDynamicModels mas exclui-os em isCodingCatalogModel", () => {
+    const aliases = [
+      { provider: "acp-antigravity", model: "gemini-pro-orchestrator-neon", displayName: "Orchestrator (Neon)" },
+      { provider: "acp-antigravity", model: "gemini-pro-orchestrator", displayName: "Orchestrator" },
+      { provider: "acp-antigravity", model: "gemini-pro-orchestrator-argon", displayName: "Orchestrator (Argon)" },
+    ];
+    const merged = mergeDynamicModels(DEFAULT_MODELS, aliases);
+    for (const alias of aliases) {
+      const id = `${alias.provider}/${alias.model}`;
+      const found = merged.find((m) => m.id === id);
+      expect(found, id).toBeDefined();
+      expect(isCodingCatalogModel(found!), id).toBe(false);
+      expect(isCodingCatalogModel(fake(id, "google", { provider: alias.provider, model: alias.model }))).toBe(false);
+    }
+  });
+
+  it("move modelos atomicamente entre workerCascade e reserveCascade em setCascade sem falhar com overlap", async () => {
+    const service = createHarnessService({ store: createHarnessStore(memoryKv()) });
+    const initial = await service.team_get(null);
+    const neonId = "acp-antigravity/gemini-4-neon";
+    expect(initial.cascades!.reserveCascade.some((e) => e.modelId === neonId)).toBe(true);
+    expect(initial.cascades!.workerCascade.some((e) => e.modelId === neonId)).toBe(false);
+
+    const movedToWorker = await service.team_set_cascade({
+      list: "workerCascade",
+      entries: [{ modelId: neonId, enabled: true }, ...initial.cascades!.workerCascade.map(({ modelId, enabled }) => ({ modelId, enabled }))],
+    });
+    expect(movedToWorker.cascades.workerCascade[0]).toEqual({ modelId: neonId, enabled: true });
+    expect(movedToWorker.cascades.reserveCascade.some((e) => e.modelId === neonId)).toBe(false);
+
+    const movedBackToReserve = await service.team_set_cascade({
+      list: "reserveCascade",
+      entries: [{ modelId: neonId, enabled: true }],
+    });
+    expect(movedBackToReserve.cascades.reserveCascade).toEqual([{ modelId: neonId, enabled: true }]);
+    expect(movedBackToReserve.cascades.workerCascade.some((e) => e.modelId === neonId)).toBe(false);
+  });
+
+  it("filtra team_get para modelos executáveis do roleCatalog e rejeita não-executáveis em setCascade", async () => {
+    const dir = mkdtempSync(join(tmpdir(), "har-cascata-rc-"));
+    try {
+      const catalogPath = join(dir, "model-catalog.json");
+      writeFileSync(catalogPath, JSON.stringify({
+        version: 1,
+        models: [
+          { id: "claude-code/claude-sonnet-5-5", provider: "claude-code", model: "claude-sonnet-5-5", lab: "anthropic", tiers: ["T2", "T3"], reviewerTiers: ["T1", "T2", "T3"] },
+          { id: "claude-code/claude-opus-5-5", provider: "claude-code", model: "claude-opus-5-5", lab: "anthropic", tiers: ["T2", "T3"], reviewerTiers: ["T3"] },
+          { id: "codex/gpt-6.2-astra", provider: "codex", model: "gpt-6.2-astra", lab: "openai", tiers: [], reviewerTiers: ["T1", "T2", "T3"] },
+          { id: "acp-antigravity/gemini-4-neon", provider: "acp-antigravity", model: "gemini-4-neon", lab: "google", tiers: ["T1", "T2", "T3"], reviewerTiers: ["T1", "T2", "T3"] },
+          { id: "acp-antigravity/claude-sonnet-5-5", provider: "acp-antigravity", model: "claude-sonnet-5-5", lab: "anthropic", tiers: [], reviewerTiers: [], disabled: true },
+        ],
+        rolePolicy: {
+          version: 1,
+          coordenador: { template: "claude-code/claude-opus-5-5", suplentes: [], permitidos: ["claude-code/claude-opus-5-5"], raciocinio: "medium", override: null },
+          integrador: { template: "codex/gpt-6.2-astra", suplentes: [], permitidos: ["codex/gpt-6.2-astra"], raciocinio: "medium", override: null },
+          revisor: { template: null, suplentes: [], permitidos: "@revisoresDoGrau", raciocinio: "@perfil", override: null },
+          peixe: { template: null, suplentes: [], permitidos: "@executoresDoGrau", raciocinio: "@perfil", override: null },
+          triador: { template: "claude-code/claude-sonnet-5-5", suplentes: [], permitidos: ["claude-code/claude-sonnet-5-5"], raciocinio: "medium", prompt: "locais/fluxo/prompts/triador.md", override: null },
+          arbitro: { template: "claude-code/claude-sonnet-5-5", suplentes: [], permitidos: ["claude-code/claude-sonnet-5-5"], raciocinio: "medium", prompt: "locais/fluxo/prompts/arbitro.md", override: null },
+        },
+      }), "utf8");
+
+      const service = createHarnessService({
+        store: createHarnessStore(memoryKv()),
+        roleCatalogPath: catalogPath,
+        probe: {
+          listPlugins: async () => [],
+          listProviderModels: async () => [
+            { id: "acp-antigravity/gemini-4-neon", provider: "acp-antigravity", model: "gemini-4-neon" },
+            { id: "acp-antigravity/gemini-pro-orchestrator-neon", provider: "acp-antigravity", model: "gemini-pro-orchestrator-neon" },
+            { id: "acp-antigravity/claude-sonnet-5-5", provider: "acp-antigravity", model: "claude-sonnet-5-5" },
+            { id: "codex/gpt-6-luna", provider: "codex", model: "gpt-6-luna" },
+          ],
+        },
+      });
+
+      const team = await service.team_get(null);
+      expect(team.catalog).toEqual({ state: "ok", error: null });
+      const ids = (team.cascadeSelectableModels ?? []).map((m) => m.id);
+      expect(ids).toContain("acp-antigravity/gemini-4-neon");
+      expect(ids).toContain("claude-code/claude-sonnet-5-5");
+      expect(ids).not.toContain("acp-antigravity/gemini-pro-orchestrator-neon");
+      expect(ids).not.toContain("acp-antigravity/claude-sonnet-5-5");
+      expect(ids).not.toContain("codex/gpt-6-luna");
+      // team.models preserva o catálogo completo (incluindo aliases descobertos); cascadeSelectableModels exclui-os
+      const allIds = team.models.map((m) => m.id);
+      expect(allIds).toContain("acp-antigravity/claude-sonnet-5-5");
+      expect(allIds).toContain("codex/gpt-6-luna");
+      expect(allIds).toContain("acp-antigravity/gemini-pro-orchestrator-neon");
+
+      await expect(service.team_set_cascade({
+        list: "workerCascade",
+        entries: [{ modelId: "acp-antigravity/claude-sonnet-5-5", enabled: true }],
+      })).rejects.toThrow();
+      await expect(service.team_set_cascade({
+        list: "workerCascade",
+        entries: [{ modelId: "acp-antigravity/gemini-pro-orchestrator-neon", enabled: true }],
+      })).rejects.toThrow();
+      await expect(service.team_set_cascade({
+        list: "workerCascade",
+        entries: [{ modelId: "codex/gpt-6-luna", enabled: true }],
+      })).rejects.toThrow();
+
+      const ok = await service.team_set_cascade({
+        list: "workerCascade",
+        entries: [{ modelId: "acp-antigravity/gemini-4-neon", enabled: true }],
+      });
+      expect(ok.cascades.workerCascade).toEqual([{ modelId: "acp-antigravity/gemini-4-neon", enabled: true }]);
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it("preserva aliases *-orchestrator* em team_get.models e exclui-os da cascata mesmo sem roleCatalog", async () => {
+    const service = createHarnessService({
+      store: createHarnessStore(memoryKv()),
+      probe: {
+        listPlugins: async () => [],
+        listProviderModels: async () => [
+          { id: "acp-antigravity/gemini-4-neon", provider: "acp-antigravity", model: "gemini-4-neon" },
+          { id: "acp-antigravity/gemini-pro-orchestrator-neon", provider: "acp-antigravity", model: "gemini-pro-orchestrator-neon" },
+        ],
+      },
+    });
+    const team = await service.team_get(null);
+    expect(team.models.map((m) => m.id)).toContain("acp-antigravity/gemini-pro-orchestrator-neon");
+    expect((team.cascadeSelectableModels ?? []).map((m) => m.id)).not.toContain("acp-antigravity/gemini-pro-orchestrator-neon");
+    for (const list of [team.cascades!.workerCascade, team.cascades!.reserveCascade, team.cascades!.reviewerCascade]) {
+      expect(list.map((e) => e.modelId)).not.toContain("acp-antigravity/gemini-pro-orchestrator-neon");
+    }
+    await expect(service.team_set_cascade({
+      list: "workerCascade",
+      entries: [{ modelId: "acp-antigravity/gemini-pro-orchestrator-neon", enabled: true }],
+    })).rejects.toThrow();
+  });
+
+  it("rejeita modelos exclusivos de revisão em workerCascade/reserveCascade e modelos sem reviewerTiers em reviewerCascade (cascade-reviewer-only-executor)", async () => {
+    const dir = mkdtempSync(join(tmpdir(), "har-cascata-role-"));
+    try {
+      const catalogPath = join(dir, "model-catalog.json");
+      writeFileSync(catalogPath, JSON.stringify({
+        version: 1,
+        models: [
+          { id: "claude-code/claude-sonnet-5-5", provider: "claude-code", model: "claude-sonnet-5-5", lab: "anthropic", tiers: ["T2", "T3"], reviewerTiers: ["T1", "T2", "T3"] },
+          { id: "claude-code/claude-opus-5-5", provider: "claude-code", model: "claude-opus-5-5", lab: "anthropic", tiers: ["T2", "T3"], reviewerTiers: ["T3"] },
+          { id: "codex/gpt-6.2-astra", provider: "codex", model: "gpt-6.2-astra", lab: "openai", tiers: [], reviewerTiers: ["T1", "T2", "T3"] },
+          { id: "codex/gpt-6-luna", provider: "codex", model: "gpt-6-luna", lab: "openai", tiers: ["T1"], reviewerTiers: [] },
+          { id: "acp-antigravity/gemini-4-neon", provider: "acp-antigravity", model: "gemini-4-neon", lab: "google", tiers: ["T1", "T2", "T3"], reviewerTiers: ["T1", "T2", "T3"] },
+        ],
+        rolePolicy: {
+          version: 1,
+          coordenador: { template: "claude-code/claude-opus-5-5", suplentes: [], permitidos: ["claude-code/claude-opus-5-5"], raciocinio: "medium", override: null },
+          integrador: { template: "codex/gpt-6.2-astra", suplentes: [], permitidos: ["codex/gpt-6.2-astra"], raciocinio: "medium", override: null },
+          revisor: { template: null, suplentes: [], permitidos: "@revisoresDoGrau", raciocinio: "@perfil", override: null },
+          peixe: { template: null, suplentes: [], permitidos: "@executoresDoGrau", raciocinio: "@perfil", override: null },
+          triador: { template: "claude-code/claude-sonnet-5-5", suplentes: [], permitidos: ["claude-code/claude-sonnet-5-5"], raciocinio: "medium", prompt: "locais/fluxo/prompts/triador.md", override: null },
+          arbitro: { template: "claude-code/claude-sonnet-5-5", suplentes: [], permitidos: ["claude-code/claude-sonnet-5-5"], raciocinio: "medium", prompt: "locais/fluxo/prompts/arbitro.md", override: null },
+        },
+      }), "utf8");
+
+      const service = createHarnessService({
+        store: createHarnessStore(memoryKv()),
+        roleCatalogPath: catalogPath,
+      });
+
+      // codex/gpt-6.2-astra tem tiers: [] no roleCatalog — rejeitado em workerCascade e reserveCascade, aceite em reviewerCascade
+      await expect(service.team_set_cascade({
+        list: "workerCascade",
+        entries: [{ modelId: "codex/gpt-6.2-astra", enabled: true }],
+      })).rejects.toThrow();
+      await expect(service.team_set_cascade({
+        list: "reserveCascade",
+        entries: [{ modelId: "codex/gpt-6.2-astra", enabled: true }],
+      })).rejects.toThrow();
+      const revOk = await service.team_set_cascade({
+        list: "reviewerCascade",
+        entries: [{ modelId: "codex/gpt-6.2-astra", enabled: true }],
+      });
+      expect(revOk.cascades.reviewerCascade).toEqual([{ modelId: "codex/gpt-6.2-astra", enabled: true }]);
+
+      // codex/gpt-6-luna tem reviewerTiers: [] no roleCatalog — rejeitado em reviewerCascade, aceite em workerCascade
+      await expect(service.team_set_cascade({
+        list: "reviewerCascade",
+        entries: [{ modelId: "codex/gpt-6-luna", enabled: true }],
+      })).rejects.toThrow();
+      const workerOk = await service.team_set_cascade({
+        list: "workerCascade",
+        entries: [{ modelId: "codex/gpt-6-luna", enabled: true }],
+      });
+      expect(workerOk.cascades.workerCascade).toEqual([{ modelId: "codex/gpt-6-luna", enabled: true }]);
+
+      // team_get reflecte a elegibilidade do roleCatalog em cascadeSelectableModels (preservando models completo)
+      const team = await service.team_get(null);
+      expect(team.cascadeSelectableModels?.find((m) => m.id === "codex/gpt-6-luna")?.reviewerTiers).toEqual([]);
+      expect(team.cascadeSelectableModels?.find((m) => m.id === "codex/gpt-6.2-astra")?.tiers).toEqual([]);
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it("omite modelos desactivados (incluindo papéis do template e reserva) em team_get, team_reset_cascades e primeira gravação (cascade-seed-reintroduces-disabled-models)", async () => {
+    const dir = mkdtempSync(join(tmpdir(), "har-cascata-seed-"));
+    try {
+      const catalogPath = join(dir, "model-catalog.json");
+      writeFileSync(catalogPath, JSON.stringify({
+        version: 1,
+        models: [
+          { id: "claude-code/claude-sonnet-5-5", provider: "claude-code", model: "claude-sonnet-5-5", lab: "anthropic", tiers: ["T2", "T3"], reviewerTiers: ["T1", "T2", "T3"], disabled: true },
+          { id: "claude-code/claude-opus-5-5", provider: "claude-code", model: "claude-opus-5-5", lab: "anthropic", tiers: ["T2", "T3"], reviewerTiers: ["T3"] },
+          { id: "codex/gpt-6.2-sol", provider: "codex", model: "gpt-6.2-sol", lab: "openai", tiers: ["T2", "T3"], reviewerTiers: ["T2", "T3"] },
+          { id: "codex/gpt-6.2-astra", provider: "codex", model: "gpt-6.2-astra", lab: "openai", tiers: [], reviewerTiers: ["T1", "T2", "T3"] },
+          { id: "codex/gpt-6-luna", provider: "codex", model: "gpt-6-luna", lab: "openai", tiers: ["T1"], reviewerTiers: ["T1"], disabled: true },
+          { id: "acp-antigravity/gemini-4-neon", provider: "acp-antigravity", model: "gemini-4-neon", lab: "google", tiers: ["T1", "T2", "T3"], reviewerTiers: ["T1", "T2", "T3"], disabled: true },
+        ],
+        rolePolicy: {
+          version: 1,
+          coordenador: { template: "claude-code/claude-opus-5-5", suplentes: [], permitidos: ["claude-code/claude-opus-5-5"], raciocinio: "medium", override: null },
+          integrador: { template: "codex/gpt-6.2-astra", suplentes: [], permitidos: ["codex/gpt-6.2-astra"], raciocinio: "medium", override: null },
+          revisor: { template: null, suplentes: [], permitidos: "@revisoresDoGrau", raciocinio: "@perfil", override: null },
+          peixe: { template: null, suplentes: [], permitidos: "@executoresDoGrau", raciocinio: "@perfil", override: null },
+          triador: { template: "claude-code/claude-opus-5-5", suplentes: [], permitidos: ["claude-code/claude-opus-5-5"], raciocinio: "medium", prompt: "locais/fluxo/prompts/triador.md", override: null },
+          arbitro: { template: "claude-code/claude-opus-5-5", suplentes: [], permitidos: ["claude-code/claude-opus-5-5"], raciocinio: "medium", prompt: "locais/fluxo/prompts/arbitro.md", override: null },
+        },
+      }), "utf8");
+
+      const service = createHarnessService({
+        store: createHarnessStore(memoryKv()),
+        roleCatalogPath: catalogPath,
+      });
+
+      const disabledIds = [
+        "codex/gpt-6-luna",
+        "claude-code/claude-sonnet-5-5",
+        "acp-antigravity/gemini-4-neon",
+      ];
+      const allIds = (c: { workerCascade: { modelId: string }[]; reserveCascade: { modelId: string }[]; reviewerCascade: { modelId: string }[] }) => [
+        ...c.workerCascade, ...c.reserveCascade, ...c.reviewerCascade,
+      ].map((e) => e.modelId);
+
+      // 1. Leitura inicial (team_get)
+      const initial = await service.team_get(null);
+      for (const id of disabledIds) {
+        expect(allIds(initial.cascades!), `team_get não deve conter ${id}`).not.toContain(id);
+      }
+
+      // 2. Primeira gravação (team_set_cascade a partir da semente)
+      const firstSave = await service.team_set_cascade({
+        list: "reviewerCascade",
+        entries: [{ modelId: "codex/gpt-6.2-astra", enabled: true }],
+      });
+      for (const id of disabledIds) {
+        expect(allIds(firstSave.cascades), `primeira gravação não deve reintroduzir ${id}`).not.toContain(id);
+      }
+
+      // 3. Reposição (team_reset_cascades)
+      const reset = await service.team_reset_cascades(null);
+      expect(reset.cascades).toEqual(initial.cascades);
+      for (const id of disabledIds) {
+        expect(allIds(reset.cascades), `reset não deve reintroduzir ${id}`).not.toContain(id);
+      }
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+  const staleCatalog = (disabled: string[]) => JSON.stringify({
+    version: 1,
+    models: [
+      { id: "claude-code/claude-opus-5-5", provider: "claude-code", model: "claude-opus-5-5", lab: "anthropic", tiers: ["T2", "T3"], reviewerTiers: ["T3"] },
+      { id: "codex/gpt-6.2-sol", provider: "codex", model: "gpt-6.2-sol", lab: "openai", tiers: ["T1", "T2", "T3"], reviewerTiers: ["T2", "T3"], ...(disabled.includes("codex/gpt-6.2-sol") ? { disabled: true } : {}) },
+      { id: "codex/gpt-6.2-astra", provider: "codex", model: "gpt-6.2-astra", lab: "openai", tiers: [], reviewerTiers: ["T1", "T2", "T3"] },
+      { id: "codex/gpt-6-luna", provider: "codex", model: "gpt-6-luna", lab: "openai", tiers: ["T1", "T2", "T3"], reviewerTiers: ["T1"], ...(disabled.includes("codex/gpt-6-luna") ? { disabled: true } : {}) },
+    ],
+    rolePolicy: {
+      version: 1,
+      coordenador: { template: "claude-code/claude-opus-5-5", suplentes: [], permitidos: ["claude-code/claude-opus-5-5"], raciocinio: "medium", override: null },
+      integrador: { template: "codex/gpt-6.2-astra", suplentes: [], permitidos: ["codex/gpt-6.2-astra"], raciocinio: "medium", override: null },
+      revisor: { template: null, suplentes: [], permitidos: "@revisoresDoGrau", raciocinio: "@perfil", override: null },
+      peixe: { template: null, suplentes: [], permitidos: "@executoresDoGrau", raciocinio: "@perfil", override: null },
+      triador: { template: "claude-code/claude-opus-5-5", suplentes: [], permitidos: ["claude-code/claude-opus-5-5"], raciocinio: "medium", prompt: "locais/fluxo/prompts/triador.md", override: null },
+      arbitro: { template: "claude-code/claude-opus-5-5", suplentes: [], permitidos: ["claude-code/claude-opus-5-5"], raciocinio: "medium", prompt: "locais/fluxo/prompts/arbitro.md", override: null },
+    },
+  });
+  const t1Plan = `planContract:
+  version: 1
+  taskKey: EX-1
+  profile: balanced
+  maxParallelSlots: 2
+  waves:
+    - number: 1
+      tasks:
+        - id: core
+          title: Add core
+          tier: T1
+          domain: core
+          dependsOn: []
+          ownedPaths: [src/core.ts]
+          verifyCmd: npm test
+`;
+
+  it("valida as entradas ON das três listas resultantes e permite desligar ou remover entradas antigas (cascade-retains-ineligible-stored-entries)", async () => {
+    const dir = mkdtempSync(join(tmpdir(), "har-cascata-stale-"));
+    try {
+      const catalogPath = join(dir, "model-catalog.json");
+      writeFileSync(catalogPath, staleCatalog([]), "utf8");
+      const service = createHarnessService({ store: createHarnessStore(memoryKv()), roleCatalogPath: catalogPath });
+      const luna = "codex/gpt-6-luna";
+      const sol = "codex/gpt-6.2-sol";
+      await service.team_set_cascade({ list: "workerCascade", entries: [{ modelId: luna, enabled: true }, { modelId: sol, enabled: true }] });
+
+      // O catálogo desactiva o Luna depois de gravado ON na lista de executores.
+      writeFileSync(catalogPath, staleCatalog([luna]), "utf8");
+
+      // Gravar outra lista não pode deixar o Luna activo na lista de executores nem na de revisão (passa a OFF, fica visível).
+      const reviewerSave = await service.team_set_cascade({
+        list: "reviewerCascade", entries: [{ modelId: "codex/gpt-6.2-astra", enabled: true }, { modelId: luna, enabled: true }],
+      }).catch((error: Error) => error);
+      expect(reviewerSave).toBeInstanceOf(Error); // ligar o desactivado na lista gravada é rejeitado
+      expect((reviewerSave as Error).message).toContain(luna);
+      const saved = await service.team_set_cascade({ list: "reviewerCascade", entries: [{ modelId: "codex/gpt-6.2-astra", enabled: true }] });
+      expect(saved.cascades.reviewerCascade).toEqual([{ modelId: "codex/gpt-6.2-astra", enabled: true }]);
+      expect(saved.cascades.workerCascade).toEqual([{ modelId: luna, enabled: false }, { modelId: sol, enabled: true }]);
+
+      // Desligar ou remover a entrada antiga continua permitido; voltar a ligá-la é rejeitado.
+      await expect(service.team_set_cascade({
+        list: "workerCascade", entries: [{ modelId: luna, enabled: true }, { modelId: sol, enabled: true }],
+      })).rejects.toThrow(luna);
+      const removed = await service.team_set_cascade({ list: "workerCascade", entries: [{ modelId: sol, enabled: true }] });
+      expect(removed.cascades.workerCascade).toEqual([{ modelId: sol, enabled: true }]);
+      const final = JSON.stringify((await service.team_get(null)).cascades);
+      expect(final).not.toContain('{"modelId":"codex/gpt-6-luna","enabled":true}');
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it("plan_assign ignora entradas ON inelegíveis guardadas na cascata (cascade-retains-ineligible-stored-entries)", async () => {
+    const dir = mkdtempSync(join(tmpdir(), "har-cascata-sel-"));
+    try {
+      const catalogPath = join(dir, "model-catalog.json");
+      writeFileSync(catalogPath, staleCatalog([]), "utf8");
+      const service = createHarnessService({ store: createHarnessStore(memoryKv()), roleCatalogPath: catalogPath });
+      const luna = "codex/gpt-6-luna";
+      const sol = "codex/gpt-6.2-sol";
+      await service.team_set_cascade({ list: "workerCascade", entries: [{ modelId: luna, enabled: true }, { modelId: sol, enabled: false }] });
+      const before = await service.plan_assign({ content: t1Plan });
+      expect(before, JSON.stringify(before)).toMatchObject({ ok: true }); expect(before.ok && before.result.assignments[0].author.model).toBe("gpt-6-luna");
+
+      // Com o Luna desactivado e o Sol OFF, não há rota: nada de recurso oculto ao Luna.
+      writeFileSync(catalogPath, staleCatalog([luna]), "utf8");
+      const after = await service.plan_assign({ content: t1Plan });
+      expect(after).toMatchObject({ ok: false, error: expect.stringContaining("No eligible author") });
+
+      // Ligar o Sol (elegível) volta a dar rota, e nunca ao Luna.
+      await service.team_set_cascade({ list: "workerCascade", entries: [{ modelId: luna, enabled: false }, { modelId: sol, enabled: true }] });
+      const routed = await service.plan_assign({ content: t1Plan.replace("tier: T1", "tier: T2") });
+      expect(routed.ok && routed.result.assignments[0].author.model).toBe("gpt-6.2-sol");
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it("plan_assign usa os tiers projectados e exclui IDs removidos do catálogo com cascata gravada (cascade-retains-ineligible-stored-entries)", async () => {
+    const dir = mkdtempSync(join(tmpdir(), "har-cascata-proj-"));
+    try {
+      const catalogPath = join(dir, "model-catalog.json");
+      writeFileSync(catalogPath, staleCatalog([]), "utf8");
+      const service = createHarnessService({ store: createHarnessStore(memoryKv()), roleCatalogPath: catalogPath });
+      const luna = "codex/gpt-6-luna";
+      const sol = "codex/gpt-6.2-sol";
+      const t2Plan = t1Plan.replace("tier: T1", "tier: T2");
+      await service.team_set_cascade({ list: "workerCascade", entries: [{ modelId: luna, enabled: false }, { modelId: sol, enabled: true }] });
+      const before = await service.plan_assign({ content: t2Plan });
+      expect(before.ok && before.result.assignments[0].author.model).toBe("gpt-6.2-sol");
+
+      // 1. O Sol perde o papel de executor (só revisão): a entrada ON guardada não o pode voltar a pôr a executar.
+      const withoutRole = JSON.parse(staleCatalog([]));
+      for (const model of withoutRole.models) if (model.id === sol) model.tiers = [];
+      writeFileSync(catalogPath, JSON.stringify(withoutRole), "utf8");
+      const lostRole = await service.plan_assign({ content: t2Plan });
+      expect(lostRole).toMatchObject({ ok: false, error: expect.stringContaining("No eligible author") });
+
+      // 2. O Luna é removido do catálogo antes de qualquer nova gravação: a entrada ON guardada não o revive.
+      writeFileSync(catalogPath, staleCatalog([]), "utf8");
+      await service.team_set_cascade({ list: "workerCascade", entries: [{ modelId: luna, enabled: true }, { modelId: sol, enabled: false }] });
+      const lunaRoutes = await service.plan_assign({ content: t1Plan });
+      expect(lunaRoutes.ok && lunaRoutes.result.assignments[0].author.model).toBe("gpt-6-luna");
+      const removed = JSON.parse(staleCatalog([]));
+      removed.models = removed.models.filter((model: { id: string }) => model.id !== luna);
+      writeFileSync(catalogPath, JSON.stringify(removed), "utf8");
+      const gone = await service.plan_assign({ content: t1Plan });
+      expect(gone).toMatchObject({ ok: false, error: expect.stringContaining("No eligible author") });
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
 });
