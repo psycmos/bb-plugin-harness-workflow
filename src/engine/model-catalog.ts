@@ -113,7 +113,12 @@ const legacyTemplateModels = new Set([
   "acp-opencode/ollama/qwen3-coder",
 ]);
 
+export function isOrchestratorAliasModel(model: string): boolean {
+  return /(?:^|[\W_])orchestrator(?:$|[\W_])/i.test(model);
+}
+
 export function isCodingCatalogModel(model: CatalogModel): boolean {
+  if (isOrchestratorAliasModel(model.model) || isOrchestratorAliasModel(model.id)) return false;
   return model.tiers.length > 0 || model.reviewerTiers.length > 0;
 }
 
@@ -218,6 +223,7 @@ export function mergeDynamicModels(
       : "provider" in item ? item.provider : item.providerId).trim();
     const model = (typeof item === "string" ? item.slice(separator + 1) : item.model).trim();
     if (!/^[a-z0-9][a-z0-9._-]*$/i.test(provider) || !model || /\s|^\/|\/$/.test(model)) continue;
+    if (isOrchestratorAliasModel(model)) continue;
 
     const id = `${provider}/${model}`;
     const bundled = merged.get(id);

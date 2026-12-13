@@ -53,7 +53,7 @@ function buildRoleCatalogDocument(
       { id: "codex/gpt-6.2-sol", provider: "codex", model: "gpt-6.2-sol", lab: "openai", tiers: ["T2", "T3"], reviewerTiers: ["T2", "T3"] },
       { id: "claude-code/claude-sonnet-5-5", provider: "claude-code", model: "claude-sonnet-5-5", lab: "anthropic", tiers: ["T2", "T3"], reviewerTiers: ["T1", "T2", "T3"] },
       { id: "acp-antigravity/gemini-4-neon", provider: "acp-antigravity", model: "gemini-4-neon", lab: "gemini", tiers: ["T2", "T3"], reviewerTiers: ["T1", "T2", "T3"] },
-      { id: "acp-opencode-zai/zai-coding-plan/glm-5.4", provider: "acp-opencode-zai", model: "zai-coding-plan/glm-5.4", lab: "zai", tiers: ["T2"], reviewerTiers: ["T1", "T2"] },
+      { id: "acp-opencode-zai/zai-coding-plan/glm-5.4", provider: "acp-opencode-zai", model: "zai-coding-plan/glm-5.4", lab: "zai", tiers: ["T2", "T3"], reviewerTiers: ["T1", "T2"] },
       { id: "sample/planner-only", provider: "sample", model: "planner-only", lab: "sample", roles: ["planner", "reviewer"], tiers: [], reviewerTiers: ["T1", "T2"] },
       ...extraModels,
     ],
@@ -2659,7 +2659,7 @@ it("treats rolePolicy model-catalog.json as read-only and refuses mapped team_se
         { id: "claude-code/claude-opus-5-5", provider: "claude-code", model: "claude-opus-5-5", lab: "anthropic", tiers: ["T3"], reviewerTiers: ["T3"] },
         { id: "codex/gpt-6.2-astra", provider: "codex", model: "gpt-6.2-astra", lab: "openai", roles: ["planner", "reviewer", "integrator"], tiers: [], reviewerTiers: ["T1", "T2", "T3"] },
         { id: "claude-code/claude-sonnet-5-5", provider: "claude-code", model: "claude-sonnet-5-5", lab: "anthropic", tiers: ["T2", "T3"], reviewerTiers: ["T1", "T2", "T3"] },
-        { id: "acp-opencode-zai/zai-coding-plan/glm-5.4", provider: "acp-opencode-zai", model: "zai-coding-plan/glm-5.4", lab: "zai", tiers: ["T2"], reviewerTiers: ["T1", "T2"] },
+        { id: "acp-opencode-zai/zai-coding-plan/glm-5.4", provider: "acp-opencode-zai", model: "zai-coding-plan/glm-5.4", lab: "zai", tiers: ["T2", "T3"], reviewerTiers: ["T1", "T2"] },
         { id: "claude-code/claude-fable-5-2", provider: "claude-code", model: "claude-fable-5-2", lab: "anthropic", tiers: ["T2"], reviewerTiers: ["T2"] },
       ],
       rolePolicy: {
@@ -4542,7 +4542,7 @@ it("sets and resets cascades with a monotonic revision and optimistic conflict d
   expect(await service.team_get(null)).toMatchObject({ cascadeRevision: 3, cascadeSource: "seed" });
 });
 
-it("rejects unknown models, duplicates and worker/reserve overlap without saving", async () => {
+it("rejects unknown models and duplicates without saving, and moves worker/reserve overlap atomically", async () => {
   const { kv, service } = cliFixture([]);
   await expect(service.team_set_cascade({ list: "workerCascade", entries: [{ modelId: "nope/missing", enabled: true }] }))
     .rejects.toThrow("Unknown model");
@@ -4550,11 +4550,54 @@ it("rejects unknown models, duplicates and worker/reserve overlap without saving
     list: "workerCascade",
     entries: [{ modelId: cascadeModelIds.sol, enabled: true }, { modelId: cascadeModelIds.sol, enabled: false }],
   })).rejects.toThrow();
-  const { reserveCascade } = (await service.team_get(null)).cascades;
-  await expect(service.team_set_cascade({
-    list: "workerCascade", entries: [{ modelId: reserveCascade[0].modelId, enabled: true }],
-  })).rejects.toThrow();
   expect(await kv.get("harness:team")).toBeUndefined();
+
+  const initial = (await service.team_get(null)).cascades!;
+  const movedId = initial.reserveCascade[0].modelId;
+  const movedToWorker = await service.team_set_cascade({
+    list: "workerCascade",
+    entries: [{ modelId: movedId, enabled: true }],
+  });
+  expect(movedToWorker.cascades.workerCascade).toEqual([{ modelId: movedId, enabled: true }]);
+  expect(movedToWorker.cascades.reserveCascade.some((e) => e.modelId === movedId)).toBe(false);
+
+  const movedBackToReserve = await service.team_set_cascade({
+    list: "reserveCascade",
+    entries: [{ modelId: movedId, enabled: true }],
+  });
+  expect(movedBackToReserve.cascades.reserveCascade).toEqual([{ modelId: movedId, enabled: true }]);
+  expect(movedBackToReserve.cascades.workerCascade.some((e) => e.modelId === movedId)).toBe(false);
+});
+
+it("team_get returns full models (including dynamic) and filtered cascadeSelectableModels without orchestrator aliases or disabled routes", async () => {
+  await withTempCatalog(buildRoleCatalogDocument({}, [
+    { id: "codex/gpt-6-luna", provider: "codex", model: "gpt-6-luna", lab: "openai", tiers: ["T1"], reviewerTiers: ["T1"], disabled: true },
+    { id: "acp-antigravity/gemini-pro-orchestrator-neon", provider: "acp-antigravity", model: "gemini-pro-orchestrator-neon", lab: "google", tiers: ["T2"], reviewerTiers: ["T2"] },
+  ]), async (catalogPath) => {
+    const service = rawCreateHarnessService({
+      store: createHarnessStore(memoryKv()),
+      roleCatalogPath: catalogPath,
+      probe: {
+        listPlugins: async () => [],
+        listProviderModels: async () => [
+          { id: "acp-antigravity/gemini-4-neon", provider: "acp-antigravity", model: "gemini-4-neon" },
+          { id: "acp-antigravity/gemini-pro-orchestrator-neon", provider: "acp-antigravity", model: "gemini-pro-orchestrator-neon" },
+          { id: "acp-dynamic/custom-coder", provider: "acp-dynamic", model: "custom-coder" },
+          { id: "codex/gpt-6-luna", provider: "codex", model: "gpt-6-luna" },
+        ],
+      },
+    });
+    const team = await service.team_get(null);
+    const allIds = team.models.map((m) => m.id);
+    const selectableIds = (team.cascadeSelectableModels ?? []).map((m) => m.id);
+    expect(allIds).toContain("acp-dynamic/custom-coder");
+    expect(allIds).toContain("codex/gpt-6-luna");
+    expect(allIds).not.toContain("acp-antigravity/gemini-pro-orchestrator-neon");
+    expect(selectableIds).toContain("acp-antigravity/gemini-4-neon");
+    expect(selectableIds).not.toContain("codex/gpt-6-luna");
+    expect(selectableIds).not.toContain("acp-antigravity/gemini-pro-orchestrator-neon");
+    expect(selectableIds).not.toContain("acp-dynamic/custom-coder");
+  });
 });
 
 it("keeps cascades across template changes and policy saves, and migrates old records to intake defaults", async () => {

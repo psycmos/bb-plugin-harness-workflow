@@ -60,12 +60,10 @@ const astra = model({
 
 const neon = model({
   provider: "acp-antigravity", model: "gemini-4-neon", lab: "google", modelClass: "balanced",
-  // The slot-aware bridge can promote this reviewer to reserve execution.
-  // The plugin's own selector has no reserve-only state.
-  tiers: [], reviewerTiers: all, quotaBurn: 3, qualityScore: 91, label: "Gemini 4 Neon",
-  usageNote: text("Primary cross-lab reviewer. Reserve executor only.", "Revisor principal entre laboratórios. Executor apenas em reserva."),
-  whenToUse: text("Independent review, or T2/T3 execution when primary worker pools are exhausted.", "Revisão independente ou execução T2/T3 se as pools primárias de execução se esgotarem."),
-  whenNotToUse: text("Primary execution or review of work from the same lab.", "Execução primária ou revisão de trabalho do mesmo laboratório."),
+  tiers: all, reviewerTiers: all, quotaBurn: 3, qualityScore: 91, label: "Gemini 4 Neon",
+  usageNote: text("Dynamic Google model for execution or cross-lab review according to cascade order.", "Modelo Google dinâmico para execução ou revisão cross-lab conforme a ordem da cascata."),
+  whenToUse: text("T1/T2/T3 execution or independent cross-lab review wherever placed in the cascades.", "Execução T1/T2/T3 ou revisão cross-lab independente conforme a posição nas cascatas."),
+  whenNotToUse: text("Review of work from the same lab.", "Revisão de trabalho do mesmo laboratório."),
 });
 
 const glm = model({

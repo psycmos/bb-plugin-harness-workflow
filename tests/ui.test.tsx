@@ -741,12 +741,12 @@ describe("Team & Templates", () => {
       fireEvent.click(reserve.getByRole("switch", { name: `Enable: ${label}` }));
       await waitFor(() => expect(panel(view, "Reserve").getByText("No active model — tasks are left without a route.")).toBeInTheDocument());
 
-      const addSelect = panel(view, "Reviewers").getByRole("combobox", { name: "Model to add: Reviewers" });
-      const present = new Set(seedCascades(templates[0], models, H4_SCHEDULING_DEFAULTS).reviewerCascade.map((e) => e.modelId));
-      const candidate = models.find(({ id }) => !present.has(id))!;
+      const addSelect = panel(view, "Executors").getByRole("combobox", { name: "Model to add: Executors" });
+      const present = new Set(seedCascades(templates[0], models, H4_SCHEDULING_DEFAULTS).workerCascade.map((e) => e.modelId));
+      const candidate = models.find(({ id, tiers }) => tiers.length > 0 && !present.has(id))!;
       fireEvent.change(addSelect, { target: { value: candidate.id } });
-      fireEvent.click(panel(view, "Reviewers").getByRole("button", { name: "Add model: Reviewers" }));
-      await waitFor(() => expect(setCalls(backend).at(-1)?.input).toMatchObject({ list: "reviewerCascade" }));
+      fireEvent.click(panel(view, "Executors").getByRole("button", { name: "Add model: Executors" }));
+      await waitFor(() => expect(setCalls(backend).at(-1)?.input).toMatchObject({ list: "workerCascade" }));
       expect((setCalls(backend).at(-1)!.input as { entries: Array<{ modelId: string; enabled: boolean }> }).entries.at(-1))
         .toEqual({ modelId: candidate.id, enabled: true });
     });
@@ -761,7 +761,8 @@ describe("Team & Templates", () => {
         const select = panel(view, name).getByRole("combobox", { name: `Model to add: ${name}` });
         const options = within(select).queryAllByRole("option").map((option) => option.textContent ?? "");
         expect(options.some((text) => /Whisper|Flux/.test(text))).toBe(false);
-        if (name === "Reviewers") expect(options.some((text) => /Local agent/.test(text))).toBe(true);
+        if (name === "Reserve") expect(options.some((text) => /Local agent/.test(text))).toBe(true);
+        if (name === "Reviewers") expect(options.some((text) => /Local agent/.test(text))).toBe(false);
       }
       for (const select of view.getAllByRole("combobox", { name: /^Select a model/ })) {
         const options = within(select).queryAllByRole("option").map((option) => option.textContent ?? "");
@@ -798,6 +799,85 @@ describe("Team & Templates", () => {
       await waitFor(() => expect(backend.calls.some(({ method }) => method === "team_reset_cascades")).toBe(true));
       expect(await view.findByText("seed")).toBeInTheDocument();
       expect(panel(view, "Reviewers").queryByText(/No active model/)).toBeNull();
+    });
+
+    it("permite escolher Gemini 4 Neon (em Reserve) no dropdown de Executors e mostra o provider/id em cada linha", async () => {
+      const backend = createBackend();
+      const view = await mount(backend);
+      openTab(view, "team");
+      const executors = await waitFor(() => panel(view, "Executors"));
+      const reserve = panel(view, "Reserve");
+
+      // Cada linha mostra o identificador provider/model para evitar duplicados visuais
+      expect(reserve.getByText("acp-antigravity/gemini-4-neon")).toBeInTheDocument();
+
+      // Gemini 4 Neon está em Reserve mas NÃO fica escondido do dropdown de Executors
+      const workerSelect = executors.getByRole("combobox", { name: "Model to add: Executors" });
+      const workerOption = within(workerSelect).getByRole<HTMLOptionElement>("option", { name: /Gemini 4 Neon.*acp-antigravity/ });
+      expect(workerOption.value).toBe("acp-antigravity/gemini-4-neon");
+
+      // E um modelo em Executors NÃO fica escondido do dropdown de Reserve
+      const firstWorker = seedCascades(templates[0], models, H4_SCHEDULING_DEFAULTS).workerCascade[0];
+      const firstModel = models.find(({ id }) => id === firstWorker.modelId)!;
+      const reserveSelect = reserve.getByRole("combobox", { name: "Model to add: Reserve" });
+      const reserveOption = within(reserveSelect).getByRole<HTMLOptionElement>("option", { name: new RegExp(`${firstModel.label}.*${firstModel.provider}`) });
+      expect(reserveOption.value).toBe(firstModel.id);
+
+      // Seleccionar Gemini 4 Neon em Executors envia team_set_cascade com ele adicionado
+      fireEvent.change(workerSelect, { target: { value: "acp-antigravity/gemini-4-neon" } });
+      fireEvent.click(executors.getByRole("button", { name: "Add model: Executors" }));
+      await waitFor(() => expect(setCalls(backend)).toHaveLength(1));
+      expect((setCalls(backend)[0].input as { list: string; entries: Array<{ modelId: string; enabled: boolean }> })).toMatchObject({
+        list: "workerCascade",
+      });
+      expect((setCalls(backend)[0].input as { entries: Array<{ modelId: string; enabled: boolean }> }).entries.at(-1))
+        .toEqual({ modelId: "acp-antigravity/gemini-4-neon", enabled: true });
+    });
+
+    it("filtra opções do dropdown por papel: exclui GPT-6.2 Astra (só revisão) de Executors/Reserve e modelos sem reviewerTiers de Reviewers", async () => {
+      const backend = createBackend();
+      const view = await mount(backend);
+      openTab(view, "team");
+      const executors = await waitFor(() => panel(view, "Executors"));
+      const reserve = panel(view, "Reserve");
+      const reviewers = panel(view, "Reviewers");
+
+      const execOptions = within(executors.getByRole("combobox", { name: "Model to add: Executors" }))
+        .queryAllByRole("option").map((o) => o.textContent ?? "");
+      const reserveOptions = within(reserve.getByRole("combobox", { name: "Model to add: Reserve" }))
+        .queryAllByRole("option").map((o) => o.textContent ?? "");
+      const reviewerOptions = within(reviewers.getByRole("combobox", { name: "Model to add: Reviewers" }))
+        .queryAllByRole("option").map((o) => o.textContent ?? "");
+
+      expect(execOptions.some((t) => /GPT-6\.2 Astra/.test(t))).toBe(false);
+      expect(reserveOptions.some((t) => /GPT-6\.2 Astra/.test(t))).toBe(false);
+      expect(reserveOptions.some((t) => /Local agent/.test(t))).toBe(true);
+      expect(reviewerOptions.some((t) => /Local agent/.test(t))).toBe(false);
+    });
+
+    it("usa cascadeSelectableModels para o dropdown mantendo team.models para labels de entradas gravadas", async () => {
+      const selectableOnly = models.filter((m) => m.id === "acp-antigravity/gemini-4-neon");
+      const backend = createBackend({
+        team: {
+          cascadeSelectableModels: selectableOnly,
+          cascades: {
+            workerCascade: [{ modelId: "claude-code/claude-sonnet-5-5", enabled: true }],
+            reserveCascade: [],
+            reviewerCascade: [],
+          },
+          cascadeSource: "stored",
+        },
+      });
+      const view = await mount(backend);
+      openTab(view, "team");
+      const executors = await waitFor(() => panel(view, "Executors"));
+      // Entrada gravada continua a mostrar o label resolvido via team.models
+      expect(executors.getByText("Claude Sonnet 5.5")).toBeInTheDocument();
+      // Dropdown só oferece modelos de cascadeSelectableModels
+      const options = within(executors.getByRole("combobox", { name: "Model to add: Executors" }))
+        .queryAllByRole("option").map((o) => o.textContent ?? "");
+      expect(options.some((t) => /Gemini 4 Neon/.test(t))).toBe(true);
+      expect(options.some((t) => /GPT-6\.2 Sol/.test(t))).toBe(false);
     });
 
     it("saves the intake fields through the execution policy form and localizes them", async () => {

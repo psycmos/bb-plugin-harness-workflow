@@ -29,9 +29,10 @@ import {
   profileIdSchema, resolveTeamTemplates, roleGuideEntrySchema, summarizeTriageTelemetry, schedulingTemplateSchema, withSchedulingPolicy,
   triageRecordSchema, triageRequest, triageVariantSchema, validatePlanContract,
   taskAssignmentSchema, tierSchema, validationResultSchema, waveAssignmentResultSchema,
+  type CatalogModel, type Tier,
 } from "./src/engine";
-import { DEFAULT_EXECUTION_POLICY, executionPolicyFields, executionPolicySchema } from "./src/engine/model-catalog";
-import { cascadeEntrySchema, cascadesSchema, effectiveCascades, MAX_CASCADE_ENTRIES, seedCascades, type Cascades } from "./src/engine/cascade";
+import { DEFAULT_EXECUTION_POLICY, executionPolicyFields, executionPolicySchema, isOrchestratorAliasModel } from "./src/engine/model-catalog";
+import { cascadeEntrySchema, CASCADE_LISTS, cascadesSchema, effectiveCascades, MAX_CASCADE_ENTRIES, seedCascades, type CascadeList, type Cascades } from "./src/engine/cascade";
 import {
   appendAuditEvent, evaluateCommand, GuardAuditEventSchema, GuardConfigSchema, GuardModeSchema,
   GuardRulePackIdSchema, GuardSeveritySchema, GUARD_RULE_PACKS, summarizeGuardEvents,
@@ -300,6 +301,7 @@ export const rpcContract = defineRpcContract({
       ...cascadeStateFields,
       triager: z.string(),
       models: z.array(catalogModelSchema),
+      cascadeSelectableModels: z.array(catalogModelSchema).optional(),
       templates: z.array(schedulingTemplateSchema),
       roleGuide: z.array(roleGuideEntrySchema),
     }),
@@ -1253,14 +1255,29 @@ type RawCatalogModel = {
   roles?: unknown;
   tiers?: unknown;
   reviewerTiers?: unknown;
+  disabled?: unknown;
   classificationStatus?: unknown;
   optInOnly?: unknown;
   optInPapeis?: unknown;
   optInDispensadoPapeis?: unknown;
   efficiency?: unknown;
 };
+type RoleCatalogModelEligibility = {
+  tiers?: readonly Tier[];
+  reviewerTiers?: readonly Tier[];
+  canExecute: boolean;
+  canReview: boolean;
+};
 type RoleCatalogReadResult =
-  | { ok: true; status: { state: "ok"; error: null }; overrides: Partial<Record<OverrideRole, string>>; approvedModelIds: ReadonlySet<string> }
+  | {
+    ok: true;
+    status: { state: "ok"; error: null };
+    overrides: Partial<Record<OverrideRole, string>>;
+    approvedModelIds: ReadonlySet<string>;
+    /** Every model id the role catalog lists, approved or not (disabled, unclassified, planner-only...). */
+    listedModelIds: ReadonlySet<string>;
+    modelEligibility: ReadonlyMap<string, RoleCatalogModelEligibility>;
+  }
   | { ok: false; status: RoleCatalogStatus; overrides: Partial<Record<OverrideRole, string>> };
 
 export function resolveDefaultRoleCatalogPath(env: NodeJS.ProcessEnv = process.env): string | null {
@@ -1563,9 +1580,29 @@ async function readAndValidateRoleCatalog(roleCatalogPath: string | null): Promi
       overrides[role as OverrideRole] = ovModel;
     }
   }
-  const approvedModelIds = new Set(rawModels.flatMap((model) =>
-    typeof model.id === "string" && (model.classificationStatus === undefined || model.classificationStatus === "approved") ? [model.id] : []));
-  return { ok: true, status: { state: "ok", error: null }, overrides, approvedModelIds };
+  const parseTierList = (value: unknown): readonly Tier[] | undefined => {
+    if (!Array.isArray(value)) return undefined;
+    return value.filter((t): t is Tier => t === "T1" || t === "T2" || t === "T3");
+  };
+  const approvedModelIds = new Set<string>();
+  const listedModelIds = new Set<string>();
+  const modelEligibility = new Map<string, RoleCatalogModelEligibility>();
+  for (const model of rawModels) {
+    if (typeof model.id !== "string") continue;
+    listedModelIds.add(model.id);
+    if (model.classificationStatus !== undefined && model.classificationStatus !== "approved") continue;
+    if (model.disabled === true) continue;
+    if (isOrchestratorAliasModel(model.id) || (typeof model.model === "string" && isOrchestratorAliasModel(model.model))) continue;
+    const tiers = parseTierList(model.tiers);
+    const reviewerTiers = parseTierList(model.reviewerTiers);
+    const canExecute = (tiers === undefined ? true : tiers.length > 0) && !isModelPlannerReviewerOnly(model);
+    const canReview = (reviewerTiers === undefined ? true : reviewerTiers.length > 0)
+      && (!Array.isArray(model.roles) || model.roles.length === 0 || model.roles.includes("reviewer"));
+    if (!canExecute && !canReview) continue;
+    approvedModelIds.add(model.id);
+    modelEligibility.set(model.id, { tiers, reviewerTiers, canExecute, canReview });
+  }
+  return { ok: true, status: { state: "ok", error: null }, overrides, approvedModelIds, listedModelIds, modelEligibility };
 }
 
 const RUNTIME_TTL_MS = 30_000;
@@ -1867,10 +1904,69 @@ export function createHarnessService({
     return { template, scheduling };
   }
 
+  /** Projects roleCatalog approval and per-role tier eligibility onto the catalog models. */
+  function selectableModelsFor(catalog: typeof DEFAULT_MODELS, roleCatalog: RoleCatalogReadResult): CatalogModel[] {
+    if (!roleCatalog.ok) return [...catalog];
+    return catalog.flatMap((model) => {
+      if (!roleCatalog.approvedModelIds.has(model.id)) return [];
+      const elig = roleCatalog.modelEligibility.get(model.id);
+      if (!elig) return [];
+      const tiers = !elig.canExecute ? [] : (elig.tiers ?? model.tiers);
+      const reviewerTiers = !elig.canReview ? [] : (elig.reviewerTiers ?? model.reviewerTiers);
+      if (tiers.length === 0 && reviewerTiers.length === 0) return [];
+      return [{ ...model, tiers: [...tiers], reviewerTiers: [...reviewerTiers] }];
+    });
+  }
+
+  /**
+   * Route selection uses the tiers projected by the role catalog (a model that lost the executor role keeps no executor
+   * tiers) and drops every model the catalog lists but does not approve for any role (disabled, unclassified,
+   * orchestrator alias). Live models the catalog does not list keep their behaviour while the team has no stored
+   * cascade; with a stored cascade, IDs absent from a valid catalog are excluded so a stored ON entry never revives them.
+   */
+  function approvedAssignmentModels(
+    models: typeof DEFAULT_MODELS,
+    roleCatalog: RoleCatalogReadResult,
+    team?: Pick<HarnessTeam, "cascades">,
+  ): typeof DEFAULT_MODELS {
+    if (!roleCatalog.ok) return models;
+    const projected = new Map(selectableModelsFor(models, roleCatalog).map((model) => [model.id, model]));
+    const storedCascades = team?.cascades !== undefined;
+    return models.flatMap((model) => {
+      const selectable = projected.get(model.id);
+      if (selectable) return [selectable as (typeof DEFAULT_MODELS)[number]];
+      return !storedCascades && !roleCatalog.listedModelIds.has(model.id) ? [model] : [];
+    });
+  }
+
   /** Discovered (dynamic) models only seed a cascade when the role catalog approves them; bundled models always do. */
-  function seedModels(catalog: typeof DEFAULT_MODELS, roleCatalog: RoleCatalogReadResult) {
+  function seedModels(catalog: readonly CatalogModel[], roleCatalog: RoleCatalogReadResult) {
     const approved = roleCatalog.ok ? roleCatalog.approvedModelIds : new Set<string>();
     return catalog.filter((model) => !model.dynamic || approved.has(model.id));
+  }
+
+  /** Shared filtered seed generation across team_get, first setCascade write and resetCascades. */
+  function buildSeedCascades(
+    team: HarnessTeam,
+    catalog: typeof DEFAULT_MODELS,
+    liveCodingModels: typeof DEFAULT_MODELS,
+    roleCatalog: RoleCatalogReadResult,
+  ): Cascades {
+    const selectable = selectableModelsFor(catalog, roleCatalog);
+    const pool = seedModels(selectable, roleCatalog);
+    const eligibleWorkers = new Set(pool.filter((m) => m.tiers.length > 0).map((m) => m.id));
+    const eligibleReviewers = new Set(pool.filter((m) => m.reviewerTiers.length > 0).map((m) => m.id));
+    const { template, scheduling } = cascadeContext(team, catalog, liveCodingModels);
+    const filteredScheduling = {
+      ...scheduling,
+      executorReserveOnly: scheduling.executorReserveOnly.filter((id) => eligibleWorkers.has(id)),
+    };
+    const rawSeed = seedCascades(template, pool, filteredScheduling);
+    return {
+      workerCascade: rawSeed.workerCascade.filter(({ modelId }) => eligibleWorkers.has(modelId)),
+      reserveCascade: rawSeed.reserveCascade.filter(({ modelId }) => eligibleWorkers.has(modelId)),
+      reviewerCascade: rawSeed.reviewerCascade.filter(({ modelId }) => eligibleReviewers.has(modelId)),
+    };
   }
 
   /** Strict ON/OFF cascades + dualReview from the team, forwarded to assignWave (plan_assign and dispatch_prepare). */
@@ -1882,18 +1978,54 @@ export function createHarnessService({
   function setCascade(input: z.infer<typeof rpcContract.team_set_cascade.input>) {
     return mutate(async () => {
       const { catalog, liveCodingModels } = await runtime();
-      const known = new Set(catalog.map(({ id }) => id));
-      for (const { modelId } of input.entries) if (!known.has(modelId)) throw new Error(`Unknown model: ${modelId}`);
+      const known = new Map(catalog.map((model) => [model.id, model]));
       const team = await store.getTeam();
       const { catalog: roleCatalog } = await readTeamWithCatalog({ inMutation: true });
+      const selectableById = new Map(selectableModelsFor(catalog, roleCatalog).map((model) => [model.id, model]));
+      // Same eligibility used when selecting the route: known, not an orchestrator alias, executable in the role
+      // catalog and with tiers for the list's role. Only ON entries must satisfy it; OFF entries may stay or go.
+      const ineligibleReason = (list: CascadeList, modelId: string): string | null => {
+        const knownModel = known.get(modelId);
+        if (!knownModel || isOrchestratorAliasModel(modelId)) return `Unknown model: ${modelId}`;
+        const eligibleModel = selectableById.get(modelId);
+        if (roleCatalog.ok && !eligibleModel) return `Model is not executable in role catalog: ${modelId}`;
+        const target = eligibleModel ?? knownModel;
+        const eligibleForList = list === "reviewerCascade" ? target.reviewerTiers.length > 0 : target.tiers.length > 0;
+        return eligibleForList ? null : `Model is not eligible for ${list}: ${modelId}`;
+      };
       if (input.expectedRevision !== undefined && input.expectedRevision !== team.cascadeRevision) {
         throw new Error("Cascade revision changed");
       }
       if (team.cascadesInvalid !== undefined) throw new Error("Stored cascades are invalid; reset them first");
-      const { template, scheduling } = cascadeContext(team, catalog, liveCodingModels);
-      const base = team.cascades ?? seedCascades(template, seedModels(catalog, roleCatalog), scheduling);
-      const cascades = cascadesSchema.parse({ ...base, [input.list]: input.entries });
-      const saved = await store.setTeam({ ...team, cascades });
+      const base = team.cascades ?? buildSeedCascades(team, catalog, liveCodingModels, roleCatalog);
+      const opposite = input.list === "workerCascade" ? "reserveCascade" : input.list === "reserveCascade" ? "workerCascade" : null;
+      const addedIds = new Set(input.entries.map(({ modelId }) => modelId));
+      // New entries must always be eligible, even OFF; only entries already stored may be kept OFF while stale.
+      const stored = new Set(CASCADE_LISTS.flatMap((list) => base[list].map(({ modelId }) => modelId)));
+      for (const { modelId, enabled } of input.entries) {
+        if (enabled || stored.has(modelId)) continue;
+        const reason = ineligibleReason(input.list, modelId);
+        if (reason !== null) throw new Error(reason);
+      }
+      const cascades = cascadesSchema.parse({
+        ...base,
+        [input.list]: input.entries,
+        ...(opposite ? { [opposite]: base[opposite].filter(({ modelId }) => !addedIds.has(modelId)) } : {}),
+      });
+      // The list being written must not carry an ineligible ON entry (rejected). Stale ON entries left in the other
+      // lists (model disabled or de-listed after they were saved) are switched OFF atomically, never kept active:
+      // rejecting would deadlock a model that sits ON in two lists.
+      for (const { modelId, enabled } of input.entries) {
+        if (!enabled) continue;
+        const reason = ineligibleReason(input.list, modelId);
+        if (reason !== null) throw new Error(`${reason} (turn it off or remove it first)`);
+      }
+      const resulting = cascadesSchema.parse(Object.fromEntries(CASCADE_LISTS.map((list) => [
+        list,
+        list === input.list ? cascades[list] : cascades[list].map((entry) =>
+          entry.enabled && ineligibleReason(list, entry.modelId) !== null ? { ...entry, enabled: false } : entry),
+      ])));
+      const saved = await store.setTeam({ ...team, cascades: resulting });
       return { cascades: saved.cascades!, cascadeRevision: saved.cascadeRevision, cascadeSource: "stored" as const };
     });
   }
@@ -1905,8 +2037,11 @@ export function createHarnessService({
       const { cascades: _dropped, cascadesInvalid: _invalid, ...rest } = team;
       const saved = await store.setTeam(rest);
       const { catalog: roleCatalog } = await readTeamWithCatalog({ inMutation: true });
-      const { template, scheduling } = cascadeContext(saved, catalog, liveCodingModels);
-      return { cascades: seedCascades(template, seedModels(catalog, roleCatalog), scheduling), cascadeRevision: saved.cascadeRevision, cascadeSource: "seed" as const };
+      return {
+        cascades: buildSeedCascades(saved, catalog, liveCodingModels, roleCatalog),
+        cascadeRevision: saved.cascadeRevision,
+        cascadeSource: "seed" as const,
+      };
     });
   }
 
@@ -2387,8 +2522,9 @@ export function createHarnessService({
     const unitProjectIds = new Map(
       manifest.units.flatMap((unit) => unit.projectId ? [[unit.id, unit.projectId] as const] : []),
     );
-    const [{ assignmentModels: models, capacity, catalog, liveCodingModels }, { team, catalog: roleCatalog }] = await Promise.all([runtime(), readTeamWithCatalog()]);
+    const [{ assignmentModels: allModels, capacity, catalog, liveCodingModels }, { team, catalog: roleCatalog }] = await Promise.all([runtime(), readTeamWithCatalog()]);
     if (!roleCatalog.ok) throw catalogUnavailableError(roleCatalog.status);
+    const models = approvedAssignmentModels(allModels, roleCatalog, team);
     return mutate(async () => {
       const [config, receipts, idempRecords, pendingEntries] = await Promise.all([
         store.getWatchdogConfig(),
@@ -3115,12 +3251,22 @@ export function createHarnessService({
       const [{ catalog, liveCodingModels }, { team, catalog: roleCatalog }] = await Promise.all([runtime(), readTeamWithCatalog()]);
       const { state, templates } = teamState(team, catalog, liveCodingModels);
       const { template, scheduling } = cascadeContext(team, catalog, liveCodingModels);
-      const effective = effectiveCascades(team, template, team.cascades ? catalog : seedModels(catalog, roleCatalog), scheduling);
+      const selectableModels = selectableModelsFor(catalog, roleCatalog);
+      const effective = team.cascadesInvalid !== undefined
+        ? { cascades: null, source: "invalid" as const, revision: team.cascadeRevision }
+        : team.cascades
+          ? effectiveCascades(team, template, selectableModels, scheduling)
+          : {
+            cascades: buildSeedCascades(team, catalog, liveCodingModels, roleCatalog),
+            source: "seed" as const,
+            revision: team.cascadeRevision,
+          };
       return {
         ...state,
         cascades: effective.cascades, cascadeVersion: 1 as const, cascadeRevision: effective.revision,
         cascadeSource: effective.source, triager: state.effectivePolicy.triager.id,
-        catalog: roleCatalog.status, models: catalog, templates: templates.map(withSchedulingPolicy), roleGuide: [...DEFAULT_ROLE_GUIDE],
+        catalog: roleCatalog.status, models: catalog, cascadeSelectableModels: selectableModels,
+        templates: templates.map(withSchedulingPolicy), roleGuide: [...DEFAULT_ROLE_GUIDE],
       };
     },
     async team_apply_template(input: RpcInput<"team_apply_template">) {
@@ -3241,8 +3387,9 @@ export function createHarnessService({
       try {
         const { content, wave, profile, excludeProviders } = rpcContract.plan_assign.input.parse(input);
         const plan = parsePlanInput(content);
-        const [{ assignmentModels: models, capacity }, { team, catalog: roleCatalog }] = await Promise.all([runtime(), readTeamWithCatalog()]);
+        const [{ assignmentModels: allModels, capacity }, { team, catalog: roleCatalog }] = await Promise.all([runtime(), readTeamWithCatalog()]);
         if (!roleCatalog.ok) throw catalogUnavailableError(roleCatalog.status);
+        const models = approvedAssignmentModels(allModels, roleCatalog, team);
         const result = assignWave(plan, {
           wave, profile, excludeProviders, models, poolUsage: capacity.usageMap, roleOverrides: availableOverrides(team, models),
           ...teamSelectionPolicy(team),
@@ -3437,8 +3584,9 @@ export function createHarnessService({
           if (taskRoundStore && request.manifest.taskKey) {
             await syncPendingTaskVisits(request.manifest.taskKey);
           }
-          const [{ assignmentModels: models, capacity }, { team, catalog: roleCatalog }] = await Promise.all([runtime(), readTeamWithCatalog()]);
+          const [{ assignmentModels: allModels, capacity }, { team, catalog: roleCatalog }] = await Promise.all([runtime(), readTeamWithCatalog()]);
           if (!roleCatalog.ok) throw catalogUnavailableError(roleCatalog.status);
+          const models = approvedAssignmentModels(allModels, roleCatalog, team);
           const duplicatePrepared = prepareDispatch(request.manifest, {
             pluginDir: request.pluginDir ?? pluginDir, models, poolUsage: capacity.usageMap,
             roleOverrides: availableOverrides(team, models),

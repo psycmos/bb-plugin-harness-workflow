@@ -16,6 +16,7 @@ export interface CascadeEditorProps {
   cascades: ViewCascades;
   source: "stored" | "seed";
   models: readonly CatalogModelLike[];
+  selectableModels?: readonly CatalogModelLike[];
   labels: Messages["teamAndTemplates"]["cascade"];
   busy: boolean;
   onSave: (list: CascadeList, entries: Array<{ modelId: string; enabled: boolean }>) => void;
@@ -29,14 +30,21 @@ export const isCodingModelLike = (model: CatalogModelLike): boolean => {
   return tiers === undefined || reviewerTiers === undefined || isCodingCatalogModel(model as unknown as CatalogModel);
 };
 
+// Role-specific cascade eligibility: worker/reserve require execution tiers; reviewer requires reviewerTiers.
+export const isEligibleForCascadeList = (model: CatalogModelLike, list: CascadeList): boolean => {
+  if (!isCodingModelLike(model)) return false;
+  const { tiers, reviewerTiers } = model as Partial<CatalogModel>;
+  if (tiers === undefined || reviewerTiers === undefined) return true;
+  return list === "reviewerCascade" ? reviewerTiers.length > 0 : tiers.length > 0;
+};
+
 const exportable = (entries: readonly ViewCascadeEntry[]) => entries.map(({ modelId, enabled }) => ({ modelId, enabled }));
 
-export function CascadeEditor({ cascades, source, models, labels, busy, onSave, onReset }: CascadeEditorProps) {
+export function CascadeEditor({ cascades, source, models, selectableModels, labels, busy, onSave, onReset }: CascadeEditorProps) {
   const [chosen, setChosen] = useState<Partial<Record<CascadeList, string>>>({});
   const removeLabel = (labels as { remove?: string }).remove ?? "Remove";
   const byId = new Map(models.map((model) => [model.id, model]));
-  // A model may live in the worker or the reserve list, never both.
-  const exclusive = (list: CascadeList) => list === "workerCascade" ? "reserveCascade" : list === "reserveCascade" ? "workerCascade" : null;
+  const pool = selectableModels ?? models;
 
   return (
     <Panel
@@ -48,9 +56,7 @@ export function CascadeEditor({ cascades, source, models, labels, busy, onSave, 
         {LISTS.map(({ list, title }) => {
           const entries = cascades[list];
           const present = new Set(entries.map(({ modelId }) => modelId));
-          const other = exclusive(list);
-          const blocked = other ? new Set(cascades[other].map(({ modelId }) => modelId)) : new Set<string>();
-          const addable = models.filter((model) => isCodingModelLike(model) && !present.has(model.id) && !blocked.has(model.id));
+          const addable = pool.filter((model) => isEligibleForCascadeList(model, list) && !present.has(model.id));
           const picked = chosen[list] ?? "";
           const heading = labels[title];
           return (
@@ -66,7 +72,10 @@ export function CascadeEditor({ cascades, source, models, labels, busy, onSave, 
                   return (
                     <li key={entry.modelId} className="flex min-w-0 items-center gap-2 rounded-md border border-border bg-card/50 px-2 py-1.5 text-sm">
                       <span className="w-5 shrink-0 text-xs text-muted-foreground">{index + 1}</span>
-                      <span className="min-w-0 flex-1 break-words [overflow-wrap:anywhere]">{name}</span>
+                      <span className="min-w-0 flex-1 break-words [overflow-wrap:anywhere]">
+                        <span className="block">{name}</span>
+                        {model ? <span className="block text-xs text-muted-foreground">{model.id}</span> : null}
+                      </span>
                       {model ? <Badge>{model.lab}</Badge> : <Badge tone="high">{labels.unknownModel}</Badge>}
                       <input type="checkbox" role="switch" className="size-4 shrink-0 accent-primary"
                         aria-label={`${labels.enable}: ${name}`} checked={entry.enabled} disabled={busy}
@@ -85,7 +94,7 @@ export function CascadeEditor({ cascades, source, models, labels, busy, onSave, 
                 <select aria-label={`${labels.addModelSelect}: ${heading}`} className={selectClass} value={picked} disabled={busy}
                   onChange={(event) => setChosen((state) => ({ ...state, [list]: event.target.value }))}>
                   <option value="">{labels.chooseModel}</option>
-                  {addable.map((model) => <option key={model.id} value={model.id}>{model.label} · {model.lab}</option>)}
+                  {addable.map((model) => <option key={model.id} value={model.id}>{model.label} ({model.provider}) · {model.lab}</option>)}
                 </select>
                 <Button type="button" variant="outline" size="sm" disabled={busy || picked === "" || entries.length >= 24}
                   aria-label={`${labels.addModel}: ${heading}`}
