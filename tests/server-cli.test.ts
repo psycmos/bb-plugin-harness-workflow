@@ -1121,6 +1121,20 @@ it("reads and updates dual T3 review and the rest of the execution policy atomic
   });
 });
 
+it("templates set accepts true/false for every boolean execution policy field and rejects other values", async () => {
+  const { run, service } = cliFixture([]);
+  for (const field of ["dualReview", "dualReviewOnRework", "intakeAutoLaunch", "loopDescobertas"] as const) {
+    for (const value of [true, false]) {
+      const result = await run(["templates", "set", field, String(value)], true);
+      expect(result.exitCode, `${field}=${value}: ${result.stderr}`).toBe(0);
+      expect((await service.team_get(null)).executionPolicy[field]).toBe(value);
+    }
+    for (const invalid of ["1", "invalid", "TRUE"]) {
+      expect((await run(["templates", "set", field, invalid], true)).exitCode).toBe(1);
+    }
+  }
+});
+
 it("retains the selected template but retires legacy KV overrides even when old models are discovered", async () => {
   const old = [
     { id: "codex/gpt-5.4", provider: "codex", model: "gpt-5.4", label: "Legacy GPT" },
