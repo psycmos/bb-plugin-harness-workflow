@@ -1,6 +1,8 @@
 import { useState } from "react";
 import { Button } from "../../components/ui/button";
 import { moveEntry, toggleEntry, type CascadeList, type ViewCascadeEntry, type ViewCascades } from "../engine/cascade";
+import { isCodingCatalogModel } from "../engine/model-catalog";
+import type { CatalogModel } from "../engine/types";
 import { Badge, Panel, selectClass, type CatalogModelLike } from "./shared";
 import type { Messages } from "../i18n/types";
 
@@ -20,10 +22,18 @@ export interface CascadeEditorProps {
   onReset: () => void;
 }
 
+// Media/non-coding models (whisper, flux, ...) can never author or review: keep them out of the add lists.
+// Fixtures without eligibility data stay selectable.
+export const isCodingModelLike = (model: CatalogModelLike): boolean => {
+  const { tiers, reviewerTiers } = model as Partial<CatalogModel>;
+  return tiers === undefined || reviewerTiers === undefined || isCodingCatalogModel(model as unknown as CatalogModel);
+};
+
 const exportable = (entries: readonly ViewCascadeEntry[]) => entries.map(({ modelId, enabled }) => ({ modelId, enabled }));
 
 export function CascadeEditor({ cascades, source, models, labels, busy, onSave, onReset }: CascadeEditorProps) {
   const [chosen, setChosen] = useState<Partial<Record<CascadeList, string>>>({});
+  const removeLabel = (labels as { remove?: string }).remove ?? "Remove";
   const byId = new Map(models.map((model) => [model.id, model]));
   // A model may live in the worker or the reserve list, never both.
   const exclusive = (list: CascadeList) => list === "workerCascade" ? "reserveCascade" : list === "reserveCascade" ? "workerCascade" : null;
@@ -40,7 +50,7 @@ export function CascadeEditor({ cascades, source, models, labels, busy, onSave, 
           const present = new Set(entries.map(({ modelId }) => modelId));
           const other = exclusive(list);
           const blocked = other ? new Set(cascades[other].map(({ modelId }) => modelId)) : new Set<string>();
-          const addable = models.filter((model) => !present.has(model.id) && !blocked.has(model.id));
+          const addable = models.filter((model) => isCodingModelLike(model) && !present.has(model.id) && !blocked.has(model.id));
           const picked = chosen[list] ?? "";
           const heading = labels[title];
           return (
@@ -65,6 +75,8 @@ export function CascadeEditor({ cascades, source, models, labels, busy, onSave, 
                         disabled={busy || index === 0} onClick={() => onSave(list, exportable(moveEntry(entries, index, -1)))}>▲</Button>
                       <Button type="button" variant="ghost" size="sm" aria-label={`${labels.moveDown}: ${name}`}
                         disabled={busy || index === entries.length - 1} onClick={() => onSave(list, exportable(moveEntry(entries, index, 1)))}>▼</Button>
+                      <Button type="button" variant="ghost" size="sm" aria-label={`${removeLabel}: ${name}`}
+                        disabled={busy} onClick={() => onSave(list, exportable(entries.filter((_, i) => i !== index)))}>✕</Button>
                     </li>
                   );
                 })}

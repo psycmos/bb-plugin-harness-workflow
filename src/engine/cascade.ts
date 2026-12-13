@@ -33,16 +33,21 @@ export type ViewCascadeEntry = CascadeEntry & { unknown?: true };
 export type ViewCascades = Record<CascadeList, ViewCascadeEntry[]>;
 
 type SeedTemplate = Pick<TeamTemplate, "roles">;
-type SeedModel = Pick<CatalogModel, "id" | "lab" | "tiers" | "reviewerTiers" | "qualityScore">;
+type SeedModel = Pick<CatalogModel, "id" | "lab" | "tiers" | "reviewerTiers" | "qualityScore"> & { dynamic?: boolean };
 type SeedScheduling = { readonly executorReserveOnly: readonly string[] };
 
 const labOn = (lab: string) => (SEED_ENABLED_LABS as readonly string[]).includes(lab);
-const byQuality = (a: SeedModel, b: SeedModel) => b.qualityScore - a.qualityScore || a.id.localeCompare(b.id);
+// Approved (bundled) models always outrank discovered ones; discovered models never start ON.
+const byQuality = (a: SeedModel, b: SeedModel) => Number(!!a.dynamic) - Number(!!b.dynamic) || b.qualityScore - a.qualityScore || a.id.localeCompare(b.id);
 
 function ordered(first: string, rest: readonly SeedModel[], enabledFor: (model: SeedModel) => boolean, firstOn: boolean,
   labs: ReadonlyMap<string, SeedModel>): CascadeEntry[] {
-  const seen = new Set<string>([first]);
-  const entries: CascadeEntry[] = [{ modelId: first, enabled: firstOn || (labs.has(first) && enabledFor(labs.get(first)!)) }];
+  // A discovered (dynamic) template role is never promoted: it stays OFF in its sorted slot after the approved ones.
+  const promote = !labs.get(first)?.dynamic;
+  const seen = new Set<string>(promote ? [first] : []);
+  const entries: CascadeEntry[] = promote
+    ? [{ modelId: first, enabled: firstOn || (labs.has(first) && enabledFor(labs.get(first)!)) }]
+    : [];
   for (const model of rest) {
     if (seen.has(model.id)) continue;
     seen.add(model.id);
@@ -58,15 +63,16 @@ export function seedCascades(
   const byId = new Map(models.map((model) => [model.id, model]));
   const workers = models.filter((m) => m.tiers.length > 0 && !reserveIds.has(m.id)).sort(byQuality);
   const reviewers = models.filter((m) => m.reviewerTiers.length > 0).sort(byQuality);
-  const enabled = (model: SeedModel) => labOn(model.lab);
+  const enabled = (model: SeedModel) => !model.dynamic && labOn(model.lab);
   const workerFirst = template.roles.worker;
   const workerList = reserveIds.has(workerFirst)
     ? workers.map((m) => ({ modelId: m.id, enabled: enabled(m) })).slice(0, MAX_CASCADE_ENTRIES)
     : ordered(workerFirst, workers, enabled, false, byId);
+  const reviewerFirst = template.roles.reviewer;
   return {
     workerCascade: workerList,
     reserveCascade: [...new Set(scheduling.executorReserveOnly)].map((modelId) => ({ modelId, enabled: true })),
-    reviewerCascade: ordered(template.roles.reviewer, reviewers, enabled, true, byId),
+    reviewerCascade: ordered(reviewerFirst, reviewers, enabled, reserveIds.has(reviewerFirst), byId),
   };
 }
 

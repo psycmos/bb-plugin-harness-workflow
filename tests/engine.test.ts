@@ -171,6 +171,7 @@ describe("model catalog", () => {
     "WHISPER-large-v3", "flux-2", "gpt-tts", "gpt-image-1", "video-v2", "gpt-voice",
     "paligemma-2", "speaker-detection", "llama-safety-guard", "content-safety", "bevformer",
     "sparsedrive", "streampetr", "gemini-embedding-2", "nemotron-rerank",
+    "studiovoice", "riva-translate-4b-instruct-v2",
   ])("excludes media and other non-coding model %s from authoring and review", (model) => {
     expect(mergeDynamicModels([], [`nvidia/openai/${model}`])).toMatchObject([
       { lab: "unknown", tiers: [], reviewerTiers: [], qualityScore: 0 },

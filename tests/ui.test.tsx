@@ -74,7 +74,11 @@ expect.extend(matchers);
 const pluginApp = loadPluginApp(() => import("../app"));
 
 const baseModels = [...DEFAULT_MODELS];
-const models = mergeDynamicModels(baseModels, [{ provider: "acp", model: "local-agent", label: "Local agent" }]);
+const mediaModels = [
+  { provider: "nvidia", model: "openai/whisper-large-v3", label: "Whisper large v3" },
+  { provider: "nvidia", model: "black-forest-labs/flux.1-dev", label: "Flux dev" },
+];
+const models = mergeDynamicModels(baseModels, [{ provider: "acp", model: "local-agent", label: "Local agent" }, ...mediaModels]);
 const templates = [...DEFAULT_TEAM_TEMPLATES];
 const roleGuide = [...DEFAULT_ROLE_GUIDE];
 
@@ -745,6 +749,42 @@ describe("Team & Templates", () => {
       await waitFor(() => expect(setCalls(backend).at(-1)?.input).toMatchObject({ list: "reviewerCascade" }));
       expect((setCalls(backend).at(-1)!.input as { entries: Array<{ modelId: string; enabled: boolean }> }).entries.at(-1))
         .toEqual({ modelId: candidate.id, enabled: true });
+    });
+
+    it("hides non-coding media models from the add selects and the role selects", async () => {
+      const backend = createBackend();
+      const view = await mount(backend);
+      openTab(view, "team");
+      expect(models.some(({ label }) => label === "Whisper large v3")).toBe(true);
+      await waitFor(() => panel(view, "Reviewers"));
+      for (const name of ["Executors", "Reserve", "Reviewers"]) {
+        const select = panel(view, name).getByRole("combobox", { name: `Model to add: ${name}` });
+        const options = within(select).queryAllByRole("option").map((option) => option.textContent ?? "");
+        expect(options.some((text) => /Whisper|Flux/.test(text))).toBe(false);
+        if (name === "Reviewers") expect(options.some((text) => /Local agent/.test(text))).toBe(true);
+      }
+      for (const select of view.getAllByRole("combobox", { name: /^Select a model/ })) {
+        const options = within(select).queryAllByRole("option").map((option) => option.textContent ?? "");
+        expect(options.some((text) => /Whisper|Flux/.test(text))).toBe(false);
+        expect(options.length).toBeGreaterThan(0);
+      }
+    });
+
+    it("removes an entry so a full cascade can take another model", async () => {
+      const full = seedCascades(templates[0], models, H4_SCHEDULING_DEFAULTS);
+      const stored = { ...full, reviewerCascade: models.filter(({ reviewerTiers }) => reviewerTiers.length > 0).slice(0, 3)
+        .map(({ id }) => ({ modelId: id, enabled: true })) };
+      const backend = createBackend({ storedCascades: stored });
+      const view = await mount(backend);
+      openTab(view, "team");
+      const reviewers = await waitFor(() => panel(view, "Reviewers"));
+      const victim = models.find(({ id }) => id === stored.reviewerCascade[1].modelId)!;
+      fireEvent.click(reviewers.getByRole("button", { name: `Remove: ${victim.label}` }));
+      await waitFor(() => expect(setCalls(backend)).toHaveLength(1));
+      expect(setCalls(backend)[0].input).toEqual({
+        list: "reviewerCascade", expectedRevision: 1,
+        entries: stored.reviewerCascade.filter((_, index) => index !== 1),
+      });
     });
 
     it("resets to the seed and shows stored cascades without the badge", async () => {

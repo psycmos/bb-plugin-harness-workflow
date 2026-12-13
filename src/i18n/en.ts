@@ -256,6 +256,60 @@ export const en = {
           alerts: "Watch parked intake and route quality.",
         },
       },
+      intakeAutoLaunch: {
+        section: "intakeReview", label: "Automatic intake launch", unit: "on/off",
+        help: {
+          contract: "Lets a closed intake window launch its plan without a manual run. Off by default.",
+          raise: "Plans launch without waiting for the owner.",
+          lower: "Every launch waits for owner approval.",
+          alerts: "Watch launches that bypass manual review.",
+        },
+      },
+      loopDescobertas: {
+        section: "intakeReview", label: "Discovery loop", unit: "on/off",
+        help: {
+          contract: "Enables the discovery loop that turns findings into follow-up work. Off by default.",
+          raise: "Findings feed new work automatically.",
+          lower: "Findings stay in the backlog for manual triage.",
+          alerts: "Watch the number of items the loop creates.",
+        },
+      },
+      loopMaxAttempts: {
+        section: "intakeReview", label: "Loop maximum attempts", unit: "attempts",
+        help: {
+          contract: "Maximum attempts the discovery loop makes per item.",
+          raise: "Retries failing items more times.",
+          lower: "Gives up on items sooner.",
+          alerts: "Watch repeated failures on the same item.",
+        },
+      },
+      loopCooldownMinutes: {
+        section: "intakeReview", label: "Loop cooldown", unit: "min",
+        help: {
+          contract: "Minimum wait before the discovery loop revisits the same item.",
+          raise: "Spaces out repeated attempts.",
+          lower: "Revisits items faster, using more capacity.",
+          alerts: "Watch quota use when the cooldown is short.",
+        },
+      },
+      loopMaxDepth: {
+        section: "intakeReview", label: "Loop maximum depth", unit: "levels",
+        help: {
+          contract: "Maximum chain depth of follow-up items the loop may create from findings.",
+          raise: "Allows deeper chains of follow-up work.",
+          lower: "Stops follow-up chains sooner.",
+          alerts: "Watch growth of nested follow-up items.",
+        },
+      },
+      loopMaxActiveItems: {
+        section: "intakeReview", label: "Loop active items", unit: "items",
+        help: {
+          contract: "Maximum items the discovery loop keeps active at once.",
+          raise: "Runs more loop items in parallel.",
+          lower: "Serialises loop work.",
+          alerts: "Watch capacity shared with regular waves.",
+        },
+      },
       intakeBatchSize: {
         section: "intakeReview", label: "Tasks per intake window", unit: "tasks",
         help: {

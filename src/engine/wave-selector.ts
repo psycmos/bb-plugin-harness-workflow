@@ -232,6 +232,16 @@ export type AssignmentOptions = {
   poolUsage?: Record<string, number>;
   roleOverrides?: Partial<Record<RoleId, string>>;
   excludeProviders?: readonly string[];
+  /** Strict ON/OFF cascades: when present, only ON entries (in order) may author or review. */
+  cascades?: AssignmentCascades;
+  /** Owner opt-in for a second reviewer lab at T3. Omitted keeps the legacy count. */
+  dualReview?: boolean;
+};
+
+export type AssignmentCascades = {
+  workerCascade: ReadonlyArray<{ modelId: string; enabled: boolean }>;
+  reserveCascade: ReadonlyArray<{ modelId: string; enabled: boolean }>;
+  reviewerCascade: ReadonlyArray<{ modelId: string; enabled: boolean }>;
 };
 
 function isQuotaEligible(usage: number, tier: Tier): boolean {
@@ -286,12 +296,13 @@ function reviewerModels(
   candidates: RankedModel[],
   tier: Tier,
   authorLabs: readonly string[],
+  count?: number,
 ): CatalogModel[] {
   const excludedLabs = new Set(authorLabs.map(labKey));
   if (excludedLabs.has("unknown") || excludedLabs.has("")) return [];
 
   const reviewers: CatalogModel[] = [];
-  const target = reviewerCount(tier);
+  const target = count ?? reviewerCount(tier);
   for (const { model, usage } of candidates) {
     const lab = labKey(model.lab);
     if (!lab || lab === "unknown" || excludedLabs.has(lab)) continue;
@@ -307,8 +318,7 @@ function reviewerCount(tier: Tier): number {
   return tier === "T3" ? 2 : 1;
 }
 
-function reviewWarnings(tier: Tier, found: number): string[] {
-  const needed = reviewerCount(tier);
+function reviewWarnings(tier: Tier, found: number, needed = reviewerCount(tier)): string[] {
   return found >= needed ? [] : [
     `${tier} requires ${needed} cross-lab reviewer(s) from distinct labs; only ${found} eligible alternative lab(s) available`,
   ];
@@ -332,6 +342,7 @@ export function assignWave(
   plan: PlanContract,
   {
     wave = 1, profile = plan.profile, models = DEFAULT_MODELS, poolUsage = {}, roleOverrides = {}, excludeProviders,
+    cascades, dualReview,
   }: AssignmentOptions = {},
 ): WaveAssignmentResult {
   const validation = validatePlanContract(plan, { strictOwnedPaths: true });
@@ -365,10 +376,29 @@ export function assignWave(
   );
 
   const ranked = scoreModels(eligibleModels, profile, poolUsage);
+  const onOrder = (lists: ReadonlyArray<AssignmentCascades[keyof AssignmentCascades]>) => {
+    const ids: string[] = [];
+    for (const list of lists) for (const { modelId, enabled } of list) if (enabled && !ids.includes(modelId)) ids.push(modelId);
+    return ids;
+  };
+  const restrict = (entries: RankedModel[], ids: readonly string[]) =>
+    ids.flatMap((id) => entries.filter(({ model }) => model.id === id));
+  let authorPool = ranked;
+  let reviewerPool = ranked;
+  if (cascades) {
+    const workerIds = onOrder([cascades.workerCascade, cascades.reserveCascade]);
+    const reviewerIds = onOrder([cascades.reviewerCascade]);
+    if (workerIds.length === 0) throw new Error("owner_cascade_empty: no ON model in the worker/reserve cascades");
+    if (reviewerIds.length === 0) throw new Error("owner_cascade_empty: no ON model in the reviewer cascade");
+    authorPool = restrict(ranked, workerIds);
+    reviewerPool = restrict(ranked, reviewerIds);
+  }
+  // dualReview undefined keeps the legacy count; an explicit boolean decides: true => 2 reviewers at T3, false => 1.
+  const lotCount = (tier: Tier) => dualReview === undefined ? reviewerCount(tier) : (tier === "T3" && dualReview ? 2 : 1);
   const effectiveWorkerOverride = workerOverrideExcluded ? undefined : roleOverrides.worker;
   const effectiveReviewerOverride = reviewerOverrideExcluded ? undefined : roleOverrides.reviewer;
-  const authors = preferredFirst(ranked, effectiveWorkerOverride);
-  const reviewers = preferredFirst(ranked, effectiveReviewerOverride);
+  const authors = preferredFirst(authorPool, effectiveWorkerOverride);
+  const reviewers = preferredFirst(reviewerPool, effectiveReviewerOverride);
   const maxTier = tierSchema.options.reduce((highest, tier) =>
     selected.tasks.some((task) => task.tier === tier) ? tier : highest,
   );
@@ -387,7 +417,7 @@ export function assignWave(
     }
 
     const eligible = candidates.map((author) => ({
-      author, review: reviewerModels(reviewers, tier, [author.model.lab]),
+      author, review: reviewerModels(reviewers, tier, [author.model.lab], lotCount(tier)),
     }));
     // Prefer coverage before score, while retaining an eligible explicit worker choice.
     const best = eligible.reduce((best, entry) => entry.review.length > best.review.length ? entry : best);
@@ -396,7 +426,7 @@ export function assignWave(
       const covered = eligible.filter(({ review }) => review.length === best.review.length);
       const withHeadroom = covered.map((entry) => ({
         entry,
-        headroom: reviewerModels(reviewers, maxTier, [...assignedLabs.keys(), entry.author.model.lab]).length,
+        headroom: reviewerModels(reviewers, maxTier, [...assignedLabs.keys(), entry.author.model.lab], lotCount(maxTier)).length,
       }));
       const bestHeadroom = Math.max(...withHeadroom.map(({ headroom }) => headroom));
       const eligibleWithHeadroom = withHeadroom.filter(({ headroom }) => headroom === bestHeadroom)
@@ -416,7 +446,7 @@ export function assignWave(
       assignedLabs.set(canonical, (assignedLabs.get(canonical) ?? 0) + 1);
     }
     const { author, review } = choice;
-    const warnings = reviewWarnings(tier, review.length);
+    const warnings = reviewWarnings(tier, review.length, lotCount(tier));
     if (roleOverrides.worker && author.model.id !== roleOverrides.worker) {
       warnings.push(
         workerOverrideExcluded
@@ -441,8 +471,8 @@ export function assignWave(
   });
 
   const authorLabs = [...new Set(assignments.map(({ author }) => author.lab))].sort();
-  const lotReviewers = reviewerModels(reviewers, maxTier, authorLabs);
-  const lotReviewWarnings = reviewWarnings(maxTier, lotReviewers.length);
+  const lotReviewers = reviewerModels(reviewers, maxTier, authorLabs, lotCount(maxTier));
+  const lotReviewWarnings = reviewWarnings(maxTier, lotReviewers.length, lotCount(maxTier));
   if (reviewerOverrideExcluded && roleOverrides.reviewer) {
     lotReviewWarnings.push(
       `Reviewer override ${roleOverrides.reviewer} was excluded by excludeProviders; fell back to eligible lot reviewers`,
@@ -453,7 +483,7 @@ export function assignWave(
     ...(excludeProviders !== undefined ? { excludedProviders } : {}),
     assignments,
     lotReview: {
-      maxTier, neededReviewers: reviewerCount(maxTier), authorLabs,
+      maxTier, neededReviewers: lotCount(maxTier), authorLabs,
       reviewers: lotReviewers.map((model) => reviewerIdentity(model, reasoningFor(maxTier, profile))),
       warnings: lotReviewWarnings,
     },

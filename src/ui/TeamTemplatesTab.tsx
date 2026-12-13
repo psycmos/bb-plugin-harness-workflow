@@ -2,7 +2,7 @@ import { useCallback, useId, useState } from "react";
 import { useRpc } from "@get-bb/plugin-sdk/app";
 import type { rpcContract } from "../../server";
 import type { RoleId } from "../engine/index";
-import { CascadeEditor } from "./CascadeEditor";
+import { CascadeEditor, isCodingModelLike } from "./CascadeEditor";
 import type { Cascades, CascadeList, ViewCascades } from "../engine/cascade";
 import { executionPolicyFields } from "../engine/model-catalog";
 import { Button } from "../../components/ui/button";
@@ -76,7 +76,12 @@ export function TeamTemplatesTab() {
   };
   const closeGuide = useCallback(() => setGuideOpen(false), []);
   const templates = team?.templates ?? [];
-  const models = team?.models ?? [];
+  const allModels = team?.models ?? [];
+  const currentRoleModelIds = new Set<string>([
+    ...Object.values(team?.roleOverrides ?? {}),
+    ...Object.values(templates.find((item) => item.id === team?.activeTemplateId)?.roles ?? {}),
+  ].filter((id): id is string => typeof id === "string"));
+  const models = allModels.filter((model) => isCodingModelLike(model) || currentRoleModelIds.has(model.id));
   const catalogModels = models.filter((model) => model.dynamic !== true);
   const dynamicModels = models.filter((model) => model.dynamic === true);
   const modelOptions = (entries: typeof models) => entries.map((model) => (
