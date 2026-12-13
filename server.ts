@@ -1914,7 +1914,11 @@ export function createHarnessService({
         && !isOrchestratorAliasModel(model.model)
         && !isUnversionedAliasModel(model.model),
     );
-    if (!roleCatalog.ok) return eligibleCatalog;
+    if (!roleCatalog.ok) {
+      return eligibleCatalog.filter(
+        (model) => !(model.dynamic === true && (!isCodingCatalogModel(model) || model.lab === "unknown")),
+      );
+    }
     return eligibleCatalog.flatMap((model) => {
       if (roleCatalog.listedModelIds.has(model.id)) {
         if (!roleCatalog.approvedModelIds.has(model.id)) return [];
@@ -2012,9 +2016,12 @@ export function createHarnessService({
         return `Unknown model: ${modelId}`;
       }
       const eligibleModel = selectableById.get(modelId);
-      if (roleCatalog.ok && !eligibleModel) return `Model is not executable in role catalog: ${modelId}`;
-      const target = eligibleModel ?? knownModel;
-      const eligibleForList = list === "reviewerCascade" ? target.reviewerTiers.length > 0 : target.tiers.length > 0;
+      if (!eligibleModel) {
+        return roleCatalog.ok
+          ? `Model is not executable in role catalog: ${modelId}`
+          : `Model is not eligible for ${list}: ${modelId}`;
+      }
+      const eligibleForList = list === "reviewerCascade" ? eligibleModel.reviewerTiers.length > 0 : eligibleModel.tiers.length > 0;
       return eligibleForList ? null : `Model is not eligible for ${list}: ${modelId}`;
     };
   }
@@ -3349,15 +3356,20 @@ export function createHarnessService({
       const promoteList = role === "worker" ? "workerCascade" : role === "reviewer" ? "reviewerCascade" : null;
       if (promoteList !== null && modelId !== null) {
         const promoted = await mutate(async () => {
-          const initial = await store.getTeam();
-          if (!initial.cascades) return null;
           const { catalog, liveCodingModels } = await runtime();
           const { catalog: roleCatalog, unmappedKvOverrides } = await readTeamWithCatalog({ inMutation: true });
           const stored = await store.getTeam();
-          if (!stored.cascades) return null;
-          const reason = createCascadeEligibilityCheck(catalog, roleCatalog)(promoteList, modelId);
+          const checkEligibility = createCascadeEligibilityCheck(catalog, roleCatalog);
+          const targetModel = catalog.find(({ id }) => id === modelId);
+          const canSeedPromoteDynamic =
+            !stored.cascades
+            && stored.cascadesInvalid === undefined
+            && targetModel?.dynamic === true
+            && checkEligibility(promoteList, modelId) === null;
+          if (!stored.cascades && !canSeedPromoteDynamic) return null;
+          const reason = checkEligibility(promoteList, modelId);
           if (reason !== null) throw new Error(reason);
-          const { cascades } = stored;
+          const cascades = stored.cascades ?? buildSeedCascades(stored, catalog, liveCodingModels, roleCatalog);
           const next = cascadesSchema.parse({
             ...cascades,
             [promoteList]: [{ modelId, enabled: true }, ...cascades[promoteList].filter((entry) => entry.modelId !== modelId)],

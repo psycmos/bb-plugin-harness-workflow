@@ -1185,7 +1185,7 @@ it("serves live templates and consistent effective policies to CLI and team RPCs
   expect(await service.team_apply_template({ templateId: "quality" })).toMatchObject({
     effectivePolicy: { worker: { id: ids[2] }, reviewer: { id: ids[6] } },
   });
-  await expect(service.team_set_override({ role: "worker", modelId: ids[1] })).rejects.toThrow(/CATALOG_OVERRIDE_READONLY/);
+  await expect(service.team_set_override({ role: "worker", modelId: ids[3] })).rejects.toThrow(/CATALOG_OVERRIDE_READONLY/);
   await expect(service.team_set_override({ role: "worker", modelId: null })).rejects.toThrow(/CATALOG_OVERRIDE_READONLY/);
   const offline = await cliFixture([]).run(["templates"], true);
   expect(offline.exitCode).toBe(0);

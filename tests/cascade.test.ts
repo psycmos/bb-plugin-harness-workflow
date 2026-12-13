@@ -805,4 +805,101 @@ describe("HAR-CASCATA-RESPEITO-TOTAL-PLUGIN: Neon dinâmico, exclusão de orches
       rmSync(dir, { recursive: true, force: true });
     }
   });
+
+  it("permite a primeira promoção via team_set_override de modelo dinâmico elegível a partir da semente com KV vazio", async () => {
+    const dir = mkdtempSync(join(tmpdir(), "har-cascata-seed-override-"));
+    try {
+      const catalogPath = join(dir, "model-catalog.json");
+      writeFileSync(catalogPath, JSON.stringify({
+        version: 1,
+        models: [
+          { id: "claude-code/claude-sonnet-5-5", provider: "claude-code", model: "claude-sonnet-5-5", lab: "anthropic", tiers: ["T2", "T3"], reviewerTiers: ["T1", "T2", "T3"] },
+          { id: "claude-code/claude-opus-5-5", provider: "claude-code", model: "claude-opus-5-5", lab: "anthropic", tiers: ["T2", "T3"], reviewerTiers: ["T3"] },
+          { id: "codex/gpt-6.2-astra", provider: "codex", model: "gpt-6.2-astra", lab: "openai", tiers: [], reviewerTiers: ["T1", "T2", "T3"] },
+          { id: "codex/gpt-6-luna", provider: "codex", model: "gpt-6-luna", lab: "openai", tiers: ["T1"], reviewerTiers: ["T1"], disabled: true },
+        ],
+        rolePolicy: {
+          version: 1,
+          coordenador: { template: "claude-code/claude-opus-5-5", suplentes: [], permitidos: ["claude-code/claude-opus-5-5"], raciocinio: "medium", override: null },
+          integrador: { template: "codex/gpt-6.2-astra", suplentes: [], permitidos: ["codex/gpt-6.2-astra"], raciocinio: "medium", override: null },
+          revisor: { template: null, suplentes: [], permitidos: "@revisoresDoGrau", raciocinio: "@perfil", override: null },
+          peixe: { template: null, suplentes: [], permitidos: "@executoresDoGrau", raciocinio: "@perfil", override: null },
+          triador: { template: "claude-code/claude-sonnet-5-5", suplentes: [], permitidos: ["claude-code/claude-sonnet-5-5"], raciocinio: "medium", prompt: "locais/fluxo/prompts/triador.md", override: null },
+          arbitro: { template: "claude-code/claude-sonnet-5-5", suplentes: [], permitidos: ["claude-code/claude-sonnet-5-5"], raciocinio: "medium", prompt: "locais/fluxo/prompts/arbitro.md", override: null },
+        },
+      }), "utf8");
+      const kv = memoryKv();
+      const service = createHarnessService({
+        store: createHarnessStore(kv),
+        roleCatalogPath: catalogPath,
+        probe: {
+          listPlugins: async () => [],
+          listProviderModels: async () => [
+            { id: "codex/gpt-6.3-astra", provider: "codex", model: "gpt-6.3-astra" },
+            { id: "codex/gpt-6-luna", provider: "codex", model: "gpt-6-luna" },
+            { id: "acp-dynamic/custom-coder", provider: "acp-dynamic", model: "custom-coder" },
+            { id: "claude-code/opus", provider: "claude-code", model: "opus" },
+          ],
+        },
+      });
+
+      const initial = await service.team_get(null);
+      expect(initial.cascadeSource).toBe("seed");
+      expect((initial.cascadeSelectableModels ?? []).map((m) => m.id)).toContain("codex/gpt-6.3-astra");
+
+      // Modelos dinâmicos inelegíveis e modelos estáticos continuam rejeitados em semente sem mutar KV
+      await expect(service.team_set_override({ role: "worker", modelId: "acp-dynamic/custom-coder" })).rejects.toThrow();
+      await expect(service.team_set_override({ role: "worker", modelId: "codex/gpt-6-luna" })).rejects.toThrow();
+      await expect(service.team_set_override({ role: "worker", modelId: "claude-code/opus" })).rejects.toThrow();
+      await expect(service.team_set_override({ role: "worker", modelId: "claude-code/claude-sonnet-5-5" })).rejects.toThrow(/CATALOG_OVERRIDE_READONLY/);
+      await expect(service.team_set_override({ role: "coordinator", modelId: "codex/gpt-6.3-astra" })).rejects.toThrow(/CATALOG_OVERRIDE_READONLY/);
+      expect(await kv.get("harness:team")).toBeUndefined();
+
+      // Primeira promoção directa de modelo dinâmico elegível a partir da semente curada
+      const promoted = await service.team_set_override({ role: "worker", modelId: "codex/gpt-6.3-astra" });
+      expect(promoted.effectivePolicy).toBeDefined();
+      const after = await service.team_get(null);
+      expect(after.cascadeSource).toBe("stored");
+      expect(after.cascades!.workerCascade[0]).toEqual({ modelId: "codex/gpt-6.3-astra", enabled: true });
+      expect(after.cascades!.workerCascade.length).toBeGreaterThan(1);
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it("exclui modelos dinâmicos com lab unknown mesmo quando o roleCatalog está ausente", async () => {
+    const missingCatalogPath = join(tmpdir(), `missing-role-catalog-${Date.now()}-${Math.random().toString(16).slice(2)}.json`);
+    const service = createHarnessService({
+      store: createHarnessStore(memoryKv()),
+      roleCatalogPath: missingCatalogPath,
+      probe: {
+        listPlugins: async () => [],
+        listProviderModels: async () => [
+          { id: "acp-dynamic/custom-coder", provider: "acp-dynamic", model: "custom-coder" },
+          { id: "acp-media/whisper-large-v3", provider: "acp-media", model: "whisper-large-v3" },
+          { id: "codex/gpt-6.3-astra", provider: "codex", model: "gpt-6.3-astra" },
+        ],
+      },
+    });
+
+    const team = await service.team_get(null);
+    expect(team.catalog?.state).toBe("missing");
+    const selectableIds = (team.cascadeSelectableModels ?? []).map((m) => m.id);
+    expect(selectableIds).not.toContain("acp-dynamic/custom-coder");
+    expect(selectableIds).not.toContain("acp-media/whisper-large-v3");
+    expect(selectableIds).toContain("codex/gpt-6.3-astra");
+
+    await expect(service.team_set_cascade({
+      list: "workerCascade",
+      entries: [{ modelId: "acp-dynamic/custom-coder", enabled: true }],
+    })).rejects.toThrow();
+    await expect(service.team_set_cascade({
+      list: "workerCascade",
+      entries: [{ modelId: "acp-media/whisper-large-v3", enabled: true }],
+    })).rejects.toThrow();
+    await expect(service.team_set_override({
+      role: "worker",
+      modelId: "acp-dynamic/custom-coder",
+    })).rejects.toThrow();
+  });
 });
