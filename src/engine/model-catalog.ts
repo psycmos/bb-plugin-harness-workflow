@@ -117,6 +117,13 @@ export function isOrchestratorAliasModel(model: string): boolean {
   return /(?:^|[\W_])orchestrator(?:$|[\W_])/i.test(model);
 }
 
+export function isUnversionedAliasModel(model: string): boolean {
+  const leaf = (model.split("/").at(-1) ?? model).trim();
+  if (!leaf) return true;
+  if (/\[|\]/.test(leaf)) return true;
+  return /^(?:opus|sonnet|haiku)$/i.test(leaf);
+}
+
 export function isCodingCatalogModel(model: CatalogModel): boolean {
   if (isOrchestratorAliasModel(model.model) || isOrchestratorAliasModel(model.id)) return false;
   return model.tiers.length > 0 || model.reviewerTiers.length > 0;

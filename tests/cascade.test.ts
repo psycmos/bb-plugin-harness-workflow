@@ -685,4 +685,221 @@ describe("HAR-CASCATA-RESPEITO-TOTAL-PLUGIN: Neon dinâmico, exclusão de orches
       rmSync(dir, { recursive: true, force: true });
     }
   });
+
+  it("admite modelos de coding descobertos ao vivo fora do roleCatalog mantendo exclusões e semente curada (HAR-CASCATA-MODELOS-DINAMICOS-UI)", async () => {
+    const dir = mkdtempSync(join(tmpdir(), "har-cascata-dyn-"));
+    try {
+      const catalogPath = join(dir, "model-catalog.json");
+      writeFileSync(catalogPath, JSON.stringify({
+        version: 1,
+        models: [
+          { id: "claude-code/claude-sonnet-5-5", provider: "claude-code", model: "claude-sonnet-5-5", lab: "anthropic", tiers: ["T2", "T3"], reviewerTiers: ["T1", "T2", "T3"] },
+          { id: "claude-code/claude-opus-5-5", provider: "claude-code", model: "claude-opus-5-5", lab: "anthropic", tiers: ["T2", "T3"], reviewerTiers: ["T3"] },
+          { id: "codex/gpt-6.2-astra", provider: "codex", model: "gpt-6.2-astra", lab: "openai", tiers: [], reviewerTiers: ["T1", "T2", "T3"] },
+          { id: "codex/gpt-6-luna", provider: "codex", model: "gpt-6-luna", lab: "openai", tiers: ["T1"], reviewerTiers: ["T1"], disabled: true },
+        ],
+        rolePolicy: {
+          version: 1,
+          coordenador: { template: "claude-code/claude-opus-5-5", suplentes: [], permitidos: ["claude-code/claude-opus-5-5"], raciocinio: "medium", override: null },
+          integrador: { template: "codex/gpt-6.2-astra", suplentes: [], permitidos: ["codex/gpt-6.2-astra"], raciocinio: "medium", override: null },
+          revisor: { template: null, suplentes: [], permitidos: "@revisoresDoGrau", raciocinio: "@perfil", override: null },
+          peixe: { template: null, suplentes: [], permitidos: "@executoresDoGrau", raciocinio: "@perfil", override: null },
+          triador: { template: "claude-code/claude-sonnet-5-5", suplentes: [], permitidos: ["claude-code/claude-sonnet-5-5"], raciocinio: "medium", prompt: "locais/fluxo/prompts/triador.md", override: null },
+          arbitro: { template: "claude-code/claude-sonnet-5-5", suplentes: [], permitidos: ["claude-code/claude-sonnet-5-5"], raciocinio: "medium", prompt: "locais/fluxo/prompts/arbitro.md", override: null },
+        },
+      }), "utf8");
+
+      const service = createHarnessService({
+        store: createHarnessStore(memoryKv()),
+        roleCatalogPath: catalogPath,
+        probe: {
+          listPlugins: async () => [],
+          listProviderModels: async () => [
+            { id: "codex/gpt-6.3-astra", provider: "codex", model: "gpt-6.3-astra", displayName: "GPT 6.3 Astra" },
+            { id: "acp-antigravity/gemini-4-carbon", provider: "acp-antigravity", model: "gemini-4-carbon", displayName: "Gemini 4 Carbon" },
+            { id: "acp-grok/grok-4.7", provider: "acp-grok", model: "grok-4.7", displayName: "Grok 4.7" },
+            { id: "claude-code/claude-fable-5-2", provider: "claude-code", model: "claude-fable-5-2" },
+            // Must stay excluded:
+            { id: "codex/gpt-6-luna", provider: "codex", model: "gpt-6-luna" },
+            { id: "acp-antigravity/gemini-pro-orchestrator-neon", provider: "acp-antigravity", model: "gemini-pro-orchestrator-neon" },
+            { id: "claude-code/opus", provider: "claude-code", model: "opus" },
+            { id: "claude-code/sonnet", provider: "claude-code", model: "sonnet" },
+            { id: "claude-code/haiku", provider: "claude-code", model: "haiku" },
+            { id: "claude-code/claude-fable-5-1[1m]", provider: "claude-code", model: "claude-fable-5-1[1m]" },
+            { id: "acp-media/flux-pro", provider: "acp-media", model: "flux-pro" },
+            { id: "acp-media/whisper-large-v3", provider: "acp-media", model: "whisper-large-v3" },
+            { id: "acp-dynamic/custom-coder", provider: "acp-dynamic", model: "custom-coder" },
+          ],
+        },
+      });
+
+      const team = await service.team_get(null);
+      const selectableIds = (team.cascadeSelectableModels ?? []).map((m) => m.id);
+      for (const allowed of [
+        "codex/gpt-6.3-astra",
+        "acp-antigravity/gemini-4-carbon",
+        "acp-grok/grok-4.7",
+        "claude-code/claude-fable-5-2",
+      ]) {
+        expect(selectableIds, `${allowed} deve aparecer em cascadeSelectableModels`).toContain(allowed);
+      }
+      for (const excluded of [
+        "codex/gpt-6-luna",
+        "acp-antigravity/gemini-pro-orchestrator-neon",
+        "claude-code/opus",
+        "claude-code/sonnet",
+        "claude-code/haiku",
+        "claude-code/claude-fable-5-1[1m]",
+        "acp-media/flux-pro",
+        "acp-media/whisper-large-v3",
+        "acp-dynamic/custom-coder",
+      ]) {
+        expect(selectableIds, `${excluded} deve continuar excluído`).not.toContain(excluded);
+      }
+
+      // buildSeedCascades mantém semente curada (não injecta modelos dinâmicos não listados)
+      const seedIds = [
+        ...team.cascades!.workerCascade,
+        ...team.cascades!.reserveCascade,
+        ...team.cascades!.reviewerCascade,
+      ].map((e) => e.modelId);
+      expect(seedIds).not.toContain("codex/gpt-6.3-astra");
+      expect(seedIds).not.toContain("acp-antigravity/gemini-4-carbon");
+      expect(seedIds).not.toContain("acp-grok/grok-4.7");
+
+      // team_set_cascade aceita modelos descobertos válidos e rejeita excluídos e review-only em worker
+      const saved = await service.team_set_cascade({
+        list: "workerCascade",
+        entries: [
+          { modelId: "codex/gpt-6.3-astra", enabled: true },
+          { modelId: "acp-antigravity/gemini-4-carbon", enabled: true },
+        ],
+      });
+      expect(saved.cascades.workerCascade).toEqual([
+        { modelId: "codex/gpt-6.3-astra", enabled: true },
+        { modelId: "acp-antigravity/gemini-4-carbon", enabled: true },
+      ]);
+
+      // team_set_override também aceita modelo descoberto válido
+      const promoted = await service.team_set_override({ role: "worker", modelId: "acp-grok/grok-4.7" });
+      expect(promoted.effectivePolicy).toBeDefined();
+      const afterPromote = await service.team_get(null);
+      expect(afterPromote.cascades!.workerCascade[0]).toEqual({ modelId: "acp-grok/grok-4.7", enabled: true });
+
+      // Exclusões continuam rejeitadas em team_set_cascade e team_set_override
+      for (const badId of [
+        "codex/gpt-6-luna",
+        "codex/gpt-6.2-astra",
+        "claude-code/opus",
+        "claude-code/claude-fable-5-1[1m]",
+        "acp-media/whisper-large-v3",
+        "acp-dynamic/custom-coder",
+      ]) {
+        await expect(service.team_set_cascade({
+          list: "workerCascade",
+          entries: [{ modelId: badId, enabled: true }],
+        }), badId).rejects.toThrow();
+        await expect(service.team_set_override({ role: "worker", modelId: badId }), badId).rejects.toThrow();
+      }
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it("permite a primeira promoção via team_set_override de modelo dinâmico elegível a partir da semente com KV vazio", async () => {
+    const dir = mkdtempSync(join(tmpdir(), "har-cascata-seed-override-"));
+    try {
+      const catalogPath = join(dir, "model-catalog.json");
+      writeFileSync(catalogPath, JSON.stringify({
+        version: 1,
+        models: [
+          { id: "claude-code/claude-sonnet-5-5", provider: "claude-code", model: "claude-sonnet-5-5", lab: "anthropic", tiers: ["T2", "T3"], reviewerTiers: ["T1", "T2", "T3"] },
+          { id: "claude-code/claude-opus-5-5", provider: "claude-code", model: "claude-opus-5-5", lab: "anthropic", tiers: ["T2", "T3"], reviewerTiers: ["T3"] },
+          { id: "codex/gpt-6.2-astra", provider: "codex", model: "gpt-6.2-astra", lab: "openai", tiers: [], reviewerTiers: ["T1", "T2", "T3"] },
+          { id: "codex/gpt-6-luna", provider: "codex", model: "gpt-6-luna", lab: "openai", tiers: ["T1"], reviewerTiers: ["T1"], disabled: true },
+        ],
+        rolePolicy: {
+          version: 1,
+          coordenador: { template: "claude-code/claude-opus-5-5", suplentes: [], permitidos: ["claude-code/claude-opus-5-5"], raciocinio: "medium", override: null },
+          integrador: { template: "codex/gpt-6.2-astra", suplentes: [], permitidos: ["codex/gpt-6.2-astra"], raciocinio: "medium", override: null },
+          revisor: { template: null, suplentes: [], permitidos: "@revisoresDoGrau", raciocinio: "@perfil", override: null },
+          peixe: { template: null, suplentes: [], permitidos: "@executoresDoGrau", raciocinio: "@perfil", override: null },
+          triador: { template: "claude-code/claude-sonnet-5-5", suplentes: [], permitidos: ["claude-code/claude-sonnet-5-5"], raciocinio: "medium", prompt: "locais/fluxo/prompts/triador.md", override: null },
+          arbitro: { template: "claude-code/claude-sonnet-5-5", suplentes: [], permitidos: ["claude-code/claude-sonnet-5-5"], raciocinio: "medium", prompt: "locais/fluxo/prompts/arbitro.md", override: null },
+        },
+      }), "utf8");
+      const kv = memoryKv();
+      const service = createHarnessService({
+        store: createHarnessStore(kv),
+        roleCatalogPath: catalogPath,
+        probe: {
+          listPlugins: async () => [],
+          listProviderModels: async () => [
+            { id: "codex/gpt-6.3-astra", provider: "codex", model: "gpt-6.3-astra" },
+            { id: "codex/gpt-6-luna", provider: "codex", model: "gpt-6-luna" },
+            { id: "acp-dynamic/custom-coder", provider: "acp-dynamic", model: "custom-coder" },
+            { id: "claude-code/opus", provider: "claude-code", model: "opus" },
+          ],
+        },
+      });
+
+      const initial = await service.team_get(null);
+      expect(initial.cascadeSource).toBe("seed");
+      expect((initial.cascadeSelectableModels ?? []).map((m) => m.id)).toContain("codex/gpt-6.3-astra");
+
+      // Modelos dinâmicos inelegíveis e modelos estáticos continuam rejeitados em semente sem mutar KV
+      await expect(service.team_set_override({ role: "worker", modelId: "acp-dynamic/custom-coder" })).rejects.toThrow();
+      await expect(service.team_set_override({ role: "worker", modelId: "codex/gpt-6-luna" })).rejects.toThrow();
+      await expect(service.team_set_override({ role: "worker", modelId: "claude-code/opus" })).rejects.toThrow();
+      await expect(service.team_set_override({ role: "worker", modelId: "claude-code/claude-sonnet-5-5" })).rejects.toThrow(/CATALOG_OVERRIDE_READONLY/);
+      await expect(service.team_set_override({ role: "coordinator", modelId: "codex/gpt-6.3-astra" })).rejects.toThrow(/CATALOG_OVERRIDE_READONLY/);
+      expect(await kv.get("harness:team")).toBeUndefined();
+
+      // Primeira promoção directa de modelo dinâmico elegível a partir da semente curada
+      const promoted = await service.team_set_override({ role: "worker", modelId: "codex/gpt-6.3-astra" });
+      expect(promoted.effectivePolicy).toBeDefined();
+      const after = await service.team_get(null);
+      expect(after.cascadeSource).toBe("stored");
+      expect(after.cascades!.workerCascade[0]).toEqual({ modelId: "codex/gpt-6.3-astra", enabled: true });
+      expect(after.cascades!.workerCascade.length).toBeGreaterThan(1);
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it("exclui modelos dinâmicos com lab unknown mesmo quando o roleCatalog está ausente", async () => {
+    const missingCatalogPath = join(tmpdir(), `missing-role-catalog-${Date.now()}-${Math.random().toString(16).slice(2)}.json`);
+    const service = createHarnessService({
+      store: createHarnessStore(memoryKv()),
+      roleCatalogPath: missingCatalogPath,
+      probe: {
+        listPlugins: async () => [],
+        listProviderModels: async () => [
+          { id: "acp-dynamic/custom-coder", provider: "acp-dynamic", model: "custom-coder" },
+          { id: "acp-media/whisper-large-v3", provider: "acp-media", model: "whisper-large-v3" },
+          { id: "codex/gpt-6.3-astra", provider: "codex", model: "gpt-6.3-astra" },
+        ],
+      },
+    });
+
+    const team = await service.team_get(null);
+    expect(team.catalog?.state).toBe("missing");
+    const selectableIds = (team.cascadeSelectableModels ?? []).map((m) => m.id);
+    expect(selectableIds).not.toContain("acp-dynamic/custom-coder");
+    expect(selectableIds).not.toContain("acp-media/whisper-large-v3");
+    expect(selectableIds).toContain("codex/gpt-6.3-astra");
+
+    await expect(service.team_set_cascade({
+      list: "workerCascade",
+      entries: [{ modelId: "acp-dynamic/custom-coder", enabled: true }],
+    })).rejects.toThrow();
+    await expect(service.team_set_cascade({
+      list: "workerCascade",
+      entries: [{ modelId: "acp-media/whisper-large-v3", enabled: true }],
+    })).rejects.toThrow();
+    await expect(service.team_set_override({
+      role: "worker",
+      modelId: "acp-dynamic/custom-coder",
+    })).rejects.toThrow();
+  });
 });

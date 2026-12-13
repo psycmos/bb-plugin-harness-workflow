@@ -1185,7 +1185,7 @@ it("serves live templates and consistent effective policies to CLI and team RPCs
   expect(await service.team_apply_template({ templateId: "quality" })).toMatchObject({
     effectivePolicy: { worker: { id: ids[2] }, reviewer: { id: ids[6] } },
   });
-  await expect(service.team_set_override({ role: "worker", modelId: ids[1] })).rejects.toThrow(/CATALOG_OVERRIDE_READONLY/);
+  await expect(service.team_set_override({ role: "worker", modelId: ids[3] })).rejects.toThrow(/CATALOG_OVERRIDE_READONLY/);
   await expect(service.team_set_override({ role: "worker", modelId: null })).rejects.toThrow(/CATALOG_OVERRIDE_READONLY/);
   const offline = await cliFixture([]).run(["templates"], true);
   expect(offline.exitCode).toBe(0);
@@ -4597,6 +4597,59 @@ it("team_get returns full models (including dynamic) and filtered cascadeSelecta
     expect(selectableIds).not.toContain("codex/gpt-6-luna");
     expect(selectableIds).not.toContain("acp-antigravity/gemini-pro-orchestrator-neon");
     expect(selectableIds).not.toContain("acp-dynamic/custom-coder");
+  });
+});
+
+it("templates --json exports cascadeModels metadata including owner-selected dynamic coding models", async () => {
+  await withTempCatalog(buildRoleCatalogDocument({}, [
+    { id: "codex/gpt-6-luna", provider: "codex", model: "gpt-6-luna", lab: "openai", tiers: ["T1"], reviewerTiers: ["T1"], disabled: true },
+  ]), async (catalogPath) => {
+    const service = rawCreateHarnessService({
+      store: createHarnessStore(memoryKv()),
+      roleCatalogPath: catalogPath,
+      probe: {
+        listPlugins: async () => [],
+        listProviderModels: async () => [
+          { id: "codex/gpt-6.3-astra", provider: "codex", model: "gpt-6.3-astra", label: "GPT 6.3 Astra" },
+          { id: "acp-antigravity/gemini-4-carbon", provider: "acp-antigravity", model: "gemini-4-carbon", label: "Gemini 4 Carbon" },
+          { id: "claude-code/opus", provider: "claude-code", model: "opus" },
+          { id: "claude-code/claude-fable-5-1[1m]", provider: "claude-code", model: "claude-fable-5-1[1m]" },
+        ],
+      },
+    });
+    await service.team_set_cascade({
+      list: "workerCascade",
+      entries: [
+        { modelId: "codex/gpt-6.3-astra", enabled: true },
+        { modelId: "acp-antigravity/gemini-4-carbon", enabled: true },
+      ],
+    });
+    const out = await runHarnessCli(["templates", "--json"], { service });
+    expect(out.exitCode).toBe(0);
+    const parsed = JSON.parse(out.stdout!);
+    expect(Array.isArray(parsed.cascadeModels)).toBe(true);
+    const astra = parsed.cascadeModels.find((m: { id: string }) => m.id === "codex/gpt-6.3-astra");
+    expect(astra).toEqual({
+      id: "codex/gpt-6.3-astra",
+      provider: "codex",
+      model: "gpt-6.3-astra",
+      lab: "openai",
+      label: "GPT 6.3 Astra",
+      tiers: ["T1", "T2", "T3"],
+      reviewerTiers: ["T1", "T2", "T3"],
+      dynamic: true,
+    });
+    const carbon = parsed.cascadeModels.find((m: { id: string }) => m.id === "acp-antigravity/gemini-4-carbon");
+    expect(carbon).toMatchObject({
+      id: "acp-antigravity/gemini-4-carbon",
+      provider: "acp-antigravity",
+      model: "gemini-4-carbon",
+      lab: "google",
+      dynamic: true,
+    });
+    // Deduplicated: no duplicate IDs in cascadeModels
+    const ids = parsed.cascadeModels.map((m: { id: string }) => m.id);
+    expect(new Set(ids).size).toBe(ids.length);
   });
 });
 

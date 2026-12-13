@@ -1,7 +1,7 @@
 import { useState } from "react";
 import { Button } from "../../components/ui/button";
 import { moveEntry, toggleEntry, type CascadeList, type ViewCascadeEntry, type ViewCascades } from "../engine/cascade";
-import { isCodingCatalogModel, isOrchestratorAliasModel } from "../engine/model-catalog";
+import { isCodingCatalogModel, isOrchestratorAliasModel, isUnversionedAliasModel } from "../engine/model-catalog";
 import type { CatalogModel } from "../engine/types";
 import { Badge, Panel, selectClass, type CatalogModelLike } from "./shared";
 import type { Messages } from "../i18n/types";
@@ -26,7 +26,7 @@ export interface CascadeEditorProps {
 // Media/non-coding models (whisper, flux, ...) can never author or review: keep them out of the add lists.
 // Fixtures without eligibility data stay selectable.
 export const isCodingModelLike = (model: CatalogModelLike): boolean => {
-  if (isOrchestratorAliasModel(model.id)) return false;
+  if (isOrchestratorAliasModel(model.id) || isUnversionedAliasModel(model.id)) return false;
   const { tiers, reviewerTiers } = model as Partial<CatalogModel>;
   return tiers === undefined || reviewerTiers === undefined || isCodingCatalogModel(model as unknown as CatalogModel);
 };
@@ -44,8 +44,11 @@ const exportable = (entries: readonly ViewCascadeEntry[]) => entries.map(({ mode
 export function CascadeEditor({ cascades, source, models, selectableModels, labels, busy, onSave, onReset }: CascadeEditorProps) {
   const [chosen, setChosen] = useState<Partial<Record<CascadeList, string>>>({});
   const removeLabel = (labels as { remove?: string }).remove ?? "Remove";
+  const reserveEmptyLabel = labels.reserveEmpty;
+  const allModelsAddedLabel = labels.allModelsAdded;
   const byId = new Map(models.map((model) => [model.id, model]));
   const pool = selectableModels ?? models;
+  const hasActiveReserve = cascades.reserveCascade.some(({ enabled }) => enabled);
 
   return (
     <Panel
@@ -60,11 +63,18 @@ export function CascadeEditor({ cascades, source, models, selectableModels, labe
           const addable = pool.filter((model) => isEligibleForCascadeList(model, list) && !present.has(model.id));
           const picked = chosen[list] ?? "";
           const heading = labels[title];
+          const hasActive = entries.some(({ enabled }) => enabled);
+          const showDestructiveNoActive = !hasActive && (
+            list === "reviewerCascade" || (list === "workerCascade" && !hasActiveReserve)
+          );
+          const showNeutralReserveEmpty = !hasActive && list === "reserveCascade";
           return (
             <section key={list} aria-label={heading} className="flex min-w-0 flex-col gap-2">
               <h4 className="text-sm font-semibold">{heading}</h4>
-              {!entries.some(({ enabled }) => enabled) ? (
+              {showDestructiveNoActive ? (
                 <p role="status" className="text-xs text-destructive">{labels.noActive}</p>
+              ) : showNeutralReserveEmpty ? (
+                <p role="status" className="text-xs text-muted-foreground">{reserveEmptyLabel}</p>
               ) : null}
               <ol className="flex flex-col gap-1.5">
                 {entries.map((entry, index) => {
@@ -92,9 +102,9 @@ export function CascadeEditor({ cascades, source, models, selectableModels, labe
                 })}
               </ol>
               <div className="flex flex-wrap gap-2">
-                <select aria-label={`${labels.addModelSelect}: ${heading}`} className={selectClass} value={picked} disabled={busy}
+                <select aria-label={`${labels.addModelSelect}: ${heading}`} className={selectClass} value={picked} disabled={busy || addable.length === 0}
                   onChange={(event) => setChosen((state) => ({ ...state, [list]: event.target.value }))}>
-                  <option value="">{labels.chooseModel}</option>
+                  <option value="">{addable.length === 0 ? allModelsAddedLabel : labels.chooseModel}</option>
                   {addable.map((model) => <option key={model.id} value={model.id}>{model.label} ({model.provider}) · {model.lab}</option>)}
                 </select>
                 <Button type="button" variant="outline" size="sm" disabled={busy || picked === "" || entries.length >= 24}
