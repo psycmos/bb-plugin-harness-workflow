@@ -1981,26 +1981,35 @@ export function createHarnessService({
     return { ...(team.cascades ? { cascades: team.cascades } : {}), dualReview: team.executionPolicy.dualReview };
   }
 
+  /** Shared role-eligibility check across setCascade and team_set_override. */
+  function createCascadeEligibilityCheck(
+    catalog: readonly CatalogModel[],
+    roleCatalog: RoleCatalogReadResult,
+  ): (list: CascadeList, modelId: string) => string | null {
+    const known = new Map(catalog.map((model) => [model.id, model]));
+    const selectableById = new Map(selectableModelsFor(catalog, roleCatalog).map((model) => [model.id, model]));
+    // Same eligibility used when selecting the route: known, not an orchestrator alias, executable in the role
+    // catalog and with tiers for the list's role.
+    return (list: CascadeList, modelId: string): string | null => {
+      const knownModel = known.get(modelId);
+      if (!knownModel || isOrchestratorAliasModel(modelId) || isOrchestratorAliasModel(knownModel.model)) {
+        return `Unknown model: ${modelId}`;
+      }
+      const eligibleModel = selectableById.get(modelId);
+      if (roleCatalog.ok && !eligibleModel) return `Model is not executable in role catalog: ${modelId}`;
+      const target = eligibleModel ?? knownModel;
+      const eligibleForList = list === "reviewerCascade" ? target.reviewerTiers.length > 0 : target.tiers.length > 0;
+      return eligibleForList ? null : `Model is not eligible for ${list}: ${modelId}`;
+    };
+  }
+
   function setCascade(input: z.infer<typeof rpcContract.team_set_cascade.input>) {
     return mutate(async () => {
       const { catalog, liveCodingModels } = await runtime();
-      const known = new Map(catalog.map((model) => [model.id, model]));
       const team = await store.getTeam();
       const { catalog: roleCatalog } = await readTeamWithCatalog({ inMutation: true });
-      const selectableById = new Map(selectableModelsFor(catalog, roleCatalog).map((model) => [model.id, model]));
-      // Same eligibility used when selecting the route: known, not an orchestrator alias, executable in the role
-      // catalog and with tiers for the list's role. Only ON entries must satisfy it; OFF entries may stay or go.
-      const ineligibleReason = (list: CascadeList, modelId: string): string | null => {
-        const knownModel = known.get(modelId);
-        if (!knownModel || isOrchestratorAliasModel(modelId) || isOrchestratorAliasModel(knownModel.model)) {
-          return `Unknown model: ${modelId}`;
-        }
-        const eligibleModel = selectableById.get(modelId);
-        if (roleCatalog.ok && !eligibleModel) return `Model is not executable in role catalog: ${modelId}`;
-        const target = eligibleModel ?? knownModel;
-        const eligibleForList = list === "reviewerCascade" ? target.reviewerTiers.length > 0 : target.tiers.length > 0;
-        return eligibleForList ? null : `Model is not eligible for ${list}: ${modelId}`;
-      };
+      // Only ON entries (and newly added entries) must satisfy eligibility; already-stored OFF entries may stay or go.
+      const ineligibleReason = createCascadeEligibilityCheck(catalog, roleCatalog);
       if (input.expectedRevision !== undefined && input.expectedRevision !== team.cascadeRevision) {
         throw new Error("Cascade revision changed");
       }
@@ -3324,10 +3333,14 @@ export function createHarnessService({
       const promoteList = role === "worker" ? "workerCascade" : role === "reviewer" ? "reviewerCascade" : null;
       if (promoteList !== null && modelId !== null) {
         const promoted = await mutate(async () => {
+          const initial = await store.getTeam();
+          if (!initial.cascades) return null;
+          const { catalog, liveCodingModels } = await runtime();
+          const { catalog: roleCatalog, unmappedKvOverrides } = await readTeamWithCatalog({ inMutation: true });
           const stored = await store.getTeam();
           if (!stored.cascades) return null;
-          const { catalog, liveCodingModels } = await runtime();
-          if (isOrchestratorAliasModel(modelId) || !catalog.some(({ id }) => id === modelId)) throw new Error(`Unknown model: ${modelId}`);
+          const reason = createCascadeEligibilityCheck(catalog, roleCatalog)(promoteList, modelId);
+          if (reason !== null) throw new Error(reason);
           const { cascades } = stored;
           const next = cascadesSchema.parse({
             ...cascades,
@@ -3336,7 +3349,6 @@ export function createHarnessService({
             ...(promoteList === "workerCascade" ? { reserveCascade: cascades.reserveCascade.filter((entry) => entry.modelId !== modelId) } : {}),
           });
           const saved = await store.setTeam({ ...stored, cascades: next });
-          const { catalog: roleCatalog, unmappedKvOverrides } = await readTeamWithCatalog({ inMutation: true });
           const merged: HarnessTeam = { ...saved, roleOverrides: { ...unmappedKvOverrides, ...(roleCatalog.ok ? roleCatalog.overrides : {}) } };
           return { ...teamState(merged, catalog, liveCodingModels).state, catalog: roleCatalog.status };
         });
