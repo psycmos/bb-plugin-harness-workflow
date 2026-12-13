@@ -683,3 +683,62 @@ describe("prepareDispatch", () => {
     expect(auditUnit.spawnArgs).not.toContain("--permission-mode");
   });
 });
+
+// --- F9-P02 (HAR-424/HAR-426): cascades and dualReview reach assignWave through prepareDispatch ---
+describe("prepareDispatch forwards cascades and dualReview", () => {
+  const now = new Date("2026-06-01T12:00:00.000Z");
+  const t3Manifest = {
+    taskKey: "EX-424",
+    request: "Harden the parser",
+    approvedByOwner: true,
+    units: [{ id: "u1", title: "Parser", tier: "T3" as const, ownedPaths: ["src/parser.ts"], prompt: "Harden parser" }],
+  };
+  const t2Manifest = { ...t3Manifest, units: [{ ...t3Manifest.units[0], tier: "T2" as const }] };
+
+  it("uses 1 T3 reviewer with dualReview false, 2 with true and the legacy 2 when omitted", () => {
+    const reviewersFor = (dualReview?: boolean) => {
+      const prepared = prepareDispatch(t3Manifest, {
+        pluginDir, models: DEFAULT_MODELS, now, ...(dualReview === undefined ? {} : { dualReview }),
+      });
+      expect(prepared.ready).toBe(true);
+      return prepared.ready ? prepared.units[0].reviewers.length : -1;
+    };
+    expect(reviewersFor(false)).toBe(1);
+    expect(reviewersFor(true)).toBe(2);
+    expect(reviewersFor(undefined)).toBe(2);
+  });
+
+  it("only assigns authors and reviewers that are ON in the cascades", () => {
+    const baseline = prepareDispatch(t2Manifest, { pluginDir, models: DEFAULT_MODELS, now });
+    expect(baseline.ready).toBe(true);
+    if (!baseline.ready) return;
+    const usual = baseline.units[0].author.modelId;
+    const usualLab = baseline.units[0].author.lab;
+    const author = DEFAULT_MODELS.find((model) => model.tiers.includes("T2") && model.id !== usual && model.lab !== usualLab)!;
+    const reviewer = DEFAULT_MODELS.find((model) => model.reviewerTiers.includes("T2") && model.lab !== author.lab
+      && model.id !== baseline.units[0].reviewers[0]?.modelId)!;
+    const prepared = prepareDispatch(t2Manifest, {
+      pluginDir, models: DEFAULT_MODELS, now,
+      cascades: {
+        workerCascade: [{ modelId: usual, enabled: false }, { modelId: author.id, enabled: true }],
+        reserveCascade: [],
+        reviewerCascade: [{ modelId: reviewer.id, enabled: true }],
+      },
+    });
+    expect(prepared.ready).toBe(true);
+    if (!prepared.ready) return;
+    expect(prepared.units[0].author.modelId).toBe(author.id);
+    expect(prepared.units[0].reviewers.map(({ modelId }) => modelId)).toEqual([reviewer.id]);
+  });
+
+  it("refuses an empty ON worker cascade instead of falling back to the catalog", () => {
+    expect(() => prepareDispatch(t2Manifest, {
+      pluginDir, models: DEFAULT_MODELS, now,
+      cascades: {
+        workerCascade: [{ modelId: DEFAULT_MODELS[0].id, enabled: false }],
+        reserveCascade: [],
+        reviewerCascade: [{ modelId: DEFAULT_MODELS[0].id, enabled: true }],
+      },
+    })).toThrow(/owner_cascade_empty/);
+  });
+});

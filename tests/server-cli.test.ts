@@ -4,7 +4,7 @@ import { link, mkdir, mkdtemp, readdir, readFile, rm, symlink, writeFile } from 
 import { homedir, tmpdir } from "node:os";
 import { join } from "node:path";
 import { createFakePluginHost } from "@get-bb/plugin-sdk/testing";
-import { afterAll, beforeAll, expect, it, vi } from "vitest";
+import { afterAll, beforeAll, describe, expect, it, vi } from "vitest";
 import plugin, {
   archiveBbThread, cacheGraphStudioReader, createBbRuntimeProbe, createBbTaskRoundStore,
   createHarnessService as rawCreateHarnessService,
@@ -181,7 +181,8 @@ const executionPolicyDefaults = {
   baseMeasureBudgetSeconds: 600, baseLockWaitSeconds: 280, baseQueueMarginSeconds: 5,
   gcMinFreeGb: 100, gcMaxEffects: 20, gcPressureMaxEffects: 100,
   gcGraceMinutes: 20, gcPressureGraceMinutes: 5, gcPeriodicAgeHours: 24,
-  intakeConfidenceMin: 0.6,
+  intakeConfidenceMin: 0.6, intakeAutoLaunch: false,
+  loopDescobertas: false, loopMaxAttempts: 2, loopCooldownMinutes: 360, loopMaxDepth: 3, loopMaxActiveItems: 2,
 };
 
 function setup(
@@ -1496,6 +1497,7 @@ it("assigns and prepares live coding models from distinct labs with only live ov
       listPlugins: async () => [],
       listProviderModels: createBbRuntimeProbe(bb).listProviderModels,
     }, { roleCatalogPath: catalogPath });
+    await service.team_set_execution_policy({ dualReview: true });
     const team = await service.team_get(null);
     expect(team.models.some(({ id }) => id === "codex/gpt-5.4")).toBe(false);
     expect(team.models.some(({ id }) => id === phantomReviewer)).toBe(true);
@@ -4714,5 +4716,98 @@ it("persists H5.4 fields through RPC and CLI and resets them without replacing t
   expect((await run(["templates", "reset"], true)).exitCode).toBe(0);
   expect(await service.team_get(null)).toMatchObject({
     executionPolicy: executionPolicyDefaults, cascadeSource: "stored", cascades: saved.cascades,
+  });
+});
+
+// --- F9-P02: approved role-catalog models, strict cascades and dualReview reach the selector ---
+describe("F9-P02 cascades in the server", () => {
+  const dynamicIds = (cascades: Record<string, Array<{ modelId: string }>>) =>
+    Object.values(cascades).flat().map(({ modelId }) => modelId);
+  const t2Plan = plan.replace("tier: T1", "tier: T2");
+  const t3Plan = plan.replace("tier: T1", "tier: T3");
+  const labProbe = {
+    listPlugins: async () => [],
+    listProviderModels: async () => [mockModel],
+  };
+
+  it("keeps discovered models out of the seed unless the role catalog approves them", async () => {
+    const approvedDoc = buildRoleCatalogDocument({}, [
+      { id: mockModel.id, provider: "sample", model: "new-model", lab: "sample", tiers: ["T1"], reviewerTiers: ["T1"], classificationStatus: "approved" },
+    ]);
+    const pendingDoc = buildRoleCatalogDocument({}, [
+      { id: mockModel.id, provider: "sample", model: "new-model", lab: "sample", tiers: ["T1"], reviewerTiers: ["T1"], classificationStatus: "pending" },
+    ]);
+    await withTempCatalog(pendingDoc, async (catalogPath) => {
+      const { service } = setup(labProbe, { roleCatalogPath: catalogPath, runtimeTtlMs: 0 });
+      expect(dynamicIds((await service.team_get(null)).cascades!)).not.toContain(mockModel.id);
+      expect(dynamicIds((await service.team_reset_cascades(null)).cascades)).not.toContain(mockModel.id);
+    });
+    await withTempCatalog(approvedDoc, async (catalogPath) => {
+      const { service } = setup(labProbe, { roleCatalogPath: catalogPath, runtimeTtlMs: 0 });
+      const view = (await service.team_get(null)).cascades!;
+      expect(dynamicIds(view)).toContain(mockModel.id);
+      expect([...view.workerCascade, ...view.reviewerCascade].find(({ modelId }) => modelId === mockModel.id)).toMatchObject({ enabled: false });
+    });
+  });
+
+  it("plan_assign only uses ON models from the stored cascades", async () => {
+    const { service } = setup(undefined);
+    await service.team_set_cascade({ list: "workerCascade", entries: [
+      { modelId: cascadeModelIds.glm, enabled: true }, { modelId: cascadeModelIds.sonnet, enabled: false },
+    ] });
+    await service.team_set_cascade({ list: "reserveCascade", entries: [] });
+    await service.team_set_cascade({ list: "reviewerCascade", entries: [
+      { modelId: cascadeModelIds.sol, enabled: true }, { modelId: cascadeModelIds.sonnet, enabled: false },
+    ] });
+    const assigned = await service.plan_assign({ content: t2Plan });
+    expect(assigned).toMatchObject({ ok: true, result: { assignments: [{
+      author: { modelId: cascadeModelIds.glm }, reviewers: [{ modelId: cascadeModelIds.sol }],
+    }] } });
+  });
+
+  it("plan_assign refuses an empty ON cascade instead of falling back to the catalog", async () => {
+    const { service } = setup(undefined);
+    await service.team_set_cascade({ list: "workerCascade", entries: [{ modelId: cascadeModelIds.sol, enabled: false }] });
+    await service.team_set_cascade({ list: "reserveCascade", entries: [] });
+    const assigned = await service.plan_assign({ content: t2Plan });
+    expect(assigned).toMatchObject({ ok: false, error: expect.stringContaining("owner_cascade_empty") });
+  });
+
+  it("plan_assign keeps two cross-lab T3 reviewers when dualReview is on", async () => {
+    const { service } = setup(undefined);
+    await service.team_set_execution_policy({ dualReview: true });
+    const dual = await service.plan_assign({ content: t3Plan });
+    expect(dual).toMatchObject({ ok: true, result: { lotReview: { neededReviewers: 2, reviewers: [expect.anything(), expect.anything()] } } });
+  });
+
+  it("plan_assign uses a single T3 reviewer when dualReview is off", async () => {
+    const { service } = setup(undefined);
+    await service.team_set_execution_policy({ dualReview: false });
+    const single = await service.plan_assign({ content: t3Plan });
+    expect(single).toMatchObject({ ok: true, result: { lotReview: { neededReviewers: 1, reviewers: [expect.anything()] } } });
+    expect((single as any).result.lotReview.reviewers).toHaveLength(1);
+  });
+
+  it("dispatch_prepare forwards team dualReview to the T3 selector (false = 1, true = 2 reviewers)", async () => {
+    const units = dispatchManifest.units.map((unit) => ({ ...unit, tier: "T3" as const }));
+    const reviewerCounts = async (dualReview: boolean) => {
+      const { service } = setup(undefined);
+      await service.team_set_execution_policy({ dualReview });
+      const prepared = await service.dispatch_prepare({ manifest: { ...dispatchManifest, units } });
+      expect(prepared.ready).toBe(true);
+      return prepared.ready ? prepared.units.map(({ reviewers }) => reviewers.length) : [];
+    };
+    expect(await reviewerCounts(false)).toEqual(units.map(() => 1));
+    expect(await reviewerCounts(true)).toEqual(units.map(() => 2));
+  });
+
+  it("dispatch_prepare only assigns authors that are ON in the stored cascades", async () => {
+    const { service } = setup(undefined);
+    await service.team_set_cascade({ list: "workerCascade", entries: [{ modelId: cascadeModelIds.glm, enabled: true }] });
+    await service.team_set_cascade({ list: "reserveCascade", entries: [] });
+    await service.team_set_cascade({ list: "reviewerCascade", entries: [{ modelId: cascadeModelIds.sol, enabled: true }] });
+    const prepared = await service.dispatch_prepare({ manifest: dispatchManifest });
+    expect(prepared.ready).toBe(true);
+    if (prepared.ready) for (const unit of prepared.units) expect(unit.author.model).toBe("zai-coding-plan/glm-5.4");
   });
 });
