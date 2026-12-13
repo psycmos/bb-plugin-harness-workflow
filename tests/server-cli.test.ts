@@ -1,6 +1,6 @@
 import { execFile } from "node:child_process";
 import { createHash } from "node:crypto";
-import { link, mkdir, mkdtemp, readdir, readFile, rm, symlink, writeFile } from "node:fs/promises";
+import { link, lstat, mkdir, mkdtemp, readdir, readFile, rename, rm, stat, symlink, writeFile } from "node:fs/promises";
 import { homedir, tmpdir } from "node:os";
 import { join } from "node:path";
 import { createFakePluginHost } from "@get-bb/plugin-sdk/testing";
@@ -9,7 +9,7 @@ import plugin, {
   archiveBbThread, cacheGraphStudioReader, createBbRuntimeProbe, createBbTaskRoundStore,
   createHarnessService as rawCreateHarnessService,
   parseGraphStudioGraphs, readBbGraphStudioGraphs, readBbThreadContext, resolveDefaultRoleCatalogPath,
-  ROUND_MARKER, rpcContract,
+  ROUND_MARKER, rpcContract, writeSafeHarvestFile,
 } from "../server";
 import { runHarnessCli } from "../src/cli";
 import { computeDispatchReceiptHash, DispatchManifestSchema, type PrepareDispatchReady } from "../src/dispatch";
@@ -4254,6 +4254,153 @@ it("confines dispatch_harvest outDir to authorized roots, blocks sensitive paths
       taskKey: "EX-72", replayKey: "evt-unrooted-ok", outDir: standaloneOk, status: "done",
     });
     expect(unrootedWrite.receiptPath).toBe(join(standaloneOk, `${unrootedWrite.receipt.harvestId}.json`));
+  } finally {
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
+it("hardens dispatch_harvest writeHarvestFile against TOCTOU symlink and dev/ino swaps", async () => {
+  const dir = await mkdtemp(join(tmpdir(), "bb-harness-harvest-toctou-"));
+  try {
+    const harvestRoot = join(dir, "harvests");
+    const outside = join(dir, "outside");
+    await Promise.all([
+      mkdir(harvestRoot, { recursive: true }),
+      mkdir(outside, { recursive: true }),
+    ]);
+
+    const service = createHarnessService({
+      store: createHarnessStore(memoryKv()),
+      harvestDir: harvestRoot,
+    });
+
+    // (a) Normal atomic write preserves mode 0600 and valid JSON receipt content.
+    const normalOut = join(harvestRoot, "atomic-ok");
+    const written = await service.dispatch_harvest({
+      taskKey: "EX-89", replayKey: "evt-atomic-0600", outDir: normalOut, status: "done",
+    });
+    expect(written.receiptPath).toBe(join(normalOut, `${written.receipt.harvestId}.json`));
+    const writtenStat = await lstat(written.receiptPath!);
+    expect(writtenStat.isFile()).toBe(true);
+    expect(writtenStat.isSymbolicLink()).toBe(false);
+    expect(writtenStat.mode & 0o777).toBe(0o600);
+    expect(JSON.parse(await readFile(written.receiptPath!, "utf8"))).toEqual(written.receipt);
+
+    // (b) Fail-closed when targetOutDir is a symlink or contains a symlink segment.
+    const dirSymlink = join(harvestRoot, "dir-symlink");
+    await symlink(outside, dirSymlink);
+    await expect(writeSafeHarvestFile(
+      dirSymlink,
+      join(dirSymlink, "hrv-symlink-dir.json"),
+      [harvestRoot],
+      "{\"ok\":true}\n",
+    )).rejects.toThrow(/symlink|symbolic link|ELOOP/i);
+    await expect(writeSafeHarvestFile(
+      join(dirSymlink, "nested"),
+      join(dirSymlink, "nested", "hrv-symlink-seg.json"),
+      [harvestRoot],
+      "{\"ok\":true}\n",
+    )).rejects.toThrow(/symlink|symbolic link|ELOOP/i);
+    expect(await readdir(outside)).toEqual([]);
+
+    // (c) Fail-closed when pre-existing targetPath is a symlink without following or overwriting target.
+    const preTargetDir = join(harvestRoot, "pre-target-symlink");
+    await mkdir(preTargetDir, { recursive: true });
+    const victimFile = join(outside, "victim-pre.json");
+    await writeFile(victimFile, "{\"victim\":true}\n");
+    const preTargetPath = join(preTargetDir, "hrv-pre-target.json");
+    await symlink(victimFile, preTargetPath);
+    await expect(writeSafeHarvestFile(
+      preTargetDir,
+      preTargetPath,
+      [harvestRoot],
+      "{\"overwritten\":true}\n",
+    )).rejects.toThrow(/symlink|symbolic link/i);
+    expect(await readFile(victimFile, "utf8")).toBe("{\"victim\":true}\n");
+    expect((await readdir(preTargetDir)).filter((name) => name.endsWith(".tmp"))).toEqual([]);
+
+    // (d1) Fail-closed when targetOutDir dev/ino diverges before rename (directory swapped in-flight).
+    const swapOutDir = join(harvestRoot, "swap-dir-before-rename");
+    const movedOutDir = join(harvestRoot, "swap-dir-moved");
+    await mkdir(swapOutDir, { recursive: true });
+    const swapTargetPath = join(swapOutDir, "hrv-swap-dir.json");
+    await expect(writeSafeHarvestFile(
+      swapOutDir,
+      swapTargetPath,
+      [harvestRoot],
+      "{\"swap\":true}\n",
+      {
+        async beforeRename() {
+          await rename(swapOutDir, movedOutDir);
+          await mkdir(swapOutDir, { recursive: true });
+        },
+      },
+    )).rejects.toThrow(/directory identity|changed|symlink/i);
+    expect(await readdir(swapOutDir)).toEqual([]);
+
+    // (d2) Fail-closed when targetPath becomes a symlink before rename (without overwriting target).
+    const raceLinkDir = join(harvestRoot, "race-link-before-rename");
+    await mkdir(raceLinkDir, { recursive: true });
+    const raceVictim = join(outside, "victim-race.json");
+    await writeFile(raceVictim, "{\"raceVictim\":true}\n");
+    const raceTargetPath = join(raceLinkDir, "hrv-race-link.json");
+    await expect(writeSafeHarvestFile(
+      raceLinkDir,
+      raceTargetPath,
+      [harvestRoot],
+      "{\"pwned\":true}\n",
+      {
+        async beforeRename() {
+          await symlink(raceVictim, raceTargetPath);
+        },
+      },
+    )).rejects.toThrow(/symlink|symbolic link/i);
+    expect(await readFile(raceVictim, "utf8")).toBe("{\"raceVictim\":true}\n");
+    expect((await readdir(raceLinkDir)).filter((name) => name.endsWith(".tmp"))).toEqual([]);
+
+    // (d3) Fail-closed when targetPath dev/ino diverges after rename (destination replaced post-rename).
+    const postSwapDir = join(harvestRoot, "post-rename-swap");
+    await mkdir(postSwapDir, { recursive: true });
+    const postTargetPath = join(postSwapDir, "hrv-post-swap.json");
+    await expect(writeSafeHarvestFile(
+      postSwapDir,
+      postTargetPath,
+      [harvestRoot],
+      "{\"original\":true}\n",
+      {
+        async afterRename({ targetPath }) {
+          const replacement = join(postSwapDir, "replacement.json");
+          await writeFile(replacement, "{\"replaced\":true}\n");
+          await rename(replacement, targetPath);
+        },
+      },
+    )).rejects.toThrow(/identity diverged|dev\/ino|after rename/i);
+
+    // (d4) Fail-closed when targetPath becomes a symlink after rename.
+    const postLinkDir = join(harvestRoot, "post-rename-symlink");
+    await mkdir(postLinkDir, { recursive: true });
+    const postLinkTarget = join(postLinkDir, "hrv-post-link.json");
+    await expect(writeSafeHarvestFile(
+      postLinkDir,
+      postLinkTarget,
+      [harvestRoot],
+      "{\"original\":true}\n",
+      {
+        async afterRename({ targetPath }) {
+          await rm(targetPath, { force: true });
+          await symlink(raceVictim, targetPath);
+        },
+      },
+    )).rejects.toThrow(/regular file|symlink|after rename/i);
+
+    // Sanity check: direct helper succeeds on clean path and sets mode 0600.
+    const cleanDir = join(harvestRoot, "helper-clean");
+    const cleanTarget = join(cleanDir, "hrv-clean.json");
+    const resultPath = await writeSafeHarvestFile(cleanDir, cleanTarget, [harvestRoot], "{\"clean\":true}\n");
+    expect(resultPath).toBe(cleanTarget);
+    const cleanStat = await stat(cleanTarget);
+    expect(cleanStat.mode & 0o777).toBe(0o600);
+    expect(await readFile(cleanTarget, "utf8")).toBe("{\"clean\":true}\n");
   } finally {
     await rm(dir, { recursive: true, force: true });
   }
