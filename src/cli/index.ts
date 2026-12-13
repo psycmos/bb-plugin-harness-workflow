@@ -486,14 +486,34 @@ export async function runHarnessCli(
         const {
           activeTemplateId, roleOverrides, templates, dualReview, executionPolicy,
           cascadeVersion, cascadeRevision, cascadeSource, cascades, triager,
+          models, cascadeSelectableModels,
         } = await service.team_get(null);
         // "invalid" carries no cascades at all: consumers must not fall back to a seed.
         const exported = cascades === null ? null : Object.fromEntries(Object.entries(cascades).map(([list, entries]) => [
           list, entries.map(({ modelId, enabled }) => ({ modelId, enabled })),
         ]));
+        const modelPool = cascadeSelectableModels ?? models;
+        const poolById = new Map(modelPool.map((m) => [m.id, m]));
+        const seen = new Set<string>();
+        const cascadeModels = cascades === null ? [] : Object.values(cascades).flat().flatMap(({ modelId }) => {
+          if (seen.has(modelId)) return [];
+          seen.add(modelId);
+          const found = poolById.get(modelId);
+          if (!found) return [];
+          return [{
+            id: found.id,
+            provider: found.provider,
+            model: found.model,
+            lab: found.lab,
+            label: found.label,
+            tiers: [...found.tiers],
+            reviewerTiers: [...found.reviewerTiers],
+            dynamic: Boolean(found.dynamic),
+          }];
+        });
         return reply({
           activeTemplateId, roleOverrides, templates, dualReview, executionPolicy,
-          cascadeVersion, cascadeRevision, cascadeSource, cascades: exported, triager,
+          cascadeVersion, cascadeRevision, cascadeSource, cascades: exported, cascadeModels, triager,
         }, [
           `Active template: ${activeTemplateId}`,
           ...templates.map(({ id }) => `  ${id}`),
