@@ -730,7 +730,7 @@ describe("Team & Templates", () => {
       expect((setCalls(backend)[1].input as { entries: Array<{ modelId: string }> }).entries[0].modelId).toBe(a.id);
     });
 
-    it("warns when a list has no enabled model and adds models from the catalog", async () => {
+    it("shows neutral optional note for empty Reserve, warns on Executors only when both Executors and Reserve have no active model, disables full add select, and adds models from the catalog", async () => {
       const backend = createBackend();
       const view = await mount(backend);
       openTab(view, "team");
@@ -739,7 +739,13 @@ describe("Team & Templates", () => {
       const only = seedCascades(templates[0], models, H4_SCHEDULING_DEFAULTS).reserveCascade[0];
       const label = models.find(({ id }) => id === only.modelId)!.label;
       fireEvent.click(reserve.getByRole("switch", { name: `Enable: ${label}` }));
-      await waitFor(() => expect(panel(view, "Reserve").getByText("No active model — tasks are left without a route.")).toBeInTheDocument());
+      await waitFor(() => {
+        const note = panel(view, "Reserve").getByText("No reserve models configured (optional).");
+        expect(note).toBeInTheDocument();
+        expect(note.className).toContain("text-muted-foreground");
+        expect(note.className).not.toContain("text-destructive");
+      });
+      expect(panel(view, "Reserve").queryByText("No active model — tasks are left without a route.")).toBeNull();
 
       const addSelect = panel(view, "Executors").getByRole("combobox", { name: "Model to add: Executors" });
       const present = new Set(seedCascades(templates[0], models, H4_SCHEDULING_DEFAULTS).workerCascade.map((e) => e.modelId));
@@ -749,6 +755,37 @@ describe("Team & Templates", () => {
       await waitFor(() => expect(setCalls(backend).at(-1)?.input).toMatchObject({ list: "workerCascade" }));
       expect((setCalls(backend).at(-1)!.input as { entries: Array<{ modelId: string; enabled: boolean }> }).entries.at(-1))
         .toEqual({ modelId: candidate.id, enabled: true });
+    });
+
+    it("warns in red on Executors only when neither Executors nor Reserve has an active model, and disables add select when all models are already added", async () => {
+      const workerEligible = models.filter(({ tiers }) => tiers.length > 0);
+      const reviewerEligible = models.filter(({ reviewerTiers }) => reviewerTiers.length > 0);
+      const backendWithReserve = createBackend({
+        storedCascades: {
+          workerCascade: [{ modelId: workerEligible[0].id, enabled: false }],
+          reserveCascade: [{ modelId: workerEligible[1].id, enabled: true }],
+          reviewerCascade: reviewerEligible.map(({ id }) => ({ modelId: id, enabled: true })),
+        },
+      });
+      const view1 = await mount(backendWithReserve);
+      openTab(view1, "team");
+      await waitFor(() => panel(view1, "Executors"));
+      // Executors has no active model, but Reserve has one -> no red fatal error on Executors
+      expect(panel(view1, "Executors").queryByText("No active model — tasks are left without a route.")).toBeNull();
+      // Reviewers has all eligible models already added -> select is disabled with allModelsAdded placeholder
+      const revSelect = panel(view1, "Reviewers").getByRole("combobox", { name: "Model to add: Reviewers" });
+      expect(revSelect).toHaveAttribute("disabled");
+      expect(within(revSelect).getByRole("option", { name: "All available models are already in this list" })).toBeInTheDocument();
+
+      // Disable the only Reserve model -> now neither Executors nor Reserve has an active model -> red error on Executors, neutral note on Reserve
+      fireEvent.click(panel(view1, "Reserve").getByRole("switch", { name: `Enable: ${workerEligible[1].label}` }));
+      await waitFor(() => {
+        const err = panel(view1, "Executors").getByText("No active model — tasks are left without a route.");
+        expect(err).toBeInTheDocument();
+        expect(err.className).toContain("text-destructive");
+      });
+      expect(panel(view1, "Reserve").queryByText("No active model — tasks are left without a route.")).toBeNull();
+      expect(panel(view1, "Reserve").getByText("No reserve models configured (optional).")).toBeInTheDocument();
     });
 
     it("hides non-coding media models from the add selects and the role selects", async () => {

@@ -31,7 +31,9 @@ import {
   taskAssignmentSchema, tierSchema, validationResultSchema, waveAssignmentResultSchema,
   type CatalogModel, type Tier,
 } from "./src/engine";
-import { DEFAULT_EXECUTION_POLICY, executionPolicyFields, executionPolicySchema, isOrchestratorAliasModel } from "./src/engine/model-catalog";
+import {
+  DEFAULT_EXECUTION_POLICY, executionPolicyFields, executionPolicySchema, isOrchestratorAliasModel, isUnversionedAliasModel,
+} from "./src/engine/model-catalog";
 import { cascadeEntrySchema, CASCADE_LISTS, cascadesSchema, effectiveCascades, MAX_CASCADE_ENTRIES, seedCascades, type CascadeList, type Cascades } from "./src/engine/cascade";
 import {
   appendAuditEvent, evaluateCommand, GuardAuditEventSchema, GuardConfigSchema, GuardModeSchema,
@@ -1907,17 +1909,26 @@ export function createHarnessService({
   /** Projects roleCatalog approval and per-role tier eligibility onto the catalog models. */
   function selectableModelsFor(catalog: typeof DEFAULT_MODELS, roleCatalog: RoleCatalogReadResult): CatalogModel[] {
     const eligibleCatalog = catalog.filter(
-      (model) => !isOrchestratorAliasModel(model.id) && !isOrchestratorAliasModel(model.model),
+      (model) =>
+        !isOrchestratorAliasModel(model.id)
+        && !isOrchestratorAliasModel(model.model)
+        && !isUnversionedAliasModel(model.model),
     );
     if (!roleCatalog.ok) return eligibleCatalog;
     return eligibleCatalog.flatMap((model) => {
-      if (!roleCatalog.approvedModelIds.has(model.id)) return [];
-      const elig = roleCatalog.modelEligibility.get(model.id);
-      if (!elig) return [];
-      const tiers = !elig.canExecute ? [] : (elig.tiers ?? model.tiers);
-      const reviewerTiers = !elig.canReview ? [] : (elig.reviewerTiers ?? model.reviewerTiers);
-      if (tiers.length === 0 && reviewerTiers.length === 0) return [];
-      return [{ ...model, tiers: [...tiers], reviewerTiers: [...reviewerTiers] }];
+      if (roleCatalog.listedModelIds.has(model.id)) {
+        if (!roleCatalog.approvedModelIds.has(model.id)) return [];
+        const elig = roleCatalog.modelEligibility.get(model.id);
+        if (!elig) return [];
+        const tiers = !elig.canExecute ? [] : (elig.tiers ?? model.tiers);
+        const reviewerTiers = !elig.canReview ? [] : (elig.reviewerTiers ?? model.reviewerTiers);
+        if (tiers.length === 0 && reviewerTiers.length === 0) return [];
+        return [{ ...model, tiers: [...tiers], reviewerTiers: [...reviewerTiers] }];
+      }
+      if (model.dynamic === true && isCodingCatalogModel(model) && model.lab !== "unknown") {
+        return [model];
+      }
+      return [];
     });
   }
 
@@ -1992,7 +2003,12 @@ export function createHarnessService({
     // catalog and with tiers for the list's role.
     return (list: CascadeList, modelId: string): string | null => {
       const knownModel = known.get(modelId);
-      if (!knownModel || isOrchestratorAliasModel(modelId) || isOrchestratorAliasModel(knownModel.model)) {
+      if (
+        !knownModel
+        || isOrchestratorAliasModel(modelId)
+        || isOrchestratorAliasModel(knownModel.model)
+        || isUnversionedAliasModel(knownModel.model)
+      ) {
         return `Unknown model: ${modelId}`;
       }
       const eligibleModel = selectableById.get(modelId);
