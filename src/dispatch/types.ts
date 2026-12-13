@@ -15,6 +15,7 @@ import {
   type ValidationResult,
   type WaveAssignmentResult,
 } from "../engine/types";
+import type { AssignmentCascades } from "../engine/wave-selector";
 
 const safeSkillSlug = /^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$/;
 const unitIdPattern = /^[A-Za-z0-9._-]{1,64}$/;
@@ -207,6 +208,10 @@ export type PrepareDispatchDeps = {
   models?: readonly CatalogModel[];
   poolUsage?: Record<string, number>;
   roleOverrides?: Partial<Record<RoleId, string>>;
+  /** Strict ON/OFF owner cascades forwarded to assignWave; omitted keeps the catalog ranking. */
+  cascades?: AssignmentCascades;
+  /** Owner opt-in for a second T3 reviewer lab, forwarded to assignWave; omitted keeps the legacy count. */
+  dualReview?: boolean;
   pluginDir: string;
   promptDir?: string;
   promptFileContents?: Readonly<Record<string, Buffer | string>>;

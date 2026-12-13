@@ -31,7 +31,7 @@ import {
   taskAssignmentSchema, tierSchema, validationResultSchema, waveAssignmentResultSchema,
 } from "./src/engine";
 import { DEFAULT_EXECUTION_POLICY, executionPolicyFields, executionPolicySchema } from "./src/engine/model-catalog";
-import { cascadeEntrySchema, cascadesSchema, effectiveCascades, MAX_CASCADE_ENTRIES, seedCascades } from "./src/engine/cascade";
+import { cascadeEntrySchema, cascadesSchema, effectiveCascades, MAX_CASCADE_ENTRIES, seedCascades, type Cascades } from "./src/engine/cascade";
 import {
   appendAuditEvent, evaluateCommand, GuardAuditEventSchema, GuardConfigSchema, GuardModeSchema,
   GuardRulePackIdSchema, GuardSeveritySchema, GUARD_RULE_PACKS, summarizeGuardEvents,
@@ -1260,7 +1260,7 @@ type RawCatalogModel = {
   efficiency?: unknown;
 };
 type RoleCatalogReadResult =
-  | { ok: true; status: { state: "ok"; error: null }; overrides: Partial<Record<OverrideRole, string>> }
+  | { ok: true; status: { state: "ok"; error: null }; overrides: Partial<Record<OverrideRole, string>>; approvedModelIds: ReadonlySet<string> }
   | { ok: false; status: RoleCatalogStatus; overrides: Partial<Record<OverrideRole, string>> };
 
 export function resolveDefaultRoleCatalogPath(env: NodeJS.ProcessEnv = process.env): string | null {
@@ -1563,7 +1563,9 @@ async function readAndValidateRoleCatalog(roleCatalogPath: string | null): Promi
       overrides[role as OverrideRole] = ovModel;
     }
   }
-  return { ok: true, status: { state: "ok", error: null }, overrides };
+  const approvedModelIds = new Set(rawModels.flatMap((model) =>
+    typeof model.id === "string" && (model.classificationStatus === undefined || model.classificationStatus === "approved") ? [model.id] : []));
+  return { ok: true, status: { state: "ok", error: null }, overrides, approvedModelIds };
 }
 
 const RUNTIME_TTL_MS = 30_000;
@@ -1865,18 +1867,31 @@ export function createHarnessService({
     return { template, scheduling };
   }
 
+  /** Discovered (dynamic) models only seed a cascade when the role catalog approves them; bundled models always do. */
+  function seedModels(catalog: typeof DEFAULT_MODELS, roleCatalog: RoleCatalogReadResult) {
+    const approved = roleCatalog.ok ? roleCatalog.approvedModelIds : new Set<string>();
+    return catalog.filter((model) => !model.dynamic || approved.has(model.id));
+  }
+
+  /** Strict ON/OFF cascades + dualReview from the team, forwarded to assignWave (plan_assign and dispatch_prepare). */
+  function teamSelectionPolicy(team: HarnessTeam): { cascades?: Cascades; dualReview: boolean } {
+    if (team.cascadesInvalid !== undefined) throw new Error("owner_cascades_invalid: stored cascades are invalid; reset them first");
+    return { ...(team.cascades ? { cascades: team.cascades } : {}), dualReview: team.executionPolicy.dualReview };
+  }
+
   function setCascade(input: z.infer<typeof rpcContract.team_set_cascade.input>) {
     return mutate(async () => {
       const { catalog, liveCodingModels } = await runtime();
       const known = new Set(catalog.map(({ id }) => id));
       for (const { modelId } of input.entries) if (!known.has(modelId)) throw new Error(`Unknown model: ${modelId}`);
       const team = await store.getTeam();
+      const { catalog: roleCatalog } = await readTeamWithCatalog({ inMutation: true });
       if (input.expectedRevision !== undefined && input.expectedRevision !== team.cascadeRevision) {
         throw new Error("Cascade revision changed");
       }
       if (team.cascadesInvalid !== undefined) throw new Error("Stored cascades are invalid; reset them first");
       const { template, scheduling } = cascadeContext(team, catalog, liveCodingModels);
-      const base = team.cascades ?? seedCascades(template, catalog, scheduling);
+      const base = team.cascades ?? seedCascades(template, seedModels(catalog, roleCatalog), scheduling);
       const cascades = cascadesSchema.parse({ ...base, [input.list]: input.entries });
       const saved = await store.setTeam({ ...team, cascades });
       return { cascades: saved.cascades!, cascadeRevision: saved.cascadeRevision, cascadeSource: "stored" as const };
@@ -1889,8 +1904,9 @@ export function createHarnessService({
       const team = await store.getTeam();
       const { cascades: _dropped, cascadesInvalid: _invalid, ...rest } = team;
       const saved = await store.setTeam(rest);
+      const { catalog: roleCatalog } = await readTeamWithCatalog({ inMutation: true });
       const { template, scheduling } = cascadeContext(saved, catalog, liveCodingModels);
-      return { cascades: seedCascades(template, catalog, scheduling), cascadeRevision: saved.cascadeRevision, cascadeSource: "seed" as const };
+      return { cascades: seedCascades(template, seedModels(catalog, roleCatalog), scheduling), cascadeRevision: saved.cascadeRevision, cascadeSource: "seed" as const };
     });
   }
 
@@ -2460,6 +2476,7 @@ export function createHarnessService({
       const prepared = prepareDispatch(effectiveManifest, {
         pluginDir: skillsDir ?? pluginDir, models, poolUsage: capacity.usageMap,
         roleOverrides: availableOverrides(team, models),
+        ...teamSelectionPolicy(team),
         promptFileContents: resolvedPromptContents,
         contextCheck: contextDecision ? () => contextDecision : undefined,
         reworkCheck: (args) => evaluateCombinedReworkBudget({ ...args, units: unitsToAdmit }, reworkCheckContext),
@@ -3098,7 +3115,7 @@ export function createHarnessService({
       const [{ catalog, liveCodingModels }, { team, catalog: roleCatalog }] = await Promise.all([runtime(), readTeamWithCatalog()]);
       const { state, templates } = teamState(team, catalog, liveCodingModels);
       const { template, scheduling } = cascadeContext(team, catalog, liveCodingModels);
-      const effective = effectiveCascades(team, template, catalog, scheduling);
+      const effective = effectiveCascades(team, template, team.cascades ? catalog : seedModels(catalog, roleCatalog), scheduling);
       return {
         ...state,
         cascades: effective.cascades, cascadeVersion: 1 as const, cascadeRevision: effective.revision,
@@ -3228,6 +3245,7 @@ export function createHarnessService({
         if (!roleCatalog.ok) throw catalogUnavailableError(roleCatalog.status);
         const result = assignWave(plan, {
           wave, profile, excludeProviders, models, poolUsage: capacity.usageMap, roleOverrides: availableOverrides(team, models),
+          ...teamSelectionPolicy(team),
         });
         return { ok: true as const, result };
       } catch (error) {
@@ -3424,6 +3442,7 @@ export function createHarnessService({
           const duplicatePrepared = prepareDispatch(request.manifest, {
             pluginDir: request.pluginDir ?? pluginDir, models, poolUsage: capacity.usageMap,
             roleOverrides: availableOverrides(team, models),
+            ...teamSelectionPolicy(team),
             promptFileContents,
             parentThreadId: request.threadId ?? null,
           });

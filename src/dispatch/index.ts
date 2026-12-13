@@ -465,6 +465,8 @@ export function prepareDispatch(
     poolUsage: deps.poolUsage,
     roleOverrides: deps.roleOverrides,
     excludeProviders: manifest.excludeProviders,
+    ...(deps.cascades ? { cascades: deps.cascades } : {}),
+    ...(deps.dualReview !== undefined ? { dualReview: deps.dualReview } : {}),
   });
 
   const assignmentById = new Map(waveAssignment.assignments.map((entry) => [entry.taskId, entry]));
