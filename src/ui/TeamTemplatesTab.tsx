@@ -19,6 +19,7 @@ import {
   useHarness,
   useExecutionPolicyEditor,
   useT,
+  type CatalogModelLike,
   type OverrideRoleId,
 } from "./shared";
 
@@ -26,7 +27,12 @@ const roleCellClass = "block min-w-0 p-0 @3xl:table-cell @3xl:px-4 @3xl:py-2.5 @
 const cardLabelClass = "mb-1 block text-[11px] font-medium uppercase tracking-wide text-muted-foreground @3xl:hidden";
 const numericPolicyFields = ["maxSlots", "batchMinTasks", "batchMaxTasks", "batchMaxWaitMinutes", "maxReworkAttempts"] as const;
 const intakePolicyFields = ["intakeBatchSize", "intakeMaxWaitMinutes"] as const;
-interface CascadeState { cascades: ViewCascades | null; cascadeRevision: number; cascadeSource: "stored" | "seed" | "invalid" }
+interface CascadeState {
+  cascades: ViewCascades | null;
+  cascadeRevision: number;
+  cascadeSource: "stored" | "seed" | "invalid";
+  cascadeSelectableModels?: readonly CatalogModelLike[];
+}
 type CascadeRpc = Pick<typeof rpcContract, "team_set_cascade" | "team_reset_cascades">;
 
 export function TeamTemplatesTab() {
@@ -216,6 +222,7 @@ export function TeamTemplatesTab() {
           cascades={cascadeState.cascades}
           source={cascadeState.cascadeSource === "stored" ? "stored" : "seed"}
           models={team.models}
+          selectableModels={cascadeState.cascadeSelectableModels}
           labels={m.teamAndTemplates.cascade}
           busy={busy !== null}
           onSave={(list, entries) => void saveCascade(list, entries)}
