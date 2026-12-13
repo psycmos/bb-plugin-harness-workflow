@@ -1906,8 +1906,11 @@ export function createHarnessService({
 
   /** Projects roleCatalog approval and per-role tier eligibility onto the catalog models. */
   function selectableModelsFor(catalog: typeof DEFAULT_MODELS, roleCatalog: RoleCatalogReadResult): CatalogModel[] {
-    if (!roleCatalog.ok) return [...catalog];
-    return catalog.flatMap((model) => {
+    const eligibleCatalog = catalog.filter(
+      (model) => !isOrchestratorAliasModel(model.id) && !isOrchestratorAliasModel(model.model),
+    );
+    if (!roleCatalog.ok) return eligibleCatalog;
+    return eligibleCatalog.flatMap((model) => {
       if (!roleCatalog.approvedModelIds.has(model.id)) return [];
       const elig = roleCatalog.modelEligibility.get(model.id);
       if (!elig) return [];
@@ -1929,10 +1932,13 @@ export function createHarnessService({
     roleCatalog: RoleCatalogReadResult,
     team?: Pick<HarnessTeam, "cascades">,
   ): typeof DEFAULT_MODELS {
-    if (!roleCatalog.ok) return models;
-    const projected = new Map(selectableModelsFor(models, roleCatalog).map((model) => [model.id, model]));
+    const nonOrchestrator = models.filter(
+      (model) => !isOrchestratorAliasModel(model.id) && !isOrchestratorAliasModel(model.model),
+    ) as typeof DEFAULT_MODELS;
+    if (!roleCatalog.ok) return nonOrchestrator;
+    const projected = new Map(selectableModelsFor(nonOrchestrator, roleCatalog).map((model) => [model.id, model]));
     const storedCascades = team?.cascades !== undefined;
-    return models.flatMap((model) => {
+    return nonOrchestrator.flatMap((model) => {
       const selectable = projected.get(model.id);
       if (selectable) return [selectable as (typeof DEFAULT_MODELS)[number]];
       return !storedCascades && !roleCatalog.listedModelIds.has(model.id) ? [model] : [];
@@ -1986,7 +1992,9 @@ export function createHarnessService({
       // catalog and with tiers for the list's role. Only ON entries must satisfy it; OFF entries may stay or go.
       const ineligibleReason = (list: CascadeList, modelId: string): string | null => {
         const knownModel = known.get(modelId);
-        if (!knownModel || isOrchestratorAliasModel(modelId)) return `Unknown model: ${modelId}`;
+        if (!knownModel || isOrchestratorAliasModel(modelId) || isOrchestratorAliasModel(knownModel.model)) {
+          return `Unknown model: ${modelId}`;
+        }
         const eligibleModel = selectableById.get(modelId);
         if (roleCatalog.ok && !eligibleModel) return `Model is not executable in role catalog: ${modelId}`;
         const target = eligibleModel ?? knownModel;
@@ -3319,7 +3327,7 @@ export function createHarnessService({
           const stored = await store.getTeam();
           if (!stored.cascades) return null;
           const { catalog, liveCodingModels } = await runtime();
-          if (!catalog.some(({ id }) => id === modelId)) throw new Error(`Unknown model: ${modelId}`);
+          if (isOrchestratorAliasModel(modelId) || !catalog.some(({ id }) => id === modelId)) throw new Error(`Unknown model: ${modelId}`);
           const { cascades } = stored;
           const next = cascadesSchema.parse({
             ...cascades,

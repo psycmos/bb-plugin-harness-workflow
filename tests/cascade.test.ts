@@ -290,7 +290,7 @@ describe("HAR-CASCATA-RESPEITO-TOTAL-PLUGIN: Neon dinâmico, exclusão de orches
     expect(texts).not.toMatch(/reserve executor only|executor apenas em reserva|primary execution|execução primária|orchestrator/i);
   });
 
-  it("exclui aliases *-orchestrator* em mergeDynamicModels e isCodingCatalogModel", () => {
+  it("preserva aliases *-orchestrator* no catálogo completo em mergeDynamicModels mas exclui-os em isCodingCatalogModel", () => {
     const aliases = [
       { provider: "acp-antigravity", model: "gemini-pro-orchestrator-neon", displayName: "Orchestrator (Neon)" },
       { provider: "acp-antigravity", model: "gemini-pro-orchestrator", displayName: "Orchestrator" },
@@ -300,7 +300,8 @@ describe("HAR-CASCATA-RESPEITO-TOTAL-PLUGIN: Neon dinâmico, exclusão de orches
     for (const alias of aliases) {
       const id = `${alias.provider}/${alias.model}`;
       const found = merged.find((m) => m.id === id);
-      expect(found === undefined || !isCodingCatalogModel(found), id).toBe(true);
+      expect(found, id).toBeDefined();
+      expect(isCodingCatalogModel(found!), id).toBe(false);
       expect(isCodingCatalogModel(fake(id, "google", { provider: alias.provider, model: alias.model }))).toBe(false);
     }
   });
@@ -373,11 +374,11 @@ describe("HAR-CASCATA-RESPEITO-TOTAL-PLUGIN: Neon dinâmico, exclusão de orches
       expect(ids).not.toContain("acp-antigravity/gemini-pro-orchestrator-neon");
       expect(ids).not.toContain("acp-antigravity/claude-sonnet-5-5");
       expect(ids).not.toContain("codex/gpt-6-luna");
-      // team.models preserva o catálogo completo (retrocompatível), excluindo apenas aliases *-orchestrator*
+      // team.models preserva o catálogo completo (incluindo aliases descobertos); cascadeSelectableModels exclui-os
       const allIds = team.models.map((m) => m.id);
       expect(allIds).toContain("acp-antigravity/claude-sonnet-5-5");
       expect(allIds).toContain("codex/gpt-6-luna");
-      expect(allIds).not.toContain("acp-antigravity/gemini-pro-orchestrator-neon");
+      expect(allIds).toContain("acp-antigravity/gemini-pro-orchestrator-neon");
 
       await expect(service.team_set_cascade({
         list: "workerCascade",
@@ -400,6 +401,29 @@ describe("HAR-CASCATA-RESPEITO-TOTAL-PLUGIN: Neon dinâmico, exclusão de orches
     } finally {
       rmSync(dir, { recursive: true, force: true });
     }
+  });
+
+  it("preserva aliases *-orchestrator* em team_get.models e exclui-os da cascata mesmo sem roleCatalog", async () => {
+    const service = createHarnessService({
+      store: createHarnessStore(memoryKv()),
+      probe: {
+        listPlugins: async () => [],
+        listProviderModels: async () => [
+          { id: "acp-antigravity/gemini-4-neon", provider: "acp-antigravity", model: "gemini-4-neon" },
+          { id: "acp-antigravity/gemini-pro-orchestrator-neon", provider: "acp-antigravity", model: "gemini-pro-orchestrator-neon" },
+        ],
+      },
+    });
+    const team = await service.team_get(null);
+    expect(team.models.map((m) => m.id)).toContain("acp-antigravity/gemini-pro-orchestrator-neon");
+    expect((team.cascadeSelectableModels ?? []).map((m) => m.id)).not.toContain("acp-antigravity/gemini-pro-orchestrator-neon");
+    for (const list of [team.cascades!.workerCascade, team.cascades!.reserveCascade, team.cascades!.reviewerCascade]) {
+      expect(list.map((e) => e.modelId)).not.toContain("acp-antigravity/gemini-pro-orchestrator-neon");
+    }
+    await expect(service.team_set_cascade({
+      list: "workerCascade",
+      entries: [{ modelId: "acp-antigravity/gemini-pro-orchestrator-neon", enabled: true }],
+    })).rejects.toThrow();
   });
 
   it("rejeita modelos exclusivos de revisão em workerCascade/reserveCascade e modelos sem reviewerTiers em reviewerCascade (cascade-reviewer-only-executor)", async () => {

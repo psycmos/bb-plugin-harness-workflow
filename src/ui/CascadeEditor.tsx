@@ -1,7 +1,7 @@
 import { useState } from "react";
 import { Button } from "../../components/ui/button";
 import { moveEntry, toggleEntry, type CascadeList, type ViewCascadeEntry, type ViewCascades } from "../engine/cascade";
-import { isCodingCatalogModel } from "../engine/model-catalog";
+import { isCodingCatalogModel, isOrchestratorAliasModel } from "../engine/model-catalog";
 import type { CatalogModel } from "../engine/types";
 import { Badge, Panel, selectClass, type CatalogModelLike } from "./shared";
 import type { Messages } from "../i18n/types";
@@ -26,6 +26,7 @@ export interface CascadeEditorProps {
 // Media/non-coding models (whisper, flux, ...) can never author or review: keep them out of the add lists.
 // Fixtures without eligibility data stay selectable.
 export const isCodingModelLike = (model: CatalogModelLike): boolean => {
+  if (isOrchestratorAliasModel(model.id)) return false;
   const { tiers, reviewerTiers } = model as Partial<CatalogModel>;
   return tiers === undefined || reviewerTiers === undefined || isCodingCatalogModel(model as unknown as CatalogModel);
 };

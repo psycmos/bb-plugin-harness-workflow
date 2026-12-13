@@ -4592,7 +4592,7 @@ it("team_get returns full models (including dynamic) and filtered cascadeSelecta
     const selectableIds = (team.cascadeSelectableModels ?? []).map((m) => m.id);
     expect(allIds).toContain("acp-dynamic/custom-coder");
     expect(allIds).toContain("codex/gpt-6-luna");
-    expect(allIds).not.toContain("acp-antigravity/gemini-pro-orchestrator-neon");
+    expect(allIds).toContain("acp-antigravity/gemini-pro-orchestrator-neon");
     expect(selectableIds).toContain("acp-antigravity/gemini-4-neon");
     expect(selectableIds).not.toContain("codex/gpt-6-luna");
     expect(selectableIds).not.toContain("acp-antigravity/gemini-pro-orchestrator-neon");
