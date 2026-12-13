@@ -4705,6 +4705,67 @@ it("promotes worker/reviewer overrides to the top of the stored cascade, and sta
   await expect(service.team_set_override({ role: "worker", modelId: null })).rejects.toThrow("CATALOG_OVERRIDE_READONLY");
 });
 
+it("enforces role eligibility in team_set_override matching setCascade without mutating cascades on rejection", async () => {
+  await withTempCatalog(buildRoleCatalogDocument({}, [
+    { id: "codex/gpt-6-luna", provider: "codex", model: "gpt-6-luna", lab: "openai", tiers: ["T1"], reviewerTiers: ["T1"], disabled: true },
+    { id: "acp-antigravity/gemini-pro-orchestrator-neon", provider: "acp-antigravity", model: "gemini-pro-orchestrator-neon", lab: "google", tiers: ["T2"], reviewerTiers: ["T2"] },
+  ]), async (catalogPath) => {
+    const service = rawCreateHarnessService({
+      store: createHarnessStore(memoryKv()),
+      roleCatalogPath: catalogPath,
+      probe: {
+        listPlugins: async () => [],
+        listProviderModels: async () => [
+          { id: "acp-antigravity/gemini-4-neon", provider: "acp-antigravity", model: "gemini-4-neon" },
+          { id: "acp-antigravity/gemini-pro-orchestrator-neon", provider: "acp-antigravity", model: "gemini-pro-orchestrator-neon" },
+          { id: "codex/gpt-6-luna", provider: "codex", model: "gpt-6-luna" },
+        ],
+      },
+    });
+    await service.team_set_cascade({
+      list: "workerCascade",
+      entries: [{ modelId: cascadeModelIds.sonnet, enabled: true }],
+    });
+    await service.team_set_cascade({
+      list: "reserveCascade",
+      entries: [{ modelId: "acp-antigravity/gemini-4-neon", enabled: true }],
+    });
+    await service.team_set_cascade({
+      list: "reviewerCascade",
+      entries: [{ modelId: cascadeModelIds.sol, enabled: true }],
+    });
+    const before = await service.team_get(null);
+
+    // (a) review-only model (tiers: []) is rejected for worker without mutating workerCascade/reserveCascade
+    await expect(service.team_set_override({ role: "worker", modelId: "codex/gpt-6.2-astra" }))
+      .rejects.toThrow("Model is not eligible for workerCascade");
+    // (b) disabled model in roleCatalog is rejected without mutating cascades
+    await expect(service.team_set_override({ role: "worker", modelId: "codex/gpt-6-luna" }))
+      .rejects.toThrow("Model is not executable in role catalog");
+    // orchestrator alias is rejected without mutating cascades
+    await expect(service.team_set_override({ role: "worker", modelId: "acp-antigravity/gemini-pro-orchestrator-neon" }))
+      .rejects.toThrow("Unknown model");
+
+    const afterRejections = await service.team_get(null);
+    expect(afterRejections.cascadeRevision).toBe(before.cascadeRevision);
+    expect(afterRejections.cascades).toEqual(before.cascades);
+
+    // (c) eligible worker model promotes to top of workerCascade and is removed from reserveCascade
+    await service.team_set_override({ role: "worker", modelId: "acp-antigravity/gemini-4-neon" });
+    const afterWorker = await service.team_get(null);
+    expect(afterWorker.cascades!.workerCascade).toEqual([
+      { modelId: "acp-antigravity/gemini-4-neon", enabled: true },
+      { modelId: cascadeModelIds.sonnet, enabled: true },
+    ]);
+    expect(afterWorker.cascades!.reserveCascade).toEqual([]);
+
+    // (d) review-only model with reviewerTiers stays allowed for reviewerCascade
+    await service.team_set_override({ role: "reviewer", modelId: "codex/gpt-6.2-astra" });
+    const afterReviewer = await service.team_get(null);
+    expect(afterReviewer.cascades!.reviewerCascade[0]).toEqual({ modelId: "codex/gpt-6.2-astra", enabled: true });
+  });
+});
+
 it("keeps an invalid stored cascade invalid through storage, RPC and CLI instead of publishing the seed", async () => {
   const { kv, run, service } = cliFixture([]);
   const dup = { modelId: cascadeModelIds.sol, enabled: true };
