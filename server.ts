@@ -1199,19 +1199,23 @@ async function resolveSafeHarvestOutDir(
   return { outDir: resolvedOutDir, resolvedRoots };
 }
 
-async function assertSafeHarvestFilePath(targetPath: string, resolvedRoots: readonly string[]): Promise<void> {
+async function assertSafeHarvestFilePath(
+  targetPath: string,
+  resolvedRoots: readonly string[],
+  inspectPath: string = targetPath,
+): Promise<void> {
   if (isSensitivePromptPath(targetPath)) {
     throw new Error("Refusing to write a harvest receipt to a sensitive path.");
   }
   let targetStat: Awaited<ReturnType<typeof lstat>>;
   try {
-    targetStat = await lstat(targetPath);
+    targetStat = await lstat(inspectPath);
   } catch (error) {
     if ((error as NodeJS.ErrnoException)?.code === "ENOENT") return;
     throw error;
   }
   if (targetStat.isSymbolicLink()) {
-    const linkTarget = await readlink(targetPath);
+    const linkTarget = await readlink(inspectPath);
     const logicalTarget = resolve(dirname(targetPath), linkTarget);
     if (isSensitivePromptPath(linkTarget) || isSensitivePromptPath(logicalTarget)) {
       throw new Error("Refusing to write a harvest receipt to a sensitive path.");
@@ -1222,13 +1226,256 @@ async function assertSafeHarvestFilePath(targetPath: string, resolvedRoots: read
     throw new Error("Harvest receipt path must be a regular file.");
   }
   if (resolvedRoots.length > 0) {
-    const realTarget = await realpath(targetPath);
+    const realTarget = await realpath(inspectPath);
     if (isSensitivePromptPath(realTarget)) {
       throw new Error("Refusing to write a harvest receipt to a sensitive path.");
     }
     if (!resolvedRoots.some((root) => insidePromptRoot(realTarget, root))) {
       throw new Error("Harvest receipt path must stay inside a server-authorized root.");
     }
+  }
+}
+
+export interface WriteSafeHarvestFileHooks {
+  beforeTempOpen?: (context: { targetOutDir: string; targetPath: string; tmpPath: string }) => Promise<void> | void;
+  beforeRename?: (context: { targetOutDir: string; targetPath: string; tmpPath: string }) => Promise<void> | void;
+  beforeRenameCommit?: (context: { targetOutDir: string; targetPath: string; tmpPath: string }) => Promise<void> | void;
+  afterRename?: (context: { targetOutDir: string; targetPath: string; tmpPath: string }) => Promise<void> | void;
+}
+
+function assertSafeHarvestEntryName(name: string): string {
+  if (!name || name === "." || name === ".." || name.includes("/") || name.includes("\\") || name.includes("\0")) {
+    throw new Error("Harvest receipt path must stay inside its target directory.");
+  }
+  return name;
+}
+
+function assertHarvestAnchoringSupported(): void {
+  // Directory-anchored operations rely on /proc/self/fd/<fd>/<name>; without a kernel-resolved anchor every
+  // later operation would re-resolve a mutable path, so refuse instead of degrading to a path-based write.
+  if (process.platform !== "linux") {
+    throw new Error("Refusing to write a harvest receipt: directory-anchored writes are not supported on this platform.");
+  }
+}
+
+function anchoredHarvestPath(
+  dirHandle: Awaited<ReturnType<typeof open>>,
+  entryName: string,
+): string {
+  assertHarvestAnchoringSupported();
+  return `/proc/self/fd/${dirHandle.fd}/${assertSafeHarvestEntryName(entryName)}`;
+}
+
+async function openConfinedDirectory(targetOutDir: string): Promise<Awaited<ReturnType<typeof open>>> {
+  const symlinkError = () => new Error("Refusing to write a harvest receipt through an unauthorized symbolic link.");
+  const notDirError = () => new Error("Harvest outDir must be a directory.");
+  const openDirFlags = constants.O_RDONLY | constants.O_DIRECTORY | constants.O_NOFOLLOW;
+
+  assertHarvestAnchoringSupported();
+
+  const segments = targetOutDir.split("/").filter(Boolean);
+  let current = await open("/", openDirFlags);
+  try {
+    for (const segment of segments) {
+      const safeSegment = assertSafeHarvestEntryName(segment);
+      const nextAnchored = `/proc/self/fd/${current.fd}/${safeSegment}`;
+      let next: Awaited<ReturnType<typeof open>>;
+      try {
+        next = await open(nextAnchored, openDirFlags);
+      } catch (error) {
+        const code = (error as NodeJS.ErrnoException)?.code;
+        if (code === "ENOENT") {
+          try {
+            await mkdir(nextAnchored);
+          } catch (mkdirError) {
+            if ((mkdirError as NodeJS.ErrnoException)?.code !== "EEXIST") throw mkdirError;
+          }
+          try {
+            next = await open(nextAnchored, openDirFlags);
+          } catch (retryError) {
+            const retryCode = (retryError as NodeJS.ErrnoException)?.code;
+            if (retryCode === "ELOOP") throw symlinkError();
+            if (retryCode === "ENOTDIR") throw notDirError();
+            throw retryError;
+          }
+        } else if (code === "ELOOP") {
+          throw symlinkError();
+        } else if (code === "ENOTDIR") {
+          throw notDirError();
+        } else {
+          throw error;
+        }
+      }
+      await current.close();
+      current = next;
+    }
+    return current;
+  } catch (error) {
+    await current.close().catch(() => undefined);
+    throw error;
+  }
+}
+
+async function assertAnchoredDirectoryIdentity(
+  dirHandle: Awaited<ReturnType<typeof open>>,
+  dirStat: Awaited<ReturnType<typeof stat>>,
+  targetOutDir: string,
+  resolvedHarvestRoots: readonly string[],
+): Promise<void> {
+  assertHarvestAnchoringSupported();
+  const fdPath = await readlink(`/proc/self/fd/${dirHandle.fd}`);
+  if (fdPath !== targetOutDir) {
+    throw new Error("Refusing to rename harvest receipt: target directory identity changed.");
+  }
+  if (isSensitivePromptPath(fdPath)) {
+    throw new Error("Refusing to write a harvest receipt to a sensitive path.");
+  }
+  if (resolvedHarvestRoots.length > 0 && !resolvedHarvestRoots.some((root) => withinOrEqualRoot(fdPath, root))) {
+    throw new Error("Harvest outDir must be inside a server-authorized root.");
+  }
+  const currentDirStat = await lstat(targetOutDir);
+  if (
+    currentDirStat.isSymbolicLink() ||
+    !currentDirStat.isDirectory() ||
+    currentDirStat.dev !== dirStat.dev ||
+    currentDirStat.ino !== dirStat.ino
+  ) {
+    throw new Error("Refusing to rename harvest receipt: target directory identity changed.");
+  }
+}
+
+export async function writeSafeHarvestFile(
+  targetOutDir: string,
+  targetPath: string,
+  resolvedHarvestRoots: readonly string[],
+  content: string,
+  hooks?: WriteSafeHarvestFileHooks,
+): Promise<string> {
+  assertHarvestAnchoringSupported();
+  if (isSensitivePromptPath(targetOutDir) || isSensitivePromptPath(targetPath)) {
+    throw new Error("Refusing to write a harvest receipt to a sensitive path.");
+  }
+  if (resolve(targetOutDir) !== targetOutDir) {
+    throw new Error("Refusing to write a harvest receipt through an unauthorized symbolic link.");
+  }
+  if (dirname(targetPath) !== targetOutDir) {
+    throw new Error("Harvest receipt path must stay inside its target directory.");
+  }
+  const targetName = assertSafeHarvestEntryName(basename(targetPath));
+  if (join(targetOutDir, targetName) !== targetPath) {
+    throw new Error("Harvest receipt path must stay inside its target directory.");
+  }
+  if (resolvedHarvestRoots.length > 0 && !resolvedHarvestRoots.some((root) => withinOrEqualRoot(targetOutDir, root))) {
+    throw new Error("Harvest outDir must be inside a server-authorized root.");
+  }
+  for (const segment of pathPrefixes(targetOutDir)) {
+    let segStat: Awaited<ReturnType<typeof lstat>>;
+    try {
+      segStat = await lstat(segment);
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException)?.code === "ENOENT") break;
+      throw error;
+    }
+    if (segStat.isSymbolicLink()) {
+      throw new Error("Refusing to write a harvest receipt through an unauthorized symbolic link.");
+    }
+  }
+
+  const dirHandle = await openConfinedDirectory(targetOutDir);
+
+  try {
+    const dirStat = await dirHandle.stat();
+    if (!dirStat.isDirectory()) {
+      throw new Error("Harvest outDir must be a directory.");
+    }
+    // Kernel-resolved path of the validated directory fd (not a re-resolution of the mutable path string).
+    const realOutDir = await readlink(`/proc/self/fd/${dirHandle.fd}`);
+    if (isSensitivePromptPath(realOutDir)) {
+      throw new Error("Refusing to write a harvest receipt to a sensitive path.");
+    }
+    if (realOutDir !== targetOutDir) {
+      throw new Error("Refusing to write a harvest receipt through an unauthorized symbolic link.");
+    }
+    if (resolvedHarvestRoots.length > 0 && !resolvedHarvestRoots.some((root) => withinOrEqualRoot(realOutDir, root))) {
+      throw new Error("Harvest outDir must be inside a server-authorized root.");
+    }
+    await assertAnchoredDirectoryIdentity(dirHandle, dirStat, targetOutDir, resolvedHarvestRoots);
+
+    const anchoredTargetPath = anchoredHarvestPath(dirHandle, targetName);
+    await assertSafeHarvestFilePath(targetPath, resolvedHarvestRoots, anchoredTargetPath);
+
+    const tmpName = assertSafeHarvestEntryName(`${targetName}.${randomUUID()}.tmp`);
+    const tmpPath = join(targetOutDir, tmpName);
+    let renamed = false;
+    const anchoredTmpPath = anchoredHarvestPath(dirHandle, tmpName);
+    try {
+      if (hooks?.beforeTempOpen) {
+        await hooks.beforeTempOpen({ targetOutDir, targetPath, tmpPath });
+      }
+
+      let tmpStat: Awaited<ReturnType<typeof stat>>;
+      const tmpHandle = await open(
+        anchoredTmpPath,
+        constants.O_WRONLY | constants.O_CREAT | constants.O_EXCL | constants.O_NOFOLLOW,
+        0o600,
+      );
+      try {
+        tmpStat = await tmpHandle.stat();
+        if (!tmpStat.isFile() || tmpStat.nlink !== 1) {
+          throw new Error("Refusing to write a harvest receipt to an unexpected temporary file.");
+        }
+        await tmpHandle.writeFile(content, "utf8");
+        await tmpHandle.chmod(0o600);
+      } finally {
+        await tmpHandle.close();
+      }
+
+      if (hooks?.beforeRename) {
+        await hooks.beforeRename({ targetOutDir, targetPath, tmpPath });
+      }
+
+      await assertAnchoredDirectoryIdentity(dirHandle, dirStat, targetOutDir, resolvedHarvestRoots);
+      await assertSafeHarvestFilePath(targetPath, resolvedHarvestRoots, anchoredTargetPath);
+
+      if (hooks?.beforeRenameCommit) {
+        await hooks.beforeRenameCommit({ targetOutDir, targetPath, tmpPath });
+      }
+
+      await rename(anchoredTmpPath, anchoredTargetPath);
+      renamed = true;
+
+      if (hooks?.afterRename) {
+        await hooks.afterRename({ targetOutDir, targetPath, tmpPath });
+      }
+
+      await assertAnchoredDirectoryIdentity(dirHandle, dirStat, targetOutDir, resolvedHarvestRoots);
+      const postAnchoredStat = await lstat(anchoredTargetPath);
+      if (postAnchoredStat.isSymbolicLink() || !postAnchoredStat.isFile()) {
+        throw new Error("Refusing to accept harvest receipt: destination is not a regular file after rename.");
+      }
+      if (postAnchoredStat.dev !== tmpStat.dev || postAnchoredStat.ino !== tmpStat.ino) {
+        throw new Error("Refusing to accept harvest receipt: destination file identity diverged after rename.");
+      }
+      const realTargetPath = await realpath(anchoredTargetPath);
+      if (realTargetPath !== join(realOutDir, targetName)) {
+        throw new Error("Refusing to accept harvest receipt: resolved destination path diverged after rename.");
+      }
+      if (isSensitivePromptPath(realTargetPath)) {
+        throw new Error("Refusing to write a harvest receipt to a sensitive path.");
+      }
+      if (resolvedHarvestRoots.length > 0 && !resolvedHarvestRoots.some((root) => insidePromptRoot(realTargetPath, root))) {
+        throw new Error("Harvest receipt path must stay inside a server-authorized root.");
+      }
+    } catch (error) {
+      await unlink(anchoredTmpPath).catch(() => undefined);
+      // A failed post-rename identity check must not leave the receipt published: withdraw the entry through the
+      // validated directory fd (unlink never follows a symlink and cannot remove a directory).
+      if (renamed) await unlink(anchoredTargetPath).catch(() => undefined);
+      throw error;
+    }
+    return targetPath;
+  } finally {
+    await dirHandle.close();
   }
 }
 
@@ -3943,27 +4190,12 @@ export function createHarnessService({
           async function writeHarvestFile(receipt: NativeHarvestReceipt): Promise<string | null> {
             if (!targetPath || !targetOutDir) return null;
             if (isDeepStrictEqual(fromDisk, receipt)) return targetPath;
-            await mkdir(targetOutDir, { recursive: true });
-            const realOutDir = await realpath(targetOutDir);
-            if (isSensitivePromptPath(realOutDir)) {
-              throw new Error("Refusing to write a harvest receipt to a sensitive path.");
-            }
-            if (realOutDir !== targetOutDir) {
-              throw new Error("Refusing to write a harvest receipt through an unauthorized symbolic link.");
-            }
-            if (resolvedHarvestRoots.length > 0 && !resolvedHarvestRoots.some((root) => withinOrEqualRoot(realOutDir, root))) {
-              throw new Error("Harvest outDir must be inside a server-authorized root.");
-            }
-            await assertSafeHarvestFilePath(targetPath, resolvedHarvestRoots);
-            const tmpPath = `${targetPath}.${randomUUID()}.tmp`;
-            try {
-              await writeFile(tmpPath, JSON.stringify(receipt, null, 2) + "\n", { encoding: "utf8", mode: 0o600, flag: "wx" });
-              await rename(tmpPath, targetPath);
-            } catch (error) {
-              await unlink(tmpPath).catch(() => undefined);
-              throw error;
-            }
-            return targetPath;
+            return writeSafeHarvestFile(
+              targetOutDir,
+              targetPath,
+              resolvedHarvestRoots,
+              JSON.stringify(receipt, null, 2) + "\n",
+            );
           }
 
           const existing = await store.getDispatchHarvest(harvestId);
