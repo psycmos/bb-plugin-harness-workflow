@@ -526,7 +526,7 @@ export async function runHarnessCli(
       case "templates set": {
         const field = executionPolicyFields.keyof().parse(args[0]);
         const raw = args[1];
-        const value = field === "dualReview" || field === "dualReviewOnRework"
+        const value = executionPolicyFields.shape[field] instanceof z.ZodBoolean
           ? z.enum(["true", "false"]).parse(raw) === "true"
           : field === "intakeConfidenceMin"
             ? Number(z.string().regex(/^(?:[0-9]+(?:\.[0-9]+)?|\.[0-9]+)$/, `${field} must be a decimal number`).parse(raw))
