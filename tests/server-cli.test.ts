@@ -4337,6 +4337,60 @@ it("hardens dispatch_harvest writeHarvestFile against TOCTOU symlink and dev/ino
       },
     )).rejects.toThrow(/directory identity|changed|symlink/i);
     expect(await readdir(swapOutDir)).toEqual([]);
+    expect(await readdir(movedOutDir)).toEqual([]);
+
+    // (d5) C1: Temp creation must stay anchored to the validated directory fd even if targetOutDir is swapped to a symlink before open().
+    const outsideRace = join(dir, "outside-race");
+    await mkdir(outsideRace, { recursive: true });
+    const raceTempDir = join(harvestRoot, "race-temp-open-swap");
+    const raceTempMoved = join(harvestRoot, "race-temp-open-moved");
+    await mkdir(raceTempDir, { recursive: true });
+    const raceTempTarget = join(raceTempDir, "hrv-race-temp.json");
+    let beforeTempOpenCalled = false;
+    let outsideDuringTempWrite: string[] = ["not-observed"];
+    await expect(writeSafeHarvestFile(
+      raceTempDir,
+      raceTempTarget,
+      [harvestRoot],
+      "{\"anchoredTemp\":true}\n",
+      {
+        async beforeTempOpen() {
+          beforeTempOpenCalled = true;
+          await rename(raceTempDir, raceTempMoved);
+          await symlink(outsideRace, raceTempDir);
+        },
+        async beforeRename() {
+          outsideDuringTempWrite = await readdir(outsideRace);
+        },
+      },
+    )).rejects.toThrow(/directory identity|changed|symlink/i);
+    expect(beforeTempOpenCalled).toBe(true);
+    expect(outsideDuringTempWrite).toEqual([]);
+    expect(await readdir(outsideRace)).toEqual([]);
+    expect(await readdir(raceTempMoved)).toEqual([]);
+
+    // (d6) C1: Rename publication must stay anchored to the validated directory fd even if targetOutDir is swapped right before rename().
+    const raceCommitDir = join(harvestRoot, "race-rename-commit-swap");
+    const raceCommitMoved = join(harvestRoot, "race-rename-commit-moved");
+    await mkdir(raceCommitDir, { recursive: true });
+    const raceCommitTarget = join(raceCommitDir, "hrv-race-commit.json");
+    let beforeRenameCommitCalled = false;
+    await expect(writeSafeHarvestFile(
+      raceCommitDir,
+      raceCommitTarget,
+      [harvestRoot],
+      "{\"anchoredCommit\":true}\n",
+      {
+        async beforeRenameCommit() {
+          beforeRenameCommitCalled = true;
+          await rename(raceCommitDir, raceCommitMoved);
+          await symlink(outsideRace, raceCommitDir);
+        },
+      },
+    )).rejects.toThrow(/directory identity|changed|symlink|diverged|regular file/i);
+    expect(beforeRenameCommitCalled).toBe(true);
+    expect(await readdir(outsideRace)).toEqual([]);
+    expect((await readdir(raceCommitMoved)).filter((name) => name.endsWith(".tmp"))).toEqual([]);
 
     // (d2) Fail-closed when targetPath becomes a symlink before rename (without overwriting target).
     const raceLinkDir = join(harvestRoot, "race-link-before-rename");
