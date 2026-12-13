@@ -4447,6 +4447,79 @@ it("hardens dispatch_harvest writeHarvestFile against TOCTOU symlink and dev/ino
       },
     )).rejects.toThrow(/regular file|symlink|after rename/i);
 
+    // (d7) C1 harvest-write-unanchored-directory: a post-rename identity failure must not leave a receipt published.
+    const postRenameFailures: Array<{ name: string; swap: (ctx: { targetPath: string; dirPath: string }) => Promise<void>; pattern: RegExp }> = [
+      {
+        name: "post-fail-diverged",
+        swap: async ({ targetPath, dirPath }) => {
+          const replacement = join(dirPath, "replacement.json");
+          await writeFile(replacement, "{\"replaced\":true}\n");
+          await rename(replacement, targetPath);
+        },
+        pattern: /identity diverged|after rename/i,
+      },
+      {
+        name: "post-fail-symlink",
+        swap: async ({ targetPath }) => {
+          await rm(targetPath, { force: true });
+          await symlink(raceVictim, targetPath);
+        },
+        pattern: /regular file|symlink|after rename/i,
+      },
+    ];
+    for (const failure of postRenameFailures) {
+      const failDir = join(harvestRoot, failure.name);
+      await mkdir(failDir, { recursive: true });
+      const failTarget = join(failDir, "hrv-post-fail.json");
+      await expect(writeSafeHarvestFile(
+        failDir,
+        failTarget,
+        [harvestRoot],
+        "{\"original\":true}\n",
+        { async afterRename({ targetPath }) { await failure.swap({ targetPath, dirPath: failDir }); } },
+      )).rejects.toThrow(failure.pattern);
+      expect(await readdir(failDir)).toEqual([]);
+    }
+    expect(await readFile(raceVictim, "utf8")).toBe("{\"raceVictim\":true}\n");
+
+    // (d8) Directory swapped to a symlink right after rename: the receipt inside the validated (moved) directory
+    // must be withdrawn, and nothing may appear in the outside directory.
+    const postDirDir = join(harvestRoot, "post-rename-dir-swap");
+    const postDirMoved = join(harvestRoot, "post-rename-dir-moved");
+    await mkdir(postDirDir, { recursive: true });
+    await expect(writeSafeHarvestFile(
+      postDirDir,
+      join(postDirDir, "hrv-post-dir.json"),
+      [harvestRoot],
+      "{\"original\":true}\n",
+      {
+        async afterRename() {
+          await rename(postDirDir, postDirMoved);
+          await symlink(outsideRace, postDirDir);
+        },
+      },
+    )).rejects.toThrow(/directory identity|changed|symlink/i);
+    expect(await readdir(postDirMoved)).toEqual([]);
+    expect(await readdir(outsideRace)).toEqual([]);
+
+    // (d9) Platforms without fd-anchored directory access must refuse to write (fail-closed), creating nothing.
+    const platformDir = join(harvestRoot, "unanchored-platform");
+    const realPlatform = Object.getOwnPropertyDescriptor(process, "platform")!;
+    try {
+      for (const fakePlatform of ["darwin", "win32"]) {
+        Object.defineProperty(process, "platform", { ...realPlatform, value: fakePlatform });
+        await expect(writeSafeHarvestFile(
+          platformDir,
+          join(platformDir, "hrv-platform.json"),
+          [harvestRoot],
+          "{\"ok\":true}\n",
+        )).rejects.toThrow(/anchored|platform/i);
+      }
+    } finally {
+      Object.defineProperty(process, "platform", realPlatform);
+    }
+    await expect(lstat(platformDir)).rejects.toMatchObject({ code: "ENOENT" });
+
     // Sanity check: direct helper succeeds on clean path and sets mode 0600.
     const cleanDir = join(harvestRoot, "helper-clean");
     const cleanTarget = join(cleanDir, "hrv-clean.json");
