@@ -314,6 +314,7 @@ export const rpcContract = defineRpcContract({
       templates: z.array(schedulingTemplateSchema),
       roleGuide: z.array(roleGuideEntrySchema),
       discoveryProjects: z.array(discoveryProjectViewSchema),
+      discoveryProjectsByPrefix: z.record(z.string(), discoveryProjectViewSchema),
     }),
   },
   team_list_discovery_projects: {
@@ -3864,6 +3865,7 @@ export function createHarnessService({
       const { state, templates } = teamState(team, catalog, liveCodingModels);
       const { template, scheduling } = cascadeContext(team, catalog, liveCodingModels);
       const selectableModels = selectableModelsFor(catalog, roleCatalog);
+      const discoveryProjects = (await discoveryList(team)).projects;
       const effective = team.cascadesInvalid !== undefined
         ? { cascades: null, source: "invalid" as const, revision: team.cascadeRevision }
         : team.cascades
@@ -3879,7 +3881,8 @@ export function createHarnessService({
         cascadeSource: effective.source, triager: state.effectivePolicy.triager.id,
         catalog: roleCatalog.status, models: catalog, cascadeSelectableModels: selectableModels,
         templates: templates.map(withSchedulingPolicy), roleGuide: [...DEFAULT_ROLE_GUIDE],
-        discoveryProjects: (await discoveryList(team)).projects,
+        discoveryProjects,
+        discoveryProjectsByPrefix: Object.fromEntries(discoveryProjects.map((project) => [project.prefix, project])),
       };
     },
     async team_list_discovery_projects(input: RpcInput<"team_list_discovery_projects">) {

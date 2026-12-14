@@ -89,7 +89,7 @@ const discoveryProjectFields = z.strictObject({
   prefix: z.string().trim().toUpperCase().regex(/^[A-Z][A-Z0-9]{1,9}$/, "prefix must match ^[A-Z][A-Z0-9]{1,9}$"),
   enabled: z.boolean(),
   bbProjectId: z.string().regex(/^[a-z0-9_-]{3,64}$/, "bbProjectId must match ^[a-z0-9_-]{3,64}$").nullable(),
-  repo: z.string().min(1).nullable(),
+  repo: z.string().trim().min(1, "repo must not be blank").refine((value) => /^(?:\/|[A-Za-z]:[\\/])/.test(value), "repo must be an absolute path").nullable(),
   verifyCmdDefault: z.string().nullable(),
   note: z.string().max(240).optional(),
 });

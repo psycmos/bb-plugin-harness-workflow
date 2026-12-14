@@ -282,7 +282,9 @@ export async function runHarnessCli(
     const group = ["plan", "guard", "skills", "attention", "watchdog", "compliance"].includes(command)
       || (command === "templates" && args.length > 0)
       || (command === "dispatch" && args[0] === "harvest");
-    const verb = group ? `${command} ${args.shift() ?? ""}` : command;
+    const rawVerb = group ? `${command} ${args.shift() ?? ""}` : command;
+    // "templates policy" is the documented alias of "templates set".
+    const verb = rawVerb === "templates policy" ? "templates set" : rawVerb;
     const projectsAction = verb === "templates projects" ? args.shift() : undefined;
     const spec = commands.find(({ name }) => name === verb);
     if (!spec) return fail(`Unknown command: ${verb}. Run bb harness help.`);
@@ -499,7 +501,7 @@ export async function runHarnessCli(
         const {
           activeTemplateId, roleOverrides, templates, dualReview, executionPolicy,
           cascadeVersion, cascadeRevision, cascadeSource, cascades, triager,
-          models, cascadeSelectableModels, discoveryProjects,
+          models, cascadeSelectableModels, discoveryProjects, discoveryProjectsByPrefix,
         } = await service.team_get(null);
         // "invalid" carries no cascades at all: consumers must not fall back to a seed.
         const exported = cascades === null ? null : Object.fromEntries(Object.entries(cascades).map(([list, entries]) => [
@@ -534,7 +536,7 @@ export async function runHarnessCli(
         });
         return reply({
           activeTemplateId, roleOverrides, templates, dualReview, executionPolicy,
-          cascadeVersion, cascadeRevision, cascadeSource, cascades: exported, cascadeModels, triager, discoveryProjects,
+          cascadeVersion, cascadeRevision, cascadeSource, cascades: exported, cascadeModels, triager, discoveryProjects, discoveryProjectsByPrefix,
         }, [
           `Active template: ${activeTemplateId}`,
           ...templates.map(({ id }) => `  ${id}`),

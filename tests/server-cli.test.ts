@@ -5596,6 +5596,40 @@ describe("BBP-118 autofill limit and discovery projects CRUD", () => {
     expect(cli.executionPolicy.autofillMaxDispatchesPerTurn).toBe(3);
   });
 
+  it("rejects relative or blank repo paths for discovery projects in RPC and CLI", async () => {
+    const { service } = setup(undefined, { listDiscoveredProjects: discovered });
+    for (const repo of ["work/qrs", "   ", "./qrs", ""]) {
+      await expect(service.team_upsert_discovery_project({ prefix: "QRS", enabled: true, bbProjectId: "qrs-bb", repo })).rejects.toThrow(/repo/);
+      const cli = await runHarnessCli(["templates", "projects", "set", "QRS", "--enabled", "true", "--bb-project", "qrs-bb", "--repo", repo, "--json"], { service });
+      expect(cli.exitCode, repo).toBe(1);
+    }
+    expect((await service.team_list_discovery_projects(null)).projects.some(({ prefix }) => prefix === "QRS")).toBe(false);
+  });
+
+  it("accepts templates policy as alias of set and enforces 1..6 for autofillMaxDispatchesPerTurn", async () => {
+    const { service } = setup();
+    const ok = await runHarnessCli(["templates", "policy", "autofillMaxDispatchesPerTurn", "5", "--json"], { service });
+    expect(ok.exitCode, ok.stderr).toBe(0);
+    expect((await service.team_get(null)).executionPolicy.autofillMaxDispatchesPerTurn).toBe(5);
+    for (const bad of ["0", "7"]) {
+      expect((await runHarnessCli(["templates", "policy", "autofillMaxDispatchesPerTurn", bad, "--json"], { service })).exitCode).toBe(1);
+    }
+    expect((await service.team_get(null)).executionPolicy.autofillMaxDispatchesPerTurn).toBe(5);
+  });
+
+  it("exports discoveryProjectsByPrefix next to the list in RPC and CLI JSON, for stored and discovered projects", async () => {
+    const { service } = setup(undefined, { listDiscoveredProjects: discovered });
+    await service.team_upsert_discovery_project({ prefix: "KEEP", enabled: true, bbProjectId: "keep-bb", repo: "/work/keep" });
+    const team = await service.team_get(null);
+    const cli = JSON.parse((await runHarnessCli(["templates", "--json"], { service })).stdout!);
+    for (const source of [team, cli]) {
+      expect(source.discoveryProjects.map(({ prefix }: { prefix: string }) => prefix)).toEqual(["ALPHA", "KEEP", "XYZ"]);
+      expect(Object.keys(source.discoveryProjectsByPrefix).sort()).toEqual(["ALPHA", "KEEP", "XYZ"]);
+      expect(source.discoveryProjectsByPrefix.KEEP).toMatchObject({ stored: true, enabled: true, repo: "/work/keep" });
+      expect(source.discoveryProjectsByPrefix.XYZ).toMatchObject({ discovered: true, stored: false, repo: "/work/xyz" });
+    }
+  });
+
   it("fails open with a warning when discovery throws", async () => {
     const { service } = setup(undefined, { listDiscoveredProjects: async () => { throw new Error("bb down"); } });
     const result = await service.team_list_discovery_projects(null);
