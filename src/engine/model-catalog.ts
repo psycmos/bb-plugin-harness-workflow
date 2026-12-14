@@ -113,6 +113,20 @@ const legacyTemplateModels = new Set([
   "acp-opencode/ollama/qwen3-coder",
 ]);
 
+const SUPERSEDED_MODEL_IDS: ReadonlyMap<string, string> = new Map([
+  ["codex/gpt-6.2-astra", "codex/gpt-6.3-astra"],
+]);
+
+/**
+ * Resolves a superseded legacy model ID to its canonical successor only when
+ * the legacy ID is absent from `knownIds` and the successor is present.
+ */
+export function resolveSupersededModelId(modelId: string, knownIds: ReadonlySet<string>): string {
+  if (knownIds.has(modelId)) return modelId;
+  const successor = SUPERSEDED_MODEL_IDS.get(modelId);
+  return successor && knownIds.has(successor) ? successor : modelId;
+}
+
 export function isOrchestratorAliasModel(model: string): boolean {
   return /(?:^|[\W_])orchestrator(?:$|[\W_])/i.test(model);
 }
@@ -180,6 +194,10 @@ function isNonCodingMediaModel(model: string): boolean {
   return /(?:^|[\W_])(?:whisper|flux|tts|image|video|voice|paligemma|speaker-detection|safety-guard|content-safety|bevformer|sparsedrive|streampetr|embedding|rerank|studiovoice|riva-translate[\w.-]*)(?:$|[\W_])/i.test(model);
 }
 
+function isReviewerOnlyAstraModel(model: string): boolean {
+  return /(?:^|[\W_])astra(?:$|[\W_])/i.test(model);
+}
+
 function modelLab(provider: string, model: string): string {
   if (provider === "codex") return "openai";
   if (provider === "claude-code") return "anthropic";
@@ -245,11 +263,14 @@ export function mergeDynamicModels(
     const nonCoding = isNonCodingMediaModel(model);
     const lab = nonCoding ? "unknown" : modelLab(provider, model);
     const modelClass = inferredClass(lab, model);
+    const reviewerOnlyAstra = !nonCoding && lab !== "unknown" && isReviewerOnlyAstraModel(model);
     const eligibility: ModelEligibility = nonCoding
       ? { tiers: [], reviewerTiers: [], qualityScore: 0, quotaBurn: 5 }
       : lab === "unknown"
         ? { tiers: ["T1"], reviewerTiers: [], qualityScore: 5, quotaBurn: 5 }
-        : codingEligibility[modelClass];
+        : reviewerOnlyAstra
+          ? { ...codingEligibility[modelClass], tiers: [], reviewerTiers: ["T1", "T2", "T3"] }
+          : codingEligibility[modelClass];
     merged.set(id, {
       id, provider, model, lab, modelClass, ...eligibility,
       label: (typeof item === "string" ? undefined : (item.label ?? item.displayName)?.trim()) || model,

@@ -1,4 +1,5 @@
 import { z } from "zod";
+import { resolveSupersededModelId } from "./model-catalog";
 import type { CatalogModel, TeamTemplate } from "./types";
 
 export const MAX_CASCADE_ENTRIES = 24;
@@ -88,6 +89,24 @@ export function toggleEntry(list: readonly CascadeEntry[], index: number): Casca
   return list.map((entry, i) => i === index ? { ...entry, enabled: !entry.enabled } : { ...entry });
 }
 
+export function resolveCascadeEntries<T extends { modelId: string; enabled: boolean }>(
+  list: readonly T[],
+  knownIds: ReadonlySet<string>,
+): T[] {
+  const explicitIds = new Set(list.map(({ modelId }) => modelId));
+  const seen = new Set<string>();
+  const resolved: T[] = [];
+  for (const entry of list) {
+    const targetId = resolveSupersededModelId(entry.modelId, knownIds);
+    // When the successor is already explicitly present, it wins (preserving order and enabled flag).
+    if (targetId !== entry.modelId && explicitIds.has(targetId)) continue;
+    if (seen.has(targetId)) continue;
+    seen.add(targetId);
+    resolved.push(targetId === entry.modelId ? { ...entry } : { ...entry, modelId: targetId });
+  }
+  return resolved;
+}
+
 export function effectiveCascades(
   stored: { cascades?: Cascades; cascadesInvalid?: unknown; cascadeRevision: number },
   template: SeedTemplate, models: readonly SeedModel[], scheduling: SeedScheduling,
@@ -98,7 +117,9 @@ export function effectiveCascades(
   const base = stored.cascades ?? seedCascades(template, models, scheduling);
   const known = new Set(models.map(({ id }) => id));
   const annotate = (list: readonly CascadeEntry[]): ViewCascadeEntry[] =>
-    list.map((entry) => known.has(entry.modelId) ? { ...entry } : { ...entry, unknown: true as const });
+    resolveCascadeEntries(list, known).map((entry) =>
+      known.has(entry.modelId) ? { ...entry } : { ...entry, unknown: true as const },
+    );
   return {
     cascades: {
       workerCascade: annotate(base.workerCascade),
