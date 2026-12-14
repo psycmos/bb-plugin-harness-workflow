@@ -310,6 +310,15 @@ export const pt: Messages = {
           alerts: "Acompanhe a capacidade partilhada com as ondas normais.",
         },
       },
+      autofillMaxDispatchesPerTurn: {
+        section: "intakeReview", label: "Despachos do autofill por turno", unit: "despachos",
+        help: {
+          contract: "Máximo de despachos que o autofill da fila lança num único turno.",
+          raise: "Enche a fila mais depressa por turno.",
+          lower: "Distribui o autofill por mais turnos.",
+          alerts: "Acompanhe a ocupação de slots e a folga da Pool.",
+        },
+      },
       intakeBatchSize: {
         section: "intakeReview", label: "Tarefas por janela de entrada", unit: "tarefas",
         help: {

@@ -2,7 +2,7 @@ import { z } from "zod";
 import { AttentionItemSchema, HISTORY_LIMIT, SafeThreadIdSchema, sanitizeAttentionItem, type AttentionItem } from "../attention";
 import { DEFAULT_TEAM_TEMPLATES, localeSchema, roleIdSchema, triageRecordSchema } from "../engine";
 import { cascadesSchema } from "../engine/cascade";
-import { DEFAULT_EXECUTION_POLICY, executionPolicyFields, executionPolicySchema } from "../engine/model-catalog";
+import { DEFAULT_EXECUTION_POLICY, discoveryProjectSchema, executionPolicyFields, executionPolicySchema, type DiscoveryProjectsConfig } from "../engine/model-catalog";
 import {
   DEFAULT_GUARD_CONFIG, GuardAuditEventSchema, GuardConfigSchema,
   GuardRulePackIdSchema, sanitizeCommandPreview,
@@ -46,7 +46,18 @@ const persistedTeamSchema = teamSelectionSchema.extend({
   // Raw stored value that failed validation; written back untouched so other saves never launder it.
   cascadesInvalid: z.unknown().optional(),
   cascadeRevision: z.int().min(0).default(0),
+  discoveryProjects: z.record(z.string(), discoveryProjectSchema).optional(),
 });
+
+/** Keeps only valid stored entries keyed by their own prefix; anything else is dropped (fail-closed). */
+function hydrateDiscoveryProjects(raw: unknown): DiscoveryProjectsConfig {
+  const result: DiscoveryProjectsConfig = {};
+  for (const value of Object.values(z.record(z.string(), z.unknown()).safeParse(raw).data ?? {})) {
+    const parsed = discoveryProjectSchema.safeParse(value);
+    if (parsed.success) result[parsed.data.prefix] = parsed.data;
+  }
+  return result;
+}
 
 function hydrateExecutionPolicy(raw: unknown, legacyDualReview: boolean | undefined, storedTeam: boolean) {
   const values = z.record(z.string(), z.unknown()).safeParse(raw).data ?? {};
@@ -85,9 +96,10 @@ export const teamSchema = teamSelectionSchema.extend({
   dualReview: z.boolean().optional().catch(undefined),
   executionPolicy: z.unknown().optional(),
   cascades: z.unknown().optional(),
+  discoveryProjects: z.unknown().optional(),
   cascadeRevision: z.int().min(0).catch(0).default(0),
 }).optional().catch(undefined).transform((stored) => {
-  const { dualReview, executionPolicy, cascades, cascadeRevision, ...team } = stored ?? {
+  const { dualReview, executionPolicy, cascades, cascadeRevision, discoveryProjects, ...team } = stored ?? {
     activeTemplateId: "balanced", roleOverrides: {}, cascadeRevision: 0,
     dualReview: undefined, executionPolicy: undefined, cascades: undefined,
   };
@@ -96,6 +108,7 @@ export const teamSchema = teamSelectionSchema.extend({
     executionPolicy: hydrateExecutionPolicy(executionPolicy, dualReview, stored !== undefined),
     ...cascadesState(cascades),
     cascadeRevision,
+    discoveryProjects: hydrateDiscoveryProjects(discoveryProjects),
   };
 });
 
@@ -397,9 +410,10 @@ export function createHarnessStore(kv: KvLike, onChanged?: (topic: string) => vo
       const current = teamSchema.parse(await kv.get("harness:team"));
       const { cascadesInvalid, ...parsed } = persistedTeamSchema.parse({ ...team, cascadeRevision: current.cascadeRevision + 1 });
       if (!parsed.cascades) delete parsed.cascades;
+      if (!parsed.discoveryProjects || Object.keys(parsed.discoveryProjects).length === 0) delete parsed.discoveryProjects;
       const stored = cascadesInvalid !== undefined && !parsed.cascades ? { ...parsed, cascades: cascadesInvalid } : parsed;
       await write("harness:team", "team", stored as never);
-      return { ...parsed, ...(cascadesInvalid !== undefined && !parsed.cascades ? { cascadesInvalid } : {}) } as HarnessTeam;
+      return { ...parsed, discoveryProjects: parsed.discoveryProjects ?? {}, ...(cascadesInvalid !== undefined && !parsed.cascades ? { cascadesInvalid } : {}) } as HarnessTeam;
     },
     async getGuardConfig() {
       return guardConfigSchema.parse(await kv.get("harness:guard:config"));

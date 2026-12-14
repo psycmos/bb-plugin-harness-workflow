@@ -174,6 +174,25 @@ export interface TeamResult {
   catalog?: CatalogStatus;
   pendingCatalogOverrides?: PendingCatalogOverride[];
 }
+export interface DiscoveryProjectView {
+  prefix: string;
+  name: string | null;
+  discovered: boolean;
+  stored: boolean;
+  enabled: boolean;
+  bbProjectId: string | null;
+  repo: string | null;
+  verifyCmdDefault: string | null;
+  note?: string;
+}
+export interface DiscoveryProjectInput {
+  prefix: string;
+  enabled?: boolean;
+  bbProjectId?: string | null;
+  repo?: string | null;
+  verifyCmdDefault?: string | null;
+  note?: string;
+}
 export interface TriageResult {
   record: TriageRecord;
   telemetry: TriageTelemetrySummary;
@@ -221,6 +240,10 @@ export type HarnessRpcContract = {
   readonly set_locale: Method<{ locale: Locale }, { locale: Locale }>;
   readonly team_set_execution_policy: Method<Partial<ExecutionPolicy> | { reset: true }, { executionPolicy: ExecutionPolicy }>;
   readonly team_get: Method<null, TeamResult>;
+  readonly team_list_discovery_projects: Method<{ refresh?: boolean } | null, { projects: DiscoveryProjectView[]; warnings: string[] }>;
+  readonly team_upsert_discovery_project: Method<DiscoveryProjectInput, { project: DiscoveryProjectView; projects: DiscoveryProjectView[] }>;
+  readonly team_delete_discovery_project: Method<{ prefix: string }, { deleted: boolean; projects: DiscoveryProjectView[] }>;
+  readonly team_reset_discovery_projects: Method<null, { projects: DiscoveryProjectView[] }>;
   readonly team_apply_template: Method<
     { templateId: string; clearOverrides?: boolean },
     Pick<TeamResult, "activeTemplateId" | "roleOverrides" | "effectivePolicy" | "catalog" | "pendingCatalogOverrides">
@@ -517,6 +540,45 @@ export function useExecutionPolicyEditor() {
     },
     save: () => writeExecutionPolicy(policyPatch),
     reset: () => writeExecutionPolicy({ reset: true }),
+  };
+}
+
+/** CRUD state for the discovery-loop projects shown in Parameters; every write replaces the list with the server's answer. */
+export function useDiscoveryProjects() {
+  const { rpc } = useHarness();
+  const [projects, setProjects] = useState<DiscoveryProjectView[] | null>(null);
+  const [warnings, setWarnings] = useState<string[]>([]);
+  const [error, setError] = useState<string | null>(null);
+  const [busy, setBusy] = useState(false);
+
+  const run = useCallback(async (action: () => Promise<DiscoveryProjectView[]>) => {
+    setBusy(true);
+    try {
+      setProjects(await action());
+      setError(null);
+      return true;
+    } catch (cause) {
+      setError(errorMessage(cause));
+      return false;
+    } finally {
+      setBusy(false);
+    }
+  }, []);
+
+  const refresh = useCallback((force: boolean) => run(async () => {
+    const result = await rpc.call("team_list_discovery_projects", force ? { refresh: true } : null);
+    setWarnings(result.warnings);
+    return result.projects;
+  }), [rpc, run]);
+
+  useEffect(() => { void refresh(false); }, [refresh]);
+
+  return {
+    projects, warnings, error, busy,
+    refresh: () => refresh(true),
+    upsert: (input: DiscoveryProjectInput) => run(async () => (await rpc.call("team_upsert_discovery_project", input)).projects),
+    remove: (prefix: string) => run(async () => (await rpc.call("team_delete_discovery_project", { prefix })).projects),
+    reset: () => run(async () => (await rpc.call("team_reset_discovery_projects", null)).projects),
   };
 }
 
