@@ -9,7 +9,8 @@ export const profileIdSchema = z.enum(["balanced", "economy", "quality"]);
 export const roleIdSchema = z.enum([
   "firstMate", "coordinator", "integrator", "reviewer", "worker", "triager", "arbiter",
 ]);
-export const reasoningLevelSchema = z.enum(["low", "medium", "high", "xhigh"]);
+export const reasoningLevelSchema = z.string().trim().min(1).max(40).regex(/^[a-z0-9][a-z0-9._-]*$/i);
+export const serviceTierSchema = z.enum(["default", "fast"]);
 export const modelClassSchema = z.enum(["fast", "balanced", "frontier"]);
 export const localizedTextSchema = z.strictObject({ en: nonBlank, pt: nonBlank });
 
@@ -28,6 +29,9 @@ export const catalogModelSchema = z.strictObject({
   whenToUse: localizedTextSchema,
   whenNotToUse: localizedTextSchema,
   dynamic: z.boolean().optional(),
+  supportedReasoningEfforts: z.array(nonBlank).optional(),
+  defaultReasoningEffort: nonBlank.optional(),
+  supportedServiceTiers: z.array(nonBlank).optional(),
 });
 
 export const roleGuideEntrySchema = z.strictObject({
@@ -90,6 +94,7 @@ const reviewIdentitySchema = z.strictObject({
   modelId: nonBlank,
   lab: nonBlank,
   reasoning: reasoningLevelSchema,
+  serviceTier: serviceTierSchema.nullable().optional(),
 });
 
 const assignedReviewerSchema = reviewIdentitySchema.extend({ provider: nonBlank, model: nonBlank });
@@ -149,6 +154,7 @@ export type Tier = z.infer<typeof tierSchema>;
 export type ProfileId = z.infer<typeof profileIdSchema>;
 export type RoleId = z.infer<typeof roleIdSchema>;
 export type ReasoningLevel = z.infer<typeof reasoningLevelSchema>;
+export type ServiceTier = z.infer<typeof serviceTierSchema>;
 export type LocalizedText = z.infer<typeof localizedTextSchema>;
 export type ModelClass = z.infer<typeof modelClassSchema>;
 export type CatalogModel = z.infer<typeof catalogModelSchema>;

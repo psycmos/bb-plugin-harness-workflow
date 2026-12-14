@@ -333,3 +333,47 @@ it("provides complete localized H5.4 parameter help and security invariants", ()
     expect(copy.pendingBlindReviewsHelp).toBeTruthy();
   }
 });
+
+describe("dynamic provider model capabilities discovery", () => {
+  it("preserves supportedReasoningEfforts, defaultReasoningEffort and supportedServiceTiers from objects or strings", async () => {
+    const result = await probeOptionalIntegrations({
+      listPlugins: async () => [],
+      listProviderModels: async () => [
+        {
+          id: "codex/gpt-6.2-sol",
+          provider: "codex",
+          model: "gpt-6.2-sol",
+          label: "GPT-6.2 Sol",
+          supportedReasoningEfforts: [{ reasoningEffort: "low" }, { reasoningEffort: "medium" }, { reasoningEffort: "max" }] as any,
+          defaultReasoningEffort: "medium",
+          supportedServiceTiers: [{ id: "fast", label: "Fast" }] as any,
+        },
+        {
+          id: "claude-code/claude-sonnet-5-5",
+          provider: "claude-code",
+          model: "claude-sonnet-5-5",
+          supportedReasoningEfforts: ["low", "medium", "high"],
+          supportedServiceTiers: [],
+        } as any,
+      ],
+    });
+    expect(result.models).toEqual([
+      {
+        id: "codex/gpt-6.2-sol",
+        provider: "codex",
+        model: "gpt-6.2-sol",
+        label: "GPT-6.2 Sol",
+        supportedReasoningEfforts: ["low", "medium", "max"],
+        defaultReasoningEffort: "medium",
+        supportedServiceTiers: ["fast"],
+      },
+      {
+        id: "claude-code/claude-sonnet-5-5",
+        provider: "claude-code",
+        model: "claude-sonnet-5-5",
+        supportedReasoningEfforts: ["low", "medium", "high"],
+        supportedServiceTiers: [],
+      },
+    ]);
+  });
+});

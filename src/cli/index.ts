@@ -55,7 +55,7 @@ const commands = [
   { name: "templates", summary: "List team templates and overrides", usage: "bb harness templates [--json]" },
   { name: "templates dual-review", summary: "Enable or disable dual T3 review", usage: "bb harness templates dual-review <on|off> [--json]" },
   { name: "templates set", summary: "Set an execution policy field", usage: "bb harness templates set <field> <true|false|number> [--json]" },
-  { name: "templates cascade", summary: "Set a model cascade list, or reset to the seed", usage: "bb harness templates cascade <worker|reserve|reviewer> --set \"<id>[:off],<id>...\" [--json] | bb harness templates cascade reset [--json]" },
+  { name: "templates cascade", summary: "Set a model cascade list, or reset to the seed", usage: "bb harness templates cascade <worker|reserve|reviewer> --set \"<id>[:off|:on][:effort=<v>][:tier=<v>],...\" [--json] | bb harness templates cascade reset [--json]" },
   { name: "templates reset", summary: "Restore the execution policy defaults", usage: "bb harness templates reset [--json]" },
   { name: "guard status", summary: "Show guard mode, packs and audit totals", usage: "bb harness guard status [--json]" },
   { name: "guard mode", summary: "Set guard mode", usage: "bb harness guard mode <advisory|enforce> [--confirm] [--json]" },
@@ -490,7 +490,12 @@ export async function runHarnessCli(
         } = await service.team_get(null);
         // "invalid" carries no cascades at all: consumers must not fall back to a seed.
         const exported = cascades === null ? null : Object.fromEntries(Object.entries(cascades).map(([list, entries]) => [
-          list, entries.map(({ modelId, enabled }) => ({ modelId, enabled })),
+          list, entries.map(({ modelId, enabled, reasoningEffort, serviceTier }) => ({
+            modelId,
+            enabled,
+            ...(reasoningEffort !== undefined ? { reasoningEffort } : {}),
+            ...(serviceTier !== undefined ? { serviceTier } : {}),
+          })),
         ]));
         const modelPool = cascadeSelectableModels ?? models;
         const poolById = new Map(modelPool.map((m) => [m.id, m]));
@@ -509,6 +514,9 @@ export async function runHarnessCli(
             tiers: [...found.tiers],
             reviewerTiers: [...found.reviewerTiers],
             dynamic: Boolean(found.dynamic),
+            ...(found.supportedReasoningEfforts !== undefined ? { supportedReasoningEfforts: [...found.supportedReasoningEfforts] } : {}),
+            ...(found.defaultReasoningEffort !== undefined ? { defaultReasoningEffort: found.defaultReasoningEffort } : {}),
+            ...(found.supportedServiceTiers !== undefined ? { supportedServiceTiers: [...found.supportedServiceTiers] } : {}),
           }];
         });
         return reply({
@@ -532,11 +540,39 @@ export async function runHarnessCli(
         ];
         if (values.set === undefined) return fail(`Usage: ${spec.usage}`);
         const entries = values.set.split(",").map((item) => item.trim()).filter(Boolean).map((item) => {
-          const off = item.endsWith(":off");
-          return { modelId: off || item.endsWith(":on") ? item.replace(/:(?:off|on)$/, "") : item, enabled: !off };
+          let rest = item;
+          let enabled = true;
+          let reasoningEffort: string | undefined;
+          let serviceTier: "default" | "fast" | "auto" | undefined;
+          // Parse optional trailing modifiers right-to-left while keeping colons inside model tags (e.g. ollama/qwen3:32b).
+          while (true) {
+            const match = /:(off|on|effort=([^:,]+)|(?:tier|speed)=([^:,]+))$/i.exec(rest);
+            if (!match) break;
+            const token = match[1].toLowerCase();
+            if (token === "off") enabled = false;
+            else if (token === "on") enabled = true;
+            else if (match[2] !== undefined) reasoningEffort = match[2].trim();
+            else if (match[3] !== undefined) {
+              serviceTier = z.enum(["default", "fast", "auto"]).parse(match[3].trim().toLowerCase());
+            }
+            rest = rest.slice(0, match.index);
+          }
+          return {
+            modelId: rest,
+            enabled,
+            ...(reasoningEffort !== undefined ? { reasoningEffort } : {}),
+            ...(serviceTier !== undefined ? { serviceTier } : {}),
+          };
         });
         const result = await service.team_set_cascade({ list, entries });
-        return reply(result, `${list}: ${result.cascades[list].map(({ modelId, enabled }) => `${modelId}${enabled ? "" : ":off"}`).join(", ") || "empty"}`);
+        const formatEntry = ({ modelId, enabled, reasoningEffort, serviceTier }: (typeof result.cascades)[typeof list][number]) => {
+          const parts = [modelId];
+          if (!enabled) parts.push("off");
+          if (reasoningEffort) parts.push(`effort=${reasoningEffort}`);
+          if (serviceTier) parts.push(`tier=${serviceTier}`);
+          return parts.join(":");
+        };
+        return reply(result, `${list}: ${result.cascades[list].map(formatEntry).join(", ") || "empty"}`);
       }
       case "templates dual-review": {
         const setting = z.enum(["on", "off"]).parse(args[0]);

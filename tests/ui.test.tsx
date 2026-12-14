@@ -916,6 +916,68 @@ describe("Team & Templates", () => {
       expect(reviewerOptions.some((t) => /Local agent/.test(t))).toBe(false);
     });
 
+    it("renders effort filtered by supportedReasoningEfforts (+ auto, default medium) and hides speed when supportedServiceTiers is empty", async () => {
+      const fastSol = {
+        ...models.find((m) => m.id === "codex/gpt-6.2-sol")!,
+        supportedReasoningEfforts: ["low", "medium", "max"],
+        defaultReasoningEffort: "medium",
+        supportedServiceTiers: ["fast"],
+      };
+      const noTierSonnet = {
+        ...models.find((m) => m.id === "claude-code/claude-sonnet-5-5")!,
+        supportedReasoningEfforts: ["low", "medium", "high"],
+        defaultReasoningEffort: "medium",
+        supportedServiceTiers: [] as string[],
+      };
+      const backend = createBackend({
+        storedCascades: {
+          workerCascade: [
+            { modelId: fastSol.id, enabled: true },
+            { modelId: noTierSonnet.id, enabled: true },
+          ],
+          reserveCascade: [],
+          reviewerCascade: [{ modelId: noTierSonnet.id, enabled: true }],
+        },
+      });
+      const defaultTeamGet = backend.rpc.team_get.getMockImplementation()!;
+      backend.rpc.team_get.mockImplementation(() => ({
+        ...defaultTeamGet(),
+        models: [fastSol, noTierSonnet],
+        cascadeSelectableModels: [fastSol, noTierSonnet],
+      }));
+      const view = await mount(backend);
+      openTab(view, "team");
+      const executors = await waitFor(() => panel(view, "Executors"));
+
+      // Sol: effort options = ["low", "medium", "max", "auto"], default = "medium"
+      const solEffort = executors.getByRole<HTMLSelectElement>("combobox", { name: `Effort: ${fastSol.label}` });
+      expect(within(solEffort).queryAllByRole<HTMLOptionElement>("option").map((o) => o.value)).toEqual(["low", "medium", "max", "auto"]);
+      expect(solEffort.value).toBe("medium");
+
+      // Sol: speed dropdown visible with default "fast"
+      const solSpeed = executors.getByRole<HTMLSelectElement>("combobox", { name: `Speed: ${fastSol.label}` });
+      expect(within(solSpeed).queryAllByRole<HTMLOptionElement>("option").map((o) => o.value)).toEqual(["fast", "default", "auto"]);
+      expect(solSpeed.value).toBe("fast");
+
+      // Sonnet: effort options = ["low", "medium", "high", "auto"], speed dropdown hidden because supportedServiceTiers is []
+      const sonnetEffort = executors.getByRole<HTMLSelectElement>("combobox", { name: `Effort: ${noTierSonnet.label}` });
+      expect(within(sonnetEffort).queryAllByRole<HTMLOptionElement>("option").map((o) => o.value)).toEqual(["low", "medium", "high", "auto"]);
+      expect(executors.queryByRole("combobox", { name: `Speed: ${noTierSonnet.label}` })).toBeNull();
+
+      // Changing effort and speed saves per-position overrides in team_set_cascade
+      fireEvent.change(solEffort, { target: { value: "max" } });
+      await waitFor(() => expect(setCalls(backend)).toHaveLength(1));
+      expect((setCalls(backend)[0].input as { entries: Array<Record<string, unknown>> }).entries[0]).toEqual({
+        modelId: fastSol.id, enabled: true, reasoningEffort: "max",
+      });
+
+      fireEvent.change(panel(view, "Executors").getByRole("combobox", { name: `Speed: ${fastSol.label}` }), { target: { value: "default" } });
+      await waitFor(() => expect(setCalls(backend)).toHaveLength(2));
+      expect((setCalls(backend)[1].input as { entries: Array<Record<string, unknown>> }).entries[0]).toEqual({
+        modelId: fastSol.id, enabled: true, reasoningEffort: "max", serviceTier: "default",
+      });
+    });
+
     it("usa cascadeSelectableModels para o dropdown mantendo team.models para labels de entradas gravadas", async () => {
       const selectableOnly = models.filter((m) => m.id === "acp-antigravity/gemini-4-neon");
       const backend = createBackend({

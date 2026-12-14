@@ -147,7 +147,39 @@ export type DiscoveredModel = string | ({
   model: string;
   label?: string;
   displayName?: string;
+  supportedReasoningEfforts?: readonly (string | { reasoningEffort: string })[];
+  defaultReasoningEffort?: string;
+  supportedServiceTiers?: readonly (string | { id: string })[];
 } & ({ provider: string } | { providerId: string }));
+
+function normalizeDiscoveredCapabilities(item: Exclude<DiscoveredModel, string>): Pick<
+  CatalogModel,
+  "supportedReasoningEfforts" | "defaultReasoningEffort" | "supportedServiceTiers"
+> {
+  const extract = (raw: readonly (string | Record<string, string>)[] | undefined, key: "reasoningEffort" | "id") => {
+    if (!Array.isArray(raw)) return undefined;
+    const seen = new Set<string>();
+    const out: string[] = [];
+    for (const entry of raw) {
+      const value = typeof entry === "string" ? entry.trim() : typeof entry?.[key] === "string" ? entry[key].trim() : "";
+      if (value && !seen.has(value)) {
+        seen.add(value);
+        out.push(value);
+      }
+    }
+    return out;
+  };
+  const supportedReasoningEfforts = extract(item.supportedReasoningEfforts, "reasoningEffort");
+  const defaultReasoningEffort = typeof item.defaultReasoningEffort === "string" && item.defaultReasoningEffort.trim()
+    ? item.defaultReasoningEffort.trim()
+    : undefined;
+  const supportedServiceTiers = extract(item.supportedServiceTiers, "id");
+  return {
+    ...(supportedReasoningEfforts !== undefined ? { supportedReasoningEfforts } : {}),
+    ...(defaultReasoningEffort !== undefined ? { defaultReasoningEffort } : {}),
+    ...(supportedServiceTiers !== undefined ? { supportedServiceTiers } : {}),
+  };
+}
 
 export function parseModelVersion(model: string): number[] {
   const tokens = (model.split("/").at(-1) ?? "")
@@ -250,11 +282,13 @@ export function mergeDynamicModels(
     if (!/^[a-z0-9][a-z0-9._-]*$/i.test(provider) || !model || /\s|^\/|\/$/.test(model)) continue;
 
     const id = `${provider}/${model}`;
+    const capabilities = typeof item === "string" ? {} : normalizeDiscoveredCapabilities(item);
     const bundled = merged.get(id);
     if (bundled) {
-      if (!bundled.dynamic && !discoveredBundledModels.has(bundled)) {
-        const live = { ...bundled };
-        discoveredBundledModels.add(live);
+      const hasCapabilities = Object.keys(capabilities).length > 0;
+      if ((!bundled.dynamic && !discoveredBundledModels.has(bundled)) || hasCapabilities) {
+        const live = { ...bundled, ...capabilities };
+        if (!bundled.dynamic) discoveredBundledModels.add(live);
         merged.set(id, live);
       }
       continue;
@@ -292,6 +326,7 @@ export function mergeDynamicModels(
           ? { en: "Code authoring or implementation tasks.", pt: "Implementação ou autoria de código." }
           : { en: "Tasks outside the eligible tiers.", pt: "Tarefas fora dos níveis elegíveis." },
       dynamic: true,
+      ...capabilities,
     });
   }
   return [...merged.values()];

@@ -3,7 +3,7 @@ import { useRpc } from "@get-bb/plugin-sdk/app";
 import type { rpcContract } from "../../server";
 import type { RoleId } from "../engine/index";
 import { CascadeEditor, isCodingModelLike } from "./CascadeEditor";
-import type { Cascades, CascadeList, ViewCascades } from "../engine/cascade";
+import type { CascadeEntry, Cascades, CascadeList, ViewCascades } from "../engine/cascade";
 import { executionPolicyFields } from "../engine/model-catalog";
 import { Button } from "../../components/ui/button";
 import { Icon } from "../../components/ui/icon";
@@ -88,7 +88,7 @@ export function TeamTemplatesTab() {
   const cascadeState = team !== null && "cascades" in team ? (team as unknown as CascadeState) : null;
   const applyCascade = (value: { cascades: Cascades; cascadeRevision: number; cascadeSource: "stored" | "seed" }) =>
     setTeam((current) => current === null ? current : { ...current, ...value });
-  const saveCascade = (list: CascadeList, entries: Array<{ modelId: string; enabled: boolean }>) => {
+  const saveCascade = (list: CascadeList, entries: CascadeEntry[]) => {
     if (cascadeState === null) return;
     return run(`cascade:${list}`, cascadeRpc.call("team_set_cascade", {
       list, entries, expectedRevision: cascadeState.cascadeRevision,

@@ -1,13 +1,13 @@
 import { parse } from "yaml";
 import { z } from "zod";
 import { resolveLabAlias } from "../lab-aliases";
-import { resolveCascadeEntries } from "./cascade";
-import { DEFAULT_MODELS } from "./catalog-data";
+import { resolveCascadeEntries, type CascadeServiceTier } from "./cascade";
+import { DEFAULT_MODELS, DEFAULT_REASONING_EFFORT } from "./catalog-data";
 import { compareModelVersions, isNativeProviderForLab } from "./model-catalog";
 import {
   planContractSchema, roleIdSchema, tierSchema,
   type CatalogModel, type PlanContract, type ProfileId, type ReasoningLevel, type RoleId,
-  type TaskAssignment, type Tier, type ValidationResult, type WaveAssignmentResult,
+  type ServiceTier, type TaskAssignment, type Tier, type ValidationResult, type WaveAssignmentResult,
 } from "./types";
 
 const wrappedPlanSchema = z.strictObject({ planContract: planContractSchema });
@@ -239,10 +239,17 @@ export type AssignmentOptions = {
   dualReview?: boolean;
 };
 
+export type AssignmentCascadeEntry = {
+  modelId: string;
+  enabled: boolean;
+  reasoningEffort?: string | null;
+  serviceTier?: CascadeServiceTier | null;
+};
+
 export type AssignmentCascades = {
-  workerCascade: ReadonlyArray<{ modelId: string; enabled: boolean }>;
-  reserveCascade: ReadonlyArray<{ modelId: string; enabled: boolean }>;
-  reviewerCascade: ReadonlyArray<{ modelId: string; enabled: boolean }>;
+  workerCascade: ReadonlyArray<AssignmentCascadeEntry>;
+  reserveCascade: ReadonlyArray<AssignmentCascadeEntry>;
+  reviewerCascade: ReadonlyArray<AssignmentCascadeEntry>;
 };
 
 function isQuotaEligible(usage: number, tier: Tier): boolean {
@@ -325,18 +332,46 @@ function reviewWarnings(tier: Tier, found: number, needed = reviewerCount(tier))
   ];
 }
 
-function reasoningFor(tier: Tier, profile: ProfileId): ReasoningLevel {
-  if (tier === "T3") return profile === "quality" ? "xhigh" : "high";
-  if (tier === "T2") return profile === "quality" ? "high" : "medium";
-  return profile === "economy" ? "low" : "medium";
+function resolveReasoningEffort(model: CatalogModel, entry?: AssignmentCascadeEntry): ReasoningLevel {
+  const supported = model.supportedReasoningEfforts;
+  const requested = entry?.reasoningEffort;
+  if (requested && requested !== "auto") {
+    if (supported === undefined || supported.includes(requested)) return requested;
+    if (supported.includes(DEFAULT_REASONING_EFFORT)) return DEFAULT_REASONING_EFFORT;
+    return model.defaultReasoningEffort ?? supported[0] ?? DEFAULT_REASONING_EFFORT;
+  }
+  if (requested === "auto") {
+    const autoChoice = model.defaultReasoningEffort ?? DEFAULT_REASONING_EFFORT;
+    if (supported === undefined || supported.length === 0 || supported.includes(autoChoice)) return autoChoice;
+    return supported.includes(DEFAULT_REASONING_EFFORT) ? DEFAULT_REASONING_EFFORT : supported[0];
+  }
+  if (supported !== undefined && supported.length > 0 && !supported.includes(DEFAULT_REASONING_EFFORT)) {
+    return model.defaultReasoningEffort && supported.includes(model.defaultReasoningEffort)
+      ? model.defaultReasoningEffort
+      : supported[0];
+  }
+  return DEFAULT_REASONING_EFFORT;
 }
 
-function reviewerIdentity(model: CatalogModel, reasoning: ReasoningLevel) {
-  return { modelId: model.id, lab: model.lab, reasoning };
+function resolveServiceTier(model: CatalogModel, entry?: AssignmentCascadeEntry): ServiceTier | undefined {
+  const supportsFast = model.supportedServiceTiers?.includes("fast") === true;
+  if (!supportsFast) return undefined;
+  const requested = entry?.serviceTier;
+  if (requested === "default" || requested === "auto") return "default";
+  return "fast";
 }
 
-function assignmentIdentity(model: CatalogModel, reasoning: ReasoningLevel) {
-  return { ...reviewerIdentity(model, reasoning), provider: model.provider, model: model.model };
+function reviewerIdentity(model: CatalogModel, reasoning: ReasoningLevel, serviceTier?: ServiceTier) {
+  return {
+    modelId: model.id,
+    lab: model.lab,
+    reasoning,
+    ...(serviceTier !== undefined ? { serviceTier } : {}),
+  };
+}
+
+function assignmentIdentity(model: CatalogModel, reasoning: ReasoningLevel, serviceTier?: ServiceTier) {
+  return { ...reviewerIdentity(model, reasoning, serviceTier), provider: model.provider, model: model.model };
 }
 
 export function assignWave(
@@ -386,15 +421,21 @@ export function assignWave(
     ids.flatMap((id) => entries.filter(({ model }) => model.id === id));
   let authorPool = ranked;
   let reviewerPool = ranked;
+  const workerCascadeById = new Map<string, AssignmentCascadeEntry>();
+  const reviewerCascadeById = new Map<string, AssignmentCascadeEntry>();
   if (cascades) {
     const knownModelIds = new Set(models.map(({ id }) => id));
-    const workerIds = onOrder([
-      resolveCascadeEntries(cascades.workerCascade, knownModelIds),
-      resolveCascadeEntries(cascades.reserveCascade, knownModelIds),
-    ]);
-    const reviewerIds = onOrder([
-      resolveCascadeEntries(cascades.reviewerCascade, knownModelIds),
-    ]);
+    const resolvedWorker = resolveCascadeEntries(cascades.workerCascade, knownModelIds);
+    const resolvedReserve = resolveCascadeEntries(cascades.reserveCascade, knownModelIds);
+    const resolvedReviewer = resolveCascadeEntries(cascades.reviewerCascade, knownModelIds);
+    for (const entry of [...resolvedWorker, ...resolvedReserve]) {
+      if (entry.enabled && !workerCascadeById.has(entry.modelId)) workerCascadeById.set(entry.modelId, entry);
+    }
+    for (const entry of resolvedReviewer) {
+      if (entry.enabled && !reviewerCascadeById.has(entry.modelId)) reviewerCascadeById.set(entry.modelId, entry);
+    }
+    const workerIds = onOrder([resolvedWorker, resolvedReserve]);
+    const reviewerIds = onOrder([resolvedReviewer]);
     if (workerIds.length === 0) throw new Error("owner_cascade_empty: no ON model in the worker/reserve cascades");
     if (reviewerIds.length === 0) throw new Error("owner_cascade_empty: no ON model in the reviewer cascade");
     authorPool = restrict(ranked, workerIds);
@@ -468,11 +509,20 @@ export function assignWave(
           : `Reviewer override ${roleOverrides.reviewer} is ineligible for independent ${tier} review`,
       );
     }
-    const reasoning = reasoningFor(tier, profile);
+    const authorEntry = workerCascadeById.get(author.model.id);
+    const authorReasoning = resolveReasoningEffort(author.model, authorEntry);
+    const authorServiceTier = resolveServiceTier(author.model, authorEntry);
     return {
       taskId, title, tier, domain, ownedPaths: [...ownedPaths], verifyCmd,
-      author: { ...assignmentIdentity(author.model, reasoning), score: author.score },
-      reviewers: review.map((model) => assignmentIdentity(model, reasoning)),
+      author: { ...assignmentIdentity(author.model, authorReasoning, authorServiceTier), score: author.score },
+      reviewers: review.map((model) => {
+        const revEntry = reviewerCascadeById.get(model.id);
+        return assignmentIdentity(
+          model,
+          resolveReasoningEffort(model, revEntry),
+          resolveServiceTier(model, revEntry),
+        );
+      }),
       warnings,
     };
   });
@@ -491,7 +541,14 @@ export function assignWave(
     assignments,
     lotReview: {
       maxTier, neededReviewers: lotCount(maxTier), authorLabs,
-      reviewers: lotReviewers.map((model) => reviewerIdentity(model, reasoningFor(maxTier, profile))),
+      reviewers: lotReviewers.map((model) => {
+        const revEntry = reviewerCascadeById.get(model.id);
+        return reviewerIdentity(
+          model,
+          resolveReasoningEffort(model, revEntry),
+          resolveServiceTier(model, revEntry),
+        );
+      }),
       warnings: lotReviewWarnings,
     },
   };

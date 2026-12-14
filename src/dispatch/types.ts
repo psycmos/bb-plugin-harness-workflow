@@ -10,6 +10,7 @@ import {
   type ProfileId,
   type ReasoningLevel,
   type RoleId,
+  type ServiceTier,
   type TaskAssignment,
   type Tier,
   type ValidationResult,
@@ -158,6 +159,7 @@ export type SpawnArgvSpec = {
   provider: string;
   model: string;
   reasoningLevel: ReasoningLevel;
+  serviceTier?: ServiceTier | null;
   workspace: ResolvedUnitWorkspace;
   kind: DispatchUnitKind;
   projectId?: string | null;
@@ -180,6 +182,7 @@ export type DispatchReceiptUnitPayload = {
   model: string;
   lab: string;
   reasoningLevel: ReasoningLevel;
+  serviceTier?: ServiceTier | null;
   requiresBlindReview: boolean;
   skillNames: string[];
 };
@@ -246,6 +249,7 @@ export type PreparedDispatchUnit = {
   skills: ResolvedUnitSkills;
   author: TaskAssignment["author"];
   reviewers: TaskAssignment["reviewers"];
+  serviceTier?: ServiceTier | null;
   requiresBlindReview: boolean;
   promptFilePath: string;
   promptText: string;
