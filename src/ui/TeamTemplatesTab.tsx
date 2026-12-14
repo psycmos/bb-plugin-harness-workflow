@@ -21,7 +21,18 @@ import {
   useT,
   type CatalogModelLike,
   type OverrideRoleId,
+  type PendingCatalogOverride,
 } from "./shared";
+
+const CATALOG_MANAGED_ROLES = new Set<OverrideRoleId>([
+  "coordinator",
+  "integrator",
+  "reviewer",
+  "worker",
+  "triager",
+  "arbiter",
+]);
+const CASCADE_EDITABLE_ROLES = new Set<OverrideRoleId>(["worker", "reviewer"]);
 
 const roleCellClass = "block min-w-0 p-0 @3xl:table-cell @3xl:px-4 @3xl:py-2.5 @3xl:align-top";
 const cardLabelClass = "mb-1 block text-[11px] font-medium uppercase tracking-wide text-muted-foreground @3xl:hidden";
@@ -42,6 +53,7 @@ export function TeamTemplatesTab() {
   const [guideRole, setGuideRole] = useState<RoleId | null>(null);
   const [guideOpen, setGuideOpen] = useState(false);
   const [busy, setBusy] = useState<string | null>(null);
+  const [pendingCatalogOverrides, setPendingCatalogOverrides] = useState<PendingCatalogOverride[] | null>(null);
   const reviewNoteId = useId();
   const policyLabels = m.teamAndTemplates.executionPolicy;
   const editor = useExecutionPolicyEditor();
@@ -62,7 +74,15 @@ export function TeamTemplatesTab() {
     }
   };
   const applyTemplate = (templateId: string) =>
-    run(`template:${templateId}`, rpc.call("team_apply_template", { templateId }), (value) => setTeam((current) => current === null ? current : { ...current, ...value }), true);
+    run(
+      `template:${templateId}`,
+      rpc.call("team_apply_template", { templateId }),
+      (value) => {
+        setPendingCatalogOverrides(value.pendingCatalogOverrides ?? []);
+        setTeam((current) => current === null ? current : { ...current, ...value });
+      },
+      true,
+    );
   const setOverride = (role: OverrideRoleId, modelId: string | null) =>
     run(`override:${role}`, rpc.call("team_set_override", { role, modelId }), (value) => setTeam((current) => current === null ? current : { ...current, ...value }), true);
   const cascadeState = team !== null && "cascades" in team ? (team as unknown as CascadeState) : null;
@@ -98,6 +118,9 @@ export function TeamTemplatesTab() {
   const activeTemplate = templates.find((item) => item.id === team?.activeTemplateId);
   const guide = team?.roleGuide ?? [];
   const roles = orderedGuide(guide).map(({ id }) => id);
+  const catalogStatus = team?.catalog;
+  const hasReadOnlyCatalog = catalogStatus !== undefined;
+  const activePendingOverrides = pendingCatalogOverrides ?? team?.pendingCatalogOverrides ?? [];
   return (
     <div className="flex h-full min-h-0 flex-1 flex-col gap-4 overflow-y-auto" data-testid="tab-team">
       <div className="flex flex-wrap items-center justify-between gap-2">
@@ -232,8 +255,46 @@ export function TeamTemplatesTab() {
       <Panel
         title={m.teamAndTemplates.models}
         description={m.teamAndTemplates.roleGuideDescription}
+        action={catalogStatus !== undefined && catalogStatus.state === "ok" ? (
+          <Badge>{m.teamAndTemplates.catalogStatusOk}</Badge>
+        ) : undefined}
         bodyClassName="p-0"
       >
+        {catalogStatus !== undefined && catalogStatus.state !== "ok" ? (
+          <div
+            role="alert"
+            className="mx-4 mt-3 flex items-start gap-2 rounded-md border border-destructive/40 bg-destructive/10 px-3 py-2 text-sm text-destructive"
+          >
+            <Icon name="CircleAlert" className="mt-0.5 size-4 shrink-0" />
+            <div className="min-w-0 flex-1 break-words">
+              <div className="font-medium">
+                {m.teamAndTemplates.catalogStatusError} ({catalogStatus.state})
+              </div>
+              {catalogStatus.error !== null ? (
+                <div className="mt-0.5 text-xs">{catalogStatus.error}</div>
+              ) : null}
+            </div>
+          </div>
+        ) : null}
+        {activePendingOverrides.length > 0 ? (
+          <div role="status" className="mx-4 mt-3 rounded-md border border-border bg-muted/40 px-3 py-2 text-xs">
+            <div className="font-medium text-foreground">{m.teamAndTemplates.pendingCatalogOverridesTitle}</div>
+            <p className="mt-0.5 text-muted-foreground">{m.teamAndTemplates.pendingCatalogOverridesNote}</p>
+            <ul className="mt-1.5 space-y-1">
+              {activePendingOverrides.map((item) => {
+                const roleEntry = guideFor(guide, item.role);
+                return (
+                  <li key={`${item.role}:${item.modelId}`} className="flex flex-wrap items-center gap-1.5 break-words [overflow-wrap:anywhere]">
+                    <span className="font-medium text-foreground">{pick(locale, roleEntry.title)}</span>
+                    <span className="text-muted-foreground">({item.role})</span>
+                    <span className="text-muted-foreground">→</span>
+                    <code className="rounded bg-muted px-1 py-0.5 text-[11px] text-foreground">{item.modelId}</code>
+                  </li>
+                );
+              })}
+            </ul>
+          </div>
+        ) : null}
         <table role="table" className="block w-full text-sm @3xl:table @3xl:table-fixed">
           <thead role="rowgroup" className="sr-only @3xl:not-sr-only">
             <tr role="row" className="border-b border-border text-left text-xs text-muted-foreground">
@@ -251,6 +312,7 @@ export function TeamTemplatesTab() {
               const currentId = override ?? defaultId;
               const current = team?.models.find((model) => model.id === currentId);
               const isManual = roleId === "firstMate" || entry.manualOnly === true;
+              const isCatalogManaged = !isManual && hasReadOnlyCatalog && CATALOG_MANAGED_ROLES.has(roleId as OverrideRoleId);
               return (
                 <tr
                   key={roleId}
@@ -281,6 +343,13 @@ export function TeamTemplatesTab() {
                     <span aria-hidden="true" className={cardLabelClass}>{m.teamAndTemplates.model}</span>
                     {isManual ? (
                       <span className="text-xs text-muted-foreground">{t("Manual selection", "Selecção manual")}</span>
+                    ) : isCatalogManaged ? (
+                      <div className="flex flex-col items-start gap-1 break-words [overflow-wrap:anywhere]">
+                        <span className="text-sm font-medium text-foreground">
+                          {current !== undefined ? modelLabel(current, locale) : (currentId ?? "–")}
+                        </span>
+                        <Badge>{m.teamAndTemplates.catalogReadOnlyBadge}</Badge>
+                      </div>
                     ) : (
                       <select
                         aria-label={`${m.teamAndTemplates.selectModel}: ${pick(locale, entry.title)}`}
@@ -315,6 +384,12 @@ export function TeamTemplatesTab() {
                     <span aria-hidden="true" className={cardLabelClass}>{actionsLabel}</span>
                     {isManual ? (
                       <span className="text-xs text-muted-foreground">{m.teamAndTemplates.manualFirstMateWarning}</span>
+                    ) : isCatalogManaged ? (
+                      <span className="text-xs text-muted-foreground">
+                        {CASCADE_EDITABLE_ROLES.has(roleId as OverrideRoleId)
+                          ? m.teamAndTemplates.catalogManagedCascadeHint
+                          : m.teamAndTemplates.catalogManagedAction}
+                      </span>
                     ) : (
                       <Button
                         variant="ghost"

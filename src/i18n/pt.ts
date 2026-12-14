@@ -444,6 +444,13 @@ export const pt: Messages = {
     model: "Modelo",
     saveOverrides: "Guardar substituições",
     manualFirstMateWarning: "Atribui manualmente o papel de FirstMate.",
+    catalogReadOnlyBadge: "Catálogo Git (só leitura)",
+    catalogManagedAction: "Gerido pelo catálogo Git",
+    catalogManagedCascadeHint: "Gerido pelo catálogo Git — edita a ordem em Cascatas de modelos acima.",
+    catalogStatusOk: "Catálogo de modelos Git: ok",
+    catalogStatusError: "Problema no catálogo de modelos Git",
+    pendingCatalogOverridesTitle: "Substituições pendentes do catálogo Git",
+    pendingCatalogOverridesNote: "Estas substituições de papel continuam regidas pelo catálogo de modelos Git só de leitura.",
   },
   shadowDecider: {
     trial: "Ensaio de triagem",

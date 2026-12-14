@@ -444,6 +444,13 @@ export const en = {
     model: "Model",
     saveOverrides: "Save overrides",
     manualFirstMateWarning: "Assign the FirstMate role manually.",
+    catalogReadOnlyBadge: "Git catalog (read-only)",
+    catalogManagedAction: "Managed by Git catalog",
+    catalogManagedCascadeHint: "Managed by Git catalog — edit order in Model cascades above.",
+    catalogStatusOk: "Git model catalog: ok",
+    catalogStatusError: "Git model catalog issue",
+    pendingCatalogOverridesTitle: "Pending Git catalog overrides",
+    pendingCatalogOverridesNote: "These role overrides remain governed by the read-only Git model catalog.",
   },
   shadowDecider: {
     trial: "Triage trial",
