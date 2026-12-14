@@ -32,7 +32,7 @@ import {
   type CatalogModel, type Tier,
 } from "./src/engine";
 import {
-  DEFAULT_EXECUTION_POLICY, executionPolicyFields, executionPolicySchema, isOrchestratorAliasModel, isUnversionedAliasModel,
+  DEFAULT_EXECUTION_POLICY, discoveryProjectInputSchema, discoveryProjectSchema, executionPolicyFields, executionPolicySchema, isOrchestratorAliasModel, isUnversionedAliasModel,
 } from "./src/engine/model-catalog";
 import { cascadeEntrySchema, CASCADE_LISTS, cascadesSchema, effectiveCascades, MAX_CASCADE_ENTRIES, seedCascades, type CascadeList, type Cascades } from "./src/engine/cascade";
 import {
@@ -131,6 +131,12 @@ const pendingCatalogOverrideSchema = z.object({
   role: overrideRoleSchema,
   modelId: z.string().min(1),
 });
+const discoveryProjectViewSchema = z.object({
+  prefix: z.string(), name: z.string().nullable(), discovered: z.boolean(), stored: z.boolean(), enabled: z.boolean(),
+  bbProjectId: z.string().nullable(), repo: z.string().nullable(), verifyCmdDefault: z.string().nullable(),
+  note: z.string().optional(),
+});
+const discoveryListSchema = z.object({ projects: z.array(discoveryProjectViewSchema), warnings: z.array(z.string()) });
 const teamStateSchema = z.object({
   activeTemplateId: z.string(),
   roleOverrides: roleOverridesSchema,
@@ -307,7 +313,24 @@ export const rpcContract = defineRpcContract({
       cascadeSelectableModels: z.array(catalogModelSchema).optional(),
       templates: z.array(schedulingTemplateSchema),
       roleGuide: z.array(roleGuideEntrySchema),
+      discoveryProjects: z.array(discoveryProjectViewSchema),
     }),
+  },
+  team_list_discovery_projects: {
+    input: z.strictObject({ refresh: z.boolean().optional() }).nullable(),
+    output: discoveryListSchema,
+  },
+  team_upsert_discovery_project: {
+    input: discoveryProjectInputSchema,
+    output: z.object({ project: discoveryProjectViewSchema, projects: z.array(discoveryProjectViewSchema) }),
+  },
+  team_delete_discovery_project: {
+    input: z.strictObject({ prefix: discoveryProjectInputSchema.shape.prefix }),
+    output: z.object({ deleted: z.boolean(), projects: z.array(discoveryProjectViewSchema) }),
+  },
+  team_reset_discovery_projects: {
+    input: z.null(),
+    output: z.object({ projects: z.array(discoveryProjectViewSchema) }),
   },
   team_apply_template: {
     input: z.object({ templateId: z.string().min(1), clearOverrides: z.boolean().optional() }),
@@ -1656,6 +1679,59 @@ export async function readBbGraphStudioGraphs(): Promise<string[] | null> {
   }
 }
 
+export type DiscoveredProject = { prefix: string; name: string | null; bbProjectId: string | null; repo: string | null };
+export type DiscoveredProjectsResult = { projects: DiscoveredProject[]; warnings: string[] };
+export type DiscoveredProjectsReader = () => Promise<DiscoveredProjectsResult>;
+
+function jsonItems(stdout: string): Record<string, unknown>[] {
+  const parsed: unknown = JSON.parse(stdout);
+  const list = Array.isArray(parsed) ? parsed
+    : z.object({ projects: z.array(z.unknown()) }).safeParse(parsed).data?.projects ?? [];
+  return list.filter((item): item is Record<string, unknown> => item !== null && typeof item === "object");
+}
+const optionalString = (value: unknown) => typeof value === "string" && value.trim() !== "" ? value : null;
+
+function runBbJson(args: string[]): Promise<string> {
+  return new Promise((resolveOutput, reject) => {
+    execFile(resolveBbCli(), args, { timeout: 10_000 }, (error, output) => {
+      if (error) reject(error);
+      else resolveOutput(output);
+    });
+  });
+}
+
+/** Reads BB Tasks projects and BB projects; any CLI failure becomes a warning, never an exception. */
+export async function readBbDiscoveredProjects(): Promise<DiscoveredProjectsResult> {
+  const warnings: string[] = [];
+  const repoById = new Map<string, string>();
+  try {
+    for (const item of jsonItems(await runBbJson(["project", "list", "--json"]))) {
+      const id = optionalString(item.id);
+      const sources = Array.isArray(item.sources) ? item.sources : [];
+      const first = sources[0] !== null && typeof sources[0] === "object" ? (sources[0] as Record<string, unknown>) : {};
+      const path = optionalString(first.path);
+      if (id && path) repoById.set(id, path);
+    }
+  } catch {
+    warnings.push("bb project list unavailable; repositories were not auto-filled.");
+  }
+  const projects: DiscoveredProject[] = [];
+  try {
+    for (const item of jsonItems(await runBbJson(["tasks", "project", "list", "--json"]))) {
+      const prefix = optionalString(item.prefix)?.trim().toUpperCase();
+      if (!prefix || !discoveryProjectSchema.shape.prefix.safeParse(prefix).success) continue;
+      const bbProjectId = optionalString(item.linkedBbProjectId);
+      projects.push({
+        prefix, name: optionalString(item.name), bbProjectId,
+        repo: bbProjectId ? repoById.get(bbProjectId) ?? null : null,
+      });
+    }
+  } catch {
+    warnings.push("bb tasks project list unavailable; no projects were auto-discovered.");
+  }
+  return { projects, warnings };
+}
+
 /** Overview refreshes can be frequent; share one CLI call between them for a short time. */
 export function cacheGraphStudioReader(read: GraphStudioGraphsReader, ttlMs = 30_000): GraphStudioGraphsReader {
   let cached: { expiresAt: number; result: Promise<string[] | null> } | undefined;
@@ -2125,6 +2201,7 @@ export function createHarnessService({
   spawnThread = spawnBbThread, tellThread = tellBbThread, pluginDir = resolvePluginDir(),
   readThreadContext = async () => null, archiveThread = async () => undefined,
   listGraphStudioGraphs = async () => null,
+  listDiscoveredProjects = async () => ({ projects: [], warnings: [] }),
   roleCatalogPath = null,
   isThreadAlive,
   taskRoundStore = null,
@@ -2141,6 +2218,7 @@ export function createHarnessService({
   spawnThread?: (argv: string[]) => Promise<string | { stdout: string }>;
   archiveThread?: (threadId: string) => Promise<void>;
   listGraphStudioGraphs?: GraphStudioGraphsReader;
+  listDiscoveredProjects?: DiscoveredProjectsReader;
   tellThread?: (threadId: string, message: string) => Promise<void>;
   pluginDir?: string;
   readThreadContext?: (threadId: string) => Promise<LiveThreadContext | null>;
@@ -2331,6 +2409,46 @@ export function createHarnessService({
       );
       return (await store.setTeam({ ...team, executionPolicy })).executionPolicy;
     });
+  }
+
+  const DISCOVERY_TTL_MS = 30_000;
+  let discoveryCache: { expiresAt: number; result: DiscoveredProjectsResult } | null = null;
+  async function readDiscovered(refresh = false): Promise<DiscoveredProjectsResult> {
+    if (!refresh && discoveryCache && now() < discoveryCache.expiresAt) return discoveryCache.result;
+    try {
+      const result = await listDiscoveredProjects();
+      discoveryCache = { expiresAt: now() + DISCOVERY_TTL_MS, result };
+      return result;
+    } catch {
+      // Fail-open: stored projects stay usable and the caller sees a warning.
+      return { projects: [], warnings: ["Project auto-discovery failed; showing stored projects only."] };
+    }
+  }
+
+  function discoveryViews(team: HarnessTeam, discovered: DiscoveredProject[]) {
+    const stored = team.discoveryProjects ?? {};
+    const byPrefix = new Map(discovered.map((project) => [project.prefix, project]));
+    const prefixes = [...new Set([...byPrefix.keys(), ...Object.keys(stored)])].sort();
+    return prefixes.map((prefix) => {
+      const found = byPrefix.get(prefix);
+      const saved = stored[prefix];
+      return {
+        prefix,
+        name: found?.name ?? null,
+        discovered: found !== undefined,
+        stored: saved !== undefined,
+        enabled: saved?.enabled ?? false,
+        bbProjectId: saved?.bbProjectId ?? found?.bbProjectId ?? null,
+        repo: saved?.repo ?? found?.repo ?? null,
+        verifyCmdDefault: saved?.verifyCmdDefault ?? null,
+        ...(saved?.note !== undefined ? { note: saved.note } : {}),
+      };
+    });
+  }
+
+  async function discoveryList(team: HarnessTeam, refresh = false) {
+    const { projects, warnings } = await readDiscovered(refresh);
+    return { projects: discoveryViews(team, projects), warnings, discovered: projects };
   }
 
   function cascadeContext(team: HarnessTeam, catalog: typeof DEFAULT_MODELS, liveCodingModels: typeof DEFAULT_MODELS) {
@@ -3761,7 +3879,57 @@ export function createHarnessService({
         cascadeSource: effective.source, triager: state.effectivePolicy.triager.id,
         catalog: roleCatalog.status, models: catalog, cascadeSelectableModels: selectableModels,
         templates: templates.map(withSchedulingPolicy), roleGuide: [...DEFAULT_ROLE_GUIDE],
+        discoveryProjects: (await discoveryList(team)).projects,
       };
+    },
+    async team_list_discovery_projects(input: RpcInput<"team_list_discovery_projects">) {
+      const { refresh } = rpcContract.team_list_discovery_projects.input.parse(input) ?? {};
+      const { projects, warnings } = await discoveryList(await store.getTeam(), refresh === true);
+      return { projects, warnings };
+    },
+    async team_upsert_discovery_project(input: RpcInput<"team_upsert_discovery_project">) {
+      const patch = rpcContract.team_upsert_discovery_project.input.parse(input);
+      const { discovered } = await discoveryList(await store.getTeam());
+      return mutate(async () => {
+        const team = await store.getTeam();
+        const stored = team.discoveryProjects?.[patch.prefix];
+        const found = discovered.find(({ prefix }) => prefix === patch.prefix);
+        const base = stored ?? {
+          prefix: patch.prefix, enabled: false, bbProjectId: found?.bbProjectId ?? null, repo: found?.repo ?? null,
+          verifyCmdDefault: null,
+        };
+        const { note, ...rest } = patch;
+        const merged = { ...base, ...Object.fromEntries(Object.entries(rest).filter(([, value]) => value !== undefined)) };
+        if (note !== undefined) Object.assign(merged, { note });
+        const parsed = discoveryProjectSchema.safeParse(merged);
+        if (!parsed.success) {
+          throw new Error(parsed.error.issues.map(({ path, message }) => `${path.join(".") || "project"}: ${message}`).join("; "));
+        }
+        const { note: savedNote, ...config } = parsed.data;
+        const entry = savedNote ? { ...config, note: savedNote } : config;
+        const saved = await store.setTeam({ ...team, discoveryProjects: { ...team.discoveryProjects, [entry.prefix]: entry } });
+        const projects = discoveryViews(saved, discovered);
+        return { project: projects.find(({ prefix }) => prefix === entry.prefix)!, projects };
+      });
+    },
+    async team_delete_discovery_project(input: RpcInput<"team_delete_discovery_project">) {
+      const { prefix } = rpcContract.team_delete_discovery_project.input.parse(input);
+      const { discovered } = await discoveryList(await store.getTeam());
+      return mutate(async () => {
+        const team = await store.getTeam();
+        const deleted = team.discoveryProjects !== undefined && Object.hasOwn(team.discoveryProjects, prefix);
+        const { [prefix]: _removed, ...rest } = team.discoveryProjects ?? {};
+        const saved = deleted ? await store.setTeam({ ...team, discoveryProjects: rest }) : team;
+        return { deleted, projects: discoveryViews(saved, discovered) };
+      });
+    },
+    async team_reset_discovery_projects(input: RpcInput<"team_reset_discovery_projects">) {
+      rpcContract.team_reset_discovery_projects.input.parse(input);
+      const { discovered } = await discoveryList(await store.getTeam());
+      return mutate(async () => {
+        const saved = await store.setTeam({ ...(await store.getTeam()), discoveryProjects: {} });
+        return { projects: discoveryViews(saved, discovered) };
+      });
     },
     async team_apply_template(input: RpcInput<"team_apply_template">) {
       const { templateId, clearOverrides } = rpcContract.team_apply_template.input.parse(input);
@@ -4598,6 +4766,7 @@ export default async function plugin(bb: BbPluginApi) {
     harvestDir: process.env.BB_HARNESS_HARVEST_DIR ?? null,
     promptRoots,
     listGraphStudioGraphs: cacheGraphStudioReader(readBbGraphStudioGraphs),
+    listDiscoveredProjects: readBbDiscoveredProjects,
     roleCatalogPath,
   });
   await purgeMappedRoleOverrides();

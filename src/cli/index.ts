@@ -21,7 +21,8 @@ export const MAX_PLAN_SIZE = 256_000;
 export interface HarnessCliDeps {
   service: Pick<Service,
     "get_overview" | "decisor_triage" | "plan_validate" | "plan_assign" | "team_get" |
-    "team_set_dual_review" | "team_set_execution_policy" | "team_set_cascade" | "team_reset_cascades" |
+    "team_set_dual_review" | "team_set_execution_policy" | "team_list_discovery_projects" |
+    "team_upsert_discovery_project" | "team_delete_discovery_project" | "team_reset_discovery_projects" | "team_set_cascade" | "team_reset_cascades" |
     "guard_get" | "guard_update_config" | "checkGuard" | "diagnostics" |
     "attention_list" | "attention_add" | "attention_resolve" | "attention_clear_resolved" |
     "watchdog_get" | "watchdog_update_config" | "watchdog_check" |
@@ -56,6 +57,7 @@ const commands = [
   { name: "templates dual-review", summary: "Enable or disable dual T3 review", usage: "bb harness templates dual-review <on|off> [--json]" },
   { name: "templates set", summary: "Set an execution policy field", usage: "bb harness templates set <field> <true|false|number> [--json]" },
   { name: "templates cascade", summary: "Set a model cascade list, or reset to the seed", usage: "bb harness templates cascade <worker|reserve|reviewer> --set \"<id>[:off|:on][:effort=<v>][:tier=<v>],...\" [--json] | bb harness templates cascade reset [--json]" },
+  { name: "templates projects", summary: "List, set, delete or reset discovery-loop projects (auto-discovered from BB Tasks and BB)", usage: "bb harness templates projects [--json] | bb harness templates projects set <PREFIX> [--enabled true|false] [--bb-project <id>] [--repo <path>] [--verify-cmd <cmd>] [--note <text>] [--json] | bb harness templates projects delete <PREFIX> [--json] | bb harness templates projects reset [--json]" },
   { name: "templates reset", summary: "Restore the execution policy defaults", usage: "bb harness templates reset [--json]" },
   { name: "guard status", summary: "Show guard mode, packs and audit totals", usage: "bb harness guard status [--json]" },
   { name: "guard mode", summary: "Set guard mode", usage: "bb harness guard mode <advisory|enforce> [--confirm] [--json]" },
@@ -140,6 +142,10 @@ const optionDefinitions = {
   "reply-self": { type: "boolean" },
   source: { type: "string" },
   note: { type: "string" },
+  enabled: { type: "string" },
+  "bb-project": { type: "string" },
+  repo: { type: "string" },
+  "verify-cmd": { type: "string" },
   dismiss: { type: "boolean" },
   reopen: { type: "boolean" },
 } as const;
@@ -277,13 +283,20 @@ export async function runHarnessCli(
       || (command === "templates" && args.length > 0)
       || (command === "dispatch" && args[0] === "harvest");
     const verb = group ? `${command} ${args.shift() ?? ""}` : command;
+    const projectsAction = verb === "templates projects" ? args.shift() : undefined;
     const spec = commands.find(({ name }) => name === verb);
     if (!spec) return fail(`Unknown command: ${verb}. Run bb harness help.`);
     for (const flag of Object.keys(values)) {
       if (!new Set(spec.usage.match(/--[a-z-]+/g)).has(`--${flag}`)) return fail(`Unexpected option --${flag}. Usage: ${spec.usage}`);
     }
     const takesArgument = ["triage", "plan validate", "plan assign", "guard mode", "guard check", "attention resolve", "dispatch", "compliance review", "compliance archive", "compliance close", "templates dual-review", "templates cascade"].includes(verb);
-    if (args.length !== (verb === "templates set" ? 2 : Number(takesArgument))) return fail(`Usage: ${spec.usage}`);
+    if (verb === "templates projects") {
+      const action = projectsAction ?? "list";
+      const expected = action === "set" || action === "delete" ? 1 : 0;
+      if (!["list", "set", "delete", "reset"].includes(action) || args.length !== expected) {
+        return fail(`Usage: ${spec.usage}`);
+      }
+    } else if (args.length !== (verb === "templates set" ? 2 : Number(takesArgument))) return fail(`Usage: ${spec.usage}`);
 
     const exclusions = values["exclude-provider"]?.flatMap((entry) => entry.split(","));
     const context = () => ({
@@ -486,7 +499,7 @@ export async function runHarnessCli(
         const {
           activeTemplateId, roleOverrides, templates, dualReview, executionPolicy,
           cascadeVersion, cascadeRevision, cascadeSource, cascades, triager,
-          models, cascadeSelectableModels,
+          models, cascadeSelectableModels, discoveryProjects,
         } = await service.team_get(null);
         // "invalid" carries no cascades at all: consumers must not fall back to a seed.
         const exported = cascades === null ? null : Object.fromEntries(Object.entries(cascades).map(([list, entries]) => [
@@ -521,7 +534,7 @@ export async function runHarnessCli(
         });
         return reply({
           activeTemplateId, roleOverrides, templates, dualReview, executionPolicy,
-          cascadeVersion, cascadeRevision, cascadeSource, cascades: exported, cascadeModels, triager,
+          cascadeVersion, cascadeRevision, cascadeSource, cascades: exported, cascadeModels, triager, discoveryProjects,
         }, [
           `Active template: ${activeTemplateId}`,
           ...templates.map(({ id }) => `  ${id}`),
@@ -589,6 +602,33 @@ export async function runHarnessCli(
             : Number(z.string().regex(/^[0-9]+$/, `${field} must be an integer`).parse(raw));
         const result = await service.team_set_execution_policy({ [field]: value });
         return reply(result, `${field}: ${result.executionPolicy[field]}`);
+      }
+      case "templates projects": {
+        const action = projectsAction ?? "list";
+        const view = ({ prefix, name, enabled, stored, discovered, repo, bbProjectId }: { prefix: string; name: string | null; enabled: boolean; stored: boolean; discovered: boolean; repo: string | null; bbProjectId: string | null }) =>
+          `  ${prefix}${name ? ` (${name})` : ""}: ${enabled ? "on" : "off"} [${discovered ? "discovered" : "manual"}${stored ? ", stored" : ""}] bbProject=${bbProjectId ?? "-"} repo=${repo ?? "-"}`;
+        if (action === "set") {
+          const enabled = values.enabled === undefined ? undefined : z.enum(["true", "false"]).parse(values.enabled) === "true";
+          const result = await service.team_upsert_discovery_project({
+            prefix: args[0],
+            ...(enabled !== undefined ? { enabled } : {}),
+            ...(values["bb-project"] !== undefined ? { bbProjectId: values["bb-project"] } : {}),
+            ...(values.repo !== undefined ? { repo: values.repo } : {}),
+            ...(values["verify-cmd"] !== undefined ? { verifyCmdDefault: values["verify-cmd"] } : {}),
+            ...(values.note !== undefined ? { note: values.note } : {}),
+          });
+          return reply(result, `Saved discovery project:\n${view(result.project)}`);
+        }
+        if (action === "delete") {
+          const result = await service.team_delete_discovery_project({ prefix: args[0].trim().toUpperCase() });
+          return reply(result, result.deleted ? `Removed stored configuration for ${args[0].toUpperCase()}.` : `No stored configuration for ${args[0].toUpperCase()}.`);
+        }
+        if (action === "reset") {
+          const result = await service.team_reset_discovery_projects(null);
+          return reply(result, ["Discovery projects reset to safe defaults.", ...result.projects.map(view)].join("\n"));
+        }
+        const result = await service.team_list_discovery_projects(null);
+        return reply(result, [...result.projects.map(view), ...result.warnings.map((warning) => `warning: ${warning}`)].join("\n") || "No discovery projects.");
       }
       case "templates reset": {
         const result = await service.team_set_execution_policy({ reset: true });

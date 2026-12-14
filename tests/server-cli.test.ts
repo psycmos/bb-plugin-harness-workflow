@@ -183,6 +183,7 @@ const executionPolicyDefaults = {
   gcGraceMinutes: 20, gcPressureGraceMinutes: 5, gcPeriodicAgeHours: 24,
   intakeConfidenceMin: 0.6, intakeAutoLaunch: false,
   loopDescobertas: false, loopMaxAttempts: 2, loopCooldownMinutes: 360, loopMaxDepth: 3, loopMaxActiveItems: 2,
+  autofillMaxDispatchesPerTurn: 3,
 };
 
 function setup(
@@ -870,7 +871,7 @@ it("returns an empty Crew mirror when the SDK is unbound, listing fails or Crew 
   }
 });
 
-it("registers 37 RPCs and one CLI with the SDK, honors defaults and broadcasts mutations", async () => {
+it("registers 42 RPCs and one CLI with the SDK, honors defaults and broadcasts mutations", async () => {
   const { bb, harness } = createFakePluginHost({ settings: { defaultLocale: "pt", defaultGuardMode: "enforce" } });
   const registerCli = vi.spyOn(bb.cli, "register");
   const onDispose = vi.spyOn(bb, "onDispose");
@@ -881,7 +882,7 @@ it("registers 37 RPCs and one CLI with the SDK, honors defaults and broadcasts m
       commands: expect.arrayContaining([expect.objectContaining({ name: "attention", usage: expect.stringContaining("bb harness attention clear") })]),
     }));
     expect(harness.registrations.rpcMethods).toEqual(Object.keys(rpcContract));
-    expect(harness.registrations.rpcMethods).toHaveLength(38);
+    expect(harness.registrations.rpcMethods).toHaveLength(42);
     expect(harness.registrations.settingsDescriptors).toEqual({
       defaultLocale: { type: "string", label: "Default language (en or pt)", default: "en" },
     });
@@ -5559,5 +5560,86 @@ describe("F9-P02 cascades in the server", () => {
       expect(prepared.units[0].spawnArgs).toContain("--service-tier");
       expect(prepared.units[0].spawnArgs[prepared.units[0].spawnArgs.indexOf("--service-tier") + 1]).toBe("fast");
     }
+  });
+});
+
+describe("BBP-118 autofill limit and discovery projects CRUD", () => {
+  const discovered = async () => ({
+    projects: [
+      { prefix: "XYZ", name: "Xyz tasks", bbProjectId: "xyz-bb", repo: "/work/xyz" },
+      { prefix: "ALPHA", name: "Alpha tasks", bbProjectId: null, repo: null },
+    ],
+    warnings: [],
+  });
+
+  it("defaults autofillMaxDispatchesPerTurn to 3, hydrates old state and enforces 1..6", async () => {
+    const { kv, service } = setup();
+    await kv.set("harness:team", { activeTemplateId: "quality", executionPolicy: { maxSlots: 12 } });
+    expect((await service.team_get(null)).executionPolicy).toMatchObject({ maxSlots: 12, autofillMaxDispatchesPerTurn: 3 });
+    expect((await service.team_set_execution_policy({ autofillMaxDispatchesPerTurn: 6 })).executionPolicy.autofillMaxDispatchesPerTurn).toBe(6);
+    await expect(service.team_set_execution_policy({ autofillMaxDispatchesPerTurn: 0 })).rejects.toThrow();
+    await expect(service.team_set_execution_policy({ autofillMaxDispatchesPerTurn: 7 })).rejects.toThrow();
+  });
+
+  it("auto-discovers arbitrary prefixes disabled by default and exposes them in team_get and templates --json", async () => {
+    const { service } = setup(undefined, { listDiscoveredProjects: discovered });
+    const { projects, warnings } = await service.team_list_discovery_projects(null);
+    expect(warnings).toEqual([]);
+    expect(projects.map(({ prefix }) => prefix)).toEqual(["ALPHA", "XYZ"]);
+    expect(projects[1]).toMatchObject({
+      prefix: "XYZ", name: "Xyz tasks", discovered: true, stored: false, enabled: false, bbProjectId: "xyz-bb", repo: "/work/xyz",
+    });
+    const team = await service.team_get(null);
+    expect(team.discoveryProjects.map(({ prefix }) => prefix)).toEqual(["ALPHA", "XYZ"]);
+    const cli = JSON.parse((await runHarnessCli(["templates", "--json"], { service })).stdout!);
+    expect(cli.discoveryProjects.map(({ prefix }: { prefix: string }) => prefix)).toEqual(["ALPHA", "XYZ"]);
+    expect(cli.executionPolicy.autofillMaxDispatchesPerTurn).toBe(3);
+  });
+
+  it("fails open with a warning when discovery throws", async () => {
+    const { service } = setup(undefined, { listDiscoveredProjects: async () => { throw new Error("bb down"); } });
+    const result = await service.team_list_discovery_projects(null);
+    expect(result.projects).toEqual([]);
+    expect(result.warnings).toHaveLength(1);
+  });
+
+  it("runs create, update, delete and reset through RPC and CLI, refusing enabled without bbProjectId and repo", async () => {
+    const { service } = setup(undefined, { listDiscoveredProjects: discovered });
+    const cli = (args: string[]) => runHarnessCli([...args, "--json"], { service });
+
+    await expect(service.team_upsert_discovery_project({ prefix: "qrs", enabled: true, bbProjectId: "qrs-bb" }))
+      .rejects.toThrow(/repo/);
+    await expect(service.team_upsert_discovery_project({ prefix: "qrs", enabled: true, repo: "/work/qrs" }))
+      .rejects.toThrow(/bbProjectId/);
+    expect((await service.team_list_discovery_projects(null)).projects.some(({ prefix }) => prefix === "QRS")).toBe(false);
+
+    const created = await service.team_upsert_discovery_project({
+      prefix: " qrs ", enabled: true, bbProjectId: "qrs-bb", repo: "/work/qrs", verifyCmdDefault: "npm test",
+    });
+    expect(created.project).toMatchObject({ prefix: "QRS", stored: true, discovered: false, enabled: true, repo: "/work/qrs" });
+
+    // Auto-discovered project: enabling it reuses the discovered bbProjectId and repo.
+    const enabled = await cli(["templates", "projects", "set", "XYZ", "--enabled", "true"]);
+    expect(enabled.exitCode, enabled.stderr).toBe(0);
+    expect(JSON.parse(enabled.stdout!).project).toMatchObject({ prefix: "XYZ", enabled: true, stored: true, discovered: true });
+    const bad = await cli(["templates", "projects", "set", "ALPHA", "--enabled", "true"]);
+    expect(bad.exitCode).toBe(1);
+
+    const set = await cli(["templates", "projects", "set", "QRS", "--verify-cmd", "npm run check", "--note", "n"]);
+    expect(JSON.parse(set.stdout!).project).toMatchObject({ enabled: true, verifyCmdDefault: "npm run check", note: "n" });
+
+    const listed = JSON.parse((await cli(["templates", "projects"])).stdout!);
+    expect(listed.projects.map(({ prefix }: { prefix: string }) => prefix)).toEqual(["ALPHA", "QRS", "XYZ"]);
+
+    const del = JSON.parse((await cli(["templates", "projects", "delete", "QRS"])).stdout!);
+    expect(del.deleted).toBe(true);
+    const delXyz = JSON.parse((await cli(["templates", "projects", "delete", "XYZ"])).stdout!);
+    expect(delXyz.projects.find(({ prefix }: { prefix: string }) => prefix === "XYZ")).toMatchObject({ stored: false, enabled: false });
+    expect(JSON.parse((await cli(["templates", "projects", "delete", "NOPE"])).stdout!).deleted).toBe(false);
+
+    await service.team_upsert_discovery_project({ prefix: "KEEP", enabled: false });
+    const reset = JSON.parse((await cli(["templates", "projects", "reset"])).stdout!);
+    expect(reset.projects.map(({ prefix }: { prefix: string }) => prefix)).toEqual(["ALPHA", "XYZ"]);
+    expect(reset.projects.every(({ enabled, stored }: { enabled: boolean; stored: boolean }) => !enabled && !stored)).toBe(true);
   });
 });

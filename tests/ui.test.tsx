@@ -201,6 +201,17 @@ function createBackend(options: {
   const attentionSummary = () => summarizeAttention(attentionItems, crewItems);
   let activeTemplateId = templates[0].id;
   let executionPolicy = { ...DEFAULT_EXECUTION_POLICY };
+  const discoveredProjects = [{ prefix: "XYZ", name: "Xyz tasks", bbProjectId: "xyz-bb", repo: "/work/xyz" }];
+  let storedProjects: Record<string, { enabled: boolean; bbProjectId: string | null; repo: string | null; verifyCmdDefault: string | null }> = {};
+  const projectViews = () => [...new Set([...discoveredProjects.map(({ prefix }) => prefix), ...Object.keys(storedProjects)])].sort().map((prefix) => {
+    const found = discoveredProjects.find((project) => project.prefix === prefix);
+    const saved = storedProjects[prefix];
+    return {
+      prefix, name: found?.name ?? null, discovered: found !== undefined, stored: saved !== undefined,
+      enabled: saved?.enabled ?? false, bbProjectId: saved?.bbProjectId ?? found?.bbProjectId ?? null,
+      repo: saved?.repo ?? found?.repo ?? null, verifyCmdDefault: saved?.verifyCmdDefault ?? null,
+    };
+  });
   let storedCascades: Cascades | undefined = options.storedCascades;
   let cascadeRevision = options.storedCascades ? 1 : 0;
   const cascadeView = () => ({
@@ -305,6 +316,26 @@ function createBackend(options: {
       storedCascades = undefined;
       cascadeRevision += 1;
       return cascadeView();
+    }),
+    team_list_discovery_projects: vi.fn(() => ({ projects: projectViews(), warnings: [] })),
+    team_upsert_discovery_project: vi.fn((input: { prefix: string; enabled?: boolean; bbProjectId?: string | null; repo?: string | null; verifyCmdDefault?: string | null }) => {
+      const prefix = input.prefix.trim().toUpperCase();
+      const { enabled = false, bbProjectId = null, repo = null, verifyCmdDefault = null } = input;
+      if (enabled && !repo) throw new Error("repo: repo is required when enabled");
+      if (enabled && !bbProjectId) throw new Error("bbProjectId: bbProjectId is required when enabled");
+      storedProjects = { ...storedProjects, [prefix]: { enabled, bbProjectId, repo, verifyCmdDefault } };
+      const projects = projectViews();
+      return { project: projects.find((project) => project.prefix === prefix), projects };
+    }),
+    team_delete_discovery_project: vi.fn((input: { prefix: string }) => {
+      const deleted = input.prefix in storedProjects;
+      const { [input.prefix]: _gone, ...rest } = storedProjects;
+      storedProjects = rest;
+      return { deleted, projects: projectViews() };
+    }),
+    team_reset_discovery_projects: vi.fn(() => {
+      storedProjects = {};
+      return { projects: projectViews() };
     }),
     team_set_execution_policy: vi.fn((input: Partial<typeof executionPolicy> | { reset: true }) => {
       executionPolicy = "reset" in input ? { ...DEFAULT_EXECUTION_POLICY } : { ...executionPolicy, ...input };
@@ -506,6 +537,58 @@ describe("Parameters & Contracts", () => {
       .toEqual({ intakeBatchSize: 9 }));
     openTab(view, "parameters");
     expect(view.getByRole<HTMLInputElement>("spinbutton", { name: label }).value).toBe("9");
+  });
+});
+
+describe("Parameters discovery projects CRUD", () => {
+  async function open() {
+    const backend = createBackend();
+    const view = await mount(backend);
+    fireEvent.click(view.getByRole("tab", { name: "Parameters & Contracts" }));
+    const panel = within(view.getByRole("tabpanel"));
+    await panel.findByTestId("discovery-project-XYZ");
+    return { backend, panel };
+  }
+  const calls = (backend: Backend, method: string) => backend.calls.filter((call) => call.method === method).map(({ input }) => input);
+
+  it("renders the autofill limit with its default of 3", async () => {
+    const { panel } = await open();
+    expect(panel.getByRole<HTMLInputElement>("spinbutton", { name: en.parametersAndContracts.parameters.autofillMaxDispatchesPerTurn.label }).value).toBe("3");
+  });
+
+  it("lists discovered projects disabled, toggles ON and saves, then removes", async () => {
+    const { backend, panel } = await open();
+    const row = within(panel.getByTestId("discovery-project-XYZ"));
+    expect(row.getByText("Discovered")).toBeInTheDocument();
+    expect(row.getByRole<HTMLInputElement>("textbox", { name: "XYZ repository" }).value).toBe("/work/xyz");
+    expect(row.queryByRole("button", { name: "Remove XYZ" })).toBeNull();
+    fireEvent.click(row.getByRole("switch", { name: "XYZ enabled" }));
+    fireEvent.click(row.getByRole("button", { name: "Save XYZ" }));
+    await waitFor(() => expect(calls(backend, "team_upsert_discovery_project")).toEqual([
+      { prefix: "XYZ", enabled: true, bbProjectId: "xyz-bb", repo: "/work/xyz", verifyCmdDefault: null },
+    ]));
+    const removeButton = await panel.findByRole("button", { name: "Remove XYZ" });
+    fireEvent.click(removeButton);
+    await waitFor(() => expect(calls(backend, "team_delete_discovery_project")).toEqual([{ prefix: "XYZ" }]));
+    await waitFor(() => expect(panel.queryByRole("button", { name: "Remove XYZ" })).toBeNull());
+  });
+
+  it("adds a manual project, shows the fail-closed error inline, then resets", async () => {
+    const { backend, panel } = await open();
+    fireEvent.change(panel.getByRole("textbox", { name: "New prefix" }), { target: { value: "qrs" } });
+    fireEvent.click(panel.getByRole("switch", { name: "New enabled" }));
+    fireEvent.click(panel.getByRole("button", { name: "Add project" }));
+    expect(await panel.findByRole("alert")).toHaveTextContent(/repo/);
+    fireEvent.change(panel.getByRole("textbox", { name: "New BB project id" }), { target: { value: "qrs-bb" } });
+    fireEvent.change(panel.getByRole("textbox", { name: "New repository" }), { target: { value: "/work/qrs" } });
+    fireEvent.click(panel.getByRole("button", { name: "Add project" }));
+    const row = await panel.findByTestId("discovery-project-QRS");
+    expect(within(row).getByText("Manual")).toBeInTheDocument();
+    expect(calls(backend, "team_upsert_discovery_project")).toHaveLength(2);
+    fireEvent.click(panel.getByRole("button", { name: "Reset project defaults" }));
+    await waitFor(() => expect(panel.queryByTestId("discovery-project-QRS")).toBeNull());
+    fireEvent.click(panel.getByRole("button", { name: "Refresh discovery" }));
+    await waitFor(() => expect(calls(backend, "team_list_discovery_projects")).toContainEqual({ refresh: true }));
   });
 });
 
