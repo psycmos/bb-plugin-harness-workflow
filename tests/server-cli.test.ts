@@ -49,7 +49,7 @@ function buildRoleCatalogDocument(
   return {
     models: [
       { id: "claude-code/claude-opus-5-5", provider: "claude-code", model: "claude-opus-5-5", lab: "anthropic", tiers: ["T3"], reviewerTiers: ["T3"] },
-      { id: "codex/gpt-6.2-astra", provider: "codex", model: "gpt-6.2-astra", lab: "openai", roles: ["planner", "reviewer", "integrator"], tiers: [], reviewerTiers: ["T1", "T2", "T3"] },
+      { id: "codex/gpt-6.3-astra", provider: "codex", model: "gpt-6.3-astra", lab: "openai", roles: ["planner", "reviewer", "integrator"], tiers: [], reviewerTiers: ["T1", "T2", "T3"] },
       { id: "codex/gpt-6.2-sol", provider: "codex", model: "gpt-6.2-sol", lab: "openai", tiers: ["T2", "T3"], reviewerTiers: ["T2", "T3"] },
       { id: "claude-code/claude-sonnet-5-5", provider: "claude-code", model: "claude-sonnet-5-5", lab: "anthropic", tiers: ["T2", "T3"], reviewerTiers: ["T1", "T2", "T3"] },
       { id: "acp-antigravity/gemini-4-neon", provider: "acp-antigravity", model: "gemini-4-neon", lab: "gemini", tiers: ["T2", "T3"], reviewerTiers: ["T1", "T2", "T3"] },
@@ -67,9 +67,9 @@ function buildRoleCatalogDocument(
         override: overrides.coordenador ?? null,
       },
       integrador: {
-        template: "codex/gpt-6.2-astra",
+        template: "codex/gpt-6.3-astra",
         suplentes: [],
-        permitidos: ["codex/gpt-6.2-astra", "codex/gpt-6.2-sol"],
+        permitidos: ["codex/gpt-6.3-astra", "codex/gpt-6.2-sol"],
         raciocinio: "medium",
         override: overrides.integrador ?? null,
       },
@@ -1042,7 +1042,7 @@ it("exports the H4 scheduling policy through the templates CLI and typed RPC", a
       peixe: "claude-code/claude-sonnet-5-5",
       revisor: "acp-antigravity/gemini-4-neon",
       coordenador: "claude-code/claude-opus-5-5",
-      integrador: "codex/gpt-6.2-astra",
+      integrador: "codex/gpt-6.3-astra",
       executorReserveOnly: ["acp-antigravity/gemini-4-neon"],
       reasoningByModel: { "claude-code/claude-opus-5-5": "medium" },
       serviceTierByProvider: { codex: "fast" },
@@ -1148,7 +1148,7 @@ it("retains the selected template but retires legacy KV overrides even when old 
   expect(cli.activeTemplateId).toBe("quality");
   expect(cli.roleOverrides).toEqual({});
   expect(cli.templates.find(({ id }: { id: string }) => id === "quality").roles).toMatchObject({
-    worker: "claude-code/claude-opus-5-5", integrator: "codex/gpt-6.2-astra",
+    worker: "claude-code/claude-opus-5-5", integrator: "codex/gpt-6.3-astra",
   });
   expect(await kv.get("harness:team")).toEqual({
     activeTemplateId: "quality", roleOverrides: {}, executionPolicy: executionPolicyDefaults, cascadeRevision: 1,
@@ -1159,7 +1159,7 @@ it("serves live templates and consistent effective policies to CLI and team RPCs
   const ids = [
     "claude-code/claude-sonnet-5-5", "claude-code/claude-sonnet-5-1",
     "claude-code/claude-opus-5-5", "codex/gpt-6.2-sol",
-    "codex/gpt-6.2-astra", "codex/gpt-6-luna",
+    "codex/gpt-6.3-astra", "codex/gpt-6-luna",
     "acp-antigravity/gemini-4-neon", "acp-antigravity/gemini-4-hydrogen", "claude-code/claude-haiku-5-5",
   ];
   const discovered = ids.map((id) => {
@@ -1498,7 +1498,7 @@ it("assigns and prepares live coding models from distinct labs with only live ov
     { providerId: "nvidia", model: "openai/whisper-large-v3" },
   ];
   const bb = { sdk: { providers: { models: async () => discovered } } } as unknown as Parameters<typeof plugin>[0];
-  const phantomReviewer = "codex/gpt-6.2-astra";
+  const phantomReviewer = "codex/gpt-6.3-astra";
   const author = {
     modelId: "acp-opencode-zai/zai-coding-plan/glm-5.4", lab: "zai",
     provider: "acp-opencode-zai", model: "zai-coding-plan/glm-5.4",
@@ -2280,7 +2280,7 @@ it("selects an eligible live Coordinator when its policy provider is excluded", 
     store: createHarnessStore(memoryKv()), spawnThread,
     probe: { listPlugins: async () => [], listProviderModels: async () => [
       { id: "claude-code/claude-opus-5-5", provider: "claude-code", model: "claude-opus-5-5" },
-      { id: "codex/gpt-6.2-astra", provider: "codex", model: "gpt-6.2-astra" },
+      { id: "codex/gpt-6.3-astra", provider: "codex", model: "gpt-6.3-astra" },
       { id: "codex/gpt-6.2-sol", provider: "codex", model: "gpt-6.2-sol" },
     ] },
   });
@@ -2290,7 +2290,7 @@ it("selects an eligible live Coordinator when its policy provider is excluded", 
   } });
   expect(result).toMatchObject({ executed: true });
   expect(spawnThread.mock.calls[0][0]).toEqual([
-    "thread", "spawn", "--provider", "codex", "--model", "gpt-6.2-astra",
+    "thread", "spawn", "--provider", "codex", "--model", "gpt-6.3-astra",
     "--title", "Wave follow-up", "--prompt", expect.any(String), "--json", "--parent-self",
   ]);
 });
@@ -4706,18 +4706,18 @@ it("enforces strict C3-2 catalog validation parity across missing, unreadable, i
       const okPath = join(dir, "ok.json");
       await writeFile(okPath, JSON.stringify(buildRoleCatalogDocument({
         coordenador: directOverride,
-        integrador: { modelo: "codex/gpt-6.2-astra", origem: "dono", desde: "2026-12-08", task: null },
+        integrador: { modelo: "codex/gpt-6.3-astra", origem: "dono", desde: "2026-12-08", task: null },
         peixe: { modelo: "codex/gpt-6.2-sol", origem: "dono", desde: "2026-12-08", task: "EX-250" },
-        revisor: { modelo: "codex/gpt-6.2-astra", origem: "dono", desde: "2026-12-08", task: "H3D-42" },
+        revisor: { modelo: "codex/gpt-6.3-astra", origem: "dono", desde: "2026-12-08", task: "H3D-42" },
       })), "utf8");
       const svc = makeSvc(okPath);
       expect(await svc.team_get(null)).toMatchObject({
         catalog: { state: "ok", error: null },
         roleOverrides: {
           coordinator: "acp-opencode-zai/zai-coding-plan/glm-5.4",
-          integrator: "codex/gpt-6.2-astra",
+          integrator: "codex/gpt-6.3-astra",
           worker: "codex/gpt-6.2-sol",
-          reviewer: "codex/gpt-6.2-astra",
+          reviewer: "codex/gpt-6.3-astra",
         },
       });
       expect(await svc.plan_assign({ content: plan })).toMatchObject({ ok: true });
@@ -4730,10 +4730,10 @@ it("enforces strict C3-2 catalog validation parity across missing, unreadable, i
       ["invalid-task-key", { coordenador: { modelo: "acp-opencode-zai/zai-coding-plan/glm-5.4", origem: "dono", desde: "2026-12-08", task: "abc" } }],
       ["invalid-origem-auto", { coordenador: { modelo: "acp-opencode-zai/zai-coding-plan/glm-5.4", origem: "auto", desde: "2026-12-08", task: "EX-250" } }],
       ["missing-provenance", { coordenador: { modelo: "acp-opencode-zai/zai-coding-plan/glm-5.4" } }],
-      ["peixe-planner-only", { peixe: { modelo: "codex/gpt-6.2-astra", origem: "dono", desde: "2026-12-08", task: null } }],
+      ["peixe-planner-only", { peixe: { modelo: "codex/gpt-6.3-astra", origem: "dono", desde: "2026-12-08", task: null } }],
       ["integrador-no-capability", { integrador: { modelo: "sample/planner-only", origem: "dono", desde: "2026-12-08", task: null } }],
       ["task-model-outside-permitidos", { coordenador: { modelo: "codex/gpt-6.2-sol", origem: "dono", desde: "2026-12-08", task: "EX-250" } }],
-      ["task-model-outside-executores-ref", { peixe: { modelo: "codex/gpt-6.2-astra", origem: "dono", desde: "2026-12-08", task: "EX-250" } }],
+      ["task-model-outside-executores-ref", { peixe: { modelo: "codex/gpt-6.3-astra", origem: "dono", desde: "2026-12-08", task: "EX-250" } }],
       ["task-model-missing-from-models", { coordenador: { modelo: "unknown/model-x", origem: "dono", desde: "2026-12-08", task: "EX-250" } }],
     ];
     for (const [name, overridePatch] of invalidCases) {
@@ -5078,7 +5078,7 @@ it("templates --json exports cascadeModels metadata including owner-selected dyn
       probe: {
         listPlugins: async () => [],
         listProviderModels: async () => [
-          { id: "codex/gpt-6.3-astra", provider: "codex", model: "gpt-6.3-astra", label: "GPT 6.3 Astra" },
+          { id: "codex/gpt-6.3-sol", provider: "codex", model: "gpt-6.3-sol", label: "GPT 6.3 Sol" },
           { id: "acp-antigravity/gemini-4-carbon", provider: "acp-antigravity", model: "gemini-4-carbon", label: "Gemini 4 Carbon" },
           { id: "claude-code/opus", provider: "claude-code", model: "opus" },
           { id: "claude-code/claude-fable-5-1[1m]", provider: "claude-code", model: "claude-fable-5-1[1m]" },
@@ -5088,7 +5088,7 @@ it("templates --json exports cascadeModels metadata including owner-selected dyn
     await service.team_set_cascade({
       list: "workerCascade",
       entries: [
-        { modelId: "codex/gpt-6.3-astra", enabled: true },
+        { modelId: "codex/gpt-6.3-sol", enabled: true },
         { modelId: "acp-antigravity/gemini-4-carbon", enabled: true },
       ],
     });
@@ -5096,13 +5096,13 @@ it("templates --json exports cascadeModels metadata including owner-selected dyn
     expect(out.exitCode).toBe(0);
     const parsed = JSON.parse(out.stdout!);
     expect(Array.isArray(parsed.cascadeModels)).toBe(true);
-    const astra = parsed.cascadeModels.find((m: { id: string }) => m.id === "codex/gpt-6.3-astra");
-    expect(astra).toEqual({
-      id: "codex/gpt-6.3-astra",
+    const sol = parsed.cascadeModels.find((m: { id: string }) => m.id === "codex/gpt-6.3-sol");
+    expect(sol).toEqual({
+      id: "codex/gpt-6.3-sol",
       provider: "codex",
-      model: "gpt-6.3-astra",
+      model: "gpt-6.3-sol",
       lab: "openai",
-      label: "GPT 6.3 Astra",
+      label: "GPT 6.3 Sol",
       tiers: ["T1", "T2", "T3"],
       reviewerTiers: ["T1", "T2", "T3"],
       dynamic: true,
@@ -5258,7 +5258,7 @@ it("enforces role eligibility in team_set_override matching setCascade without m
     const before = await service.team_get(null);
 
     // (a) review-only model (tiers: []) is rejected for worker without mutating workerCascade/reserveCascade
-    await expect(service.team_set_override({ role: "worker", modelId: "codex/gpt-6.2-astra" }))
+    await expect(service.team_set_override({ role: "worker", modelId: "codex/gpt-6.3-astra" }))
       .rejects.toThrow("Model is not eligible for workerCascade");
     // (b) disabled model in roleCatalog is rejected without mutating cascades
     await expect(service.team_set_override({ role: "worker", modelId: "codex/gpt-6-luna" }))
@@ -5281,9 +5281,9 @@ it("enforces role eligibility in team_set_override matching setCascade without m
     expect(afterWorker.cascades!.reserveCascade).toEqual([]);
 
     // (d) review-only model with reviewerTiers stays allowed for reviewerCascade
-    await service.team_set_override({ role: "reviewer", modelId: "codex/gpt-6.2-astra" });
+    await service.team_set_override({ role: "reviewer", modelId: "codex/gpt-6.3-astra" });
     const afterReviewer = await service.team_get(null);
-    expect(afterReviewer.cascades!.reviewerCascade[0]).toEqual({ modelId: "codex/gpt-6.2-astra", enabled: true });
+    expect(afterReviewer.cascades!.reviewerCascade[0]).toEqual({ modelId: "codex/gpt-6.3-astra", enabled: true });
   });
 });
 
