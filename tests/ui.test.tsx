@@ -43,6 +43,7 @@ import type {
   DecisorListResult,
   GuardResult,
   HarnessAlert,
+  OverrideRoleId,
   OverviewResult,
   TeamResult,
 } from "../src/ui/shared";
@@ -173,6 +174,9 @@ function createBackend(options: {
   storedCascades?: Cascades;
   integrations?: OverviewResult["integrations"];
   roleGuide?: TeamResult["roleGuide"];
+  catalog?: { state: string; error: string | null };
+  pendingCatalogOverrides?: Array<{ role: OverrideRoleId; modelId: string }>;
+  applyTemplatePendingCatalogOverrides?: Array<{ role: OverrideRoleId; modelId: string }>;
 } = {}) {
   let locale: "en" | "pt" = options.locale ?? "en";
   let watchdogConfig = { ...DEFAULT_WATCHDOG_CONFIG };
@@ -279,7 +283,17 @@ function createBackend(options: {
       return { locale };
     }),
     team_get: vi.fn((): TeamResult & { executionPolicy: typeof executionPolicy } => (
-      { ...teamView(), executionPolicy, models, templates, roleGuide: options.roleGuide ?? roleGuide, cascadeVersion: 1, ...cascadeView() }
+      {
+        ...teamView(),
+        executionPolicy,
+        models,
+        templates,
+        roleGuide: options.roleGuide ?? roleGuide,
+        cascadeVersion: 1,
+        ...cascadeView(),
+        ...(options.catalog !== undefined ? { catalog: options.catalog } : {}),
+        ...(options.pendingCatalogOverrides !== undefined ? { pendingCatalogOverrides: options.pendingCatalogOverrides } : {}),
+      }
     )),
     team_set_cascade: vi.fn((input: { list: keyof Cascades; entries: Cascades[keyof Cascades]; expectedRevision?: number }) => {
       if (input.expectedRevision !== undefined && input.expectedRevision !== cascadeRevision) throw new Error("Cascade revision changed");
@@ -299,12 +313,22 @@ function createBackend(options: {
     team_apply_template: vi.fn((input: { templateId: string; clearOverrides?: boolean }) => {
       activeTemplateId = input.templateId;
       if (input.clearOverrides === true) overrides = {};
-      return teamView();
+      const pending = input.clearOverrides === true && options.applyTemplatePendingCatalogOverrides !== undefined
+        ? options.applyTemplatePendingCatalogOverrides
+        : undefined;
+      return {
+        ...teamView(),
+        ...(options.catalog !== undefined ? { catalog: options.catalog } : {}),
+        ...(pending !== undefined ? { pendingCatalogOverrides: pending } : {}),
+      };
     }),
     team_set_override: vi.fn((input: { role: string; modelId: string | null }) => {
       if (input.modelId === null) delete overrides[input.role];
       else overrides[input.role] = input.modelId;
-      return teamView();
+      return {
+        ...teamView(),
+        ...(options.catalog !== undefined ? { catalog: options.catalog } : {}),
+      };
     }),
     decisor_triage: vi.fn((input: { request: string }) => {
       const record = triageRequest(input.request);
@@ -1031,6 +1055,100 @@ describe("Team & Templates", () => {
     expect(await view.findByRole("dialog")).toBeInTheDocument();
     for (const entry of roleGuide) expect(within(view.getByRole("dialog")).getByRole("button", { name: entry.title.pt })).toBeInTheDocument();
     expect(roleGuide).toHaveLength(7);
+  });
+
+  describe("HAR-358/359 Git catalog read-only roles and status", () => {
+    it("marks the 6 Git-catalog roles read-only without selects or Reset buttons when team.catalog is ok", async () => {
+      const backend = createBackend({ catalog: { state: "ok", error: null } });
+      const view = await mount(backend);
+      openTab(view, "team");
+      const table = await view.findByRole("table");
+      expect(within(table).queryAllByRole("combobox")).toHaveLength(0);
+      expect(within(table).queryAllByRole("button", { name: "Reset" })).toHaveLength(0);
+      expect(view.getByText(/Git model catalog: ok/)).toBeInTheDocument();
+
+      const title = (id: string) => roleGuide.find((entry) => entry.id === id)?.title.en ?? "";
+      for (const roleId of ["coordinator", "integrator", "reviewer", "worker", "triager", "arbiter"] as const) {
+        const row = within(table).getByText(title(roleId)).closest("tr") as HTMLElement;
+        expect(within(row).queryByRole("combobox")).toBeNull();
+        expect(within(row).queryByRole("button", { name: "Reset" })).toBeNull();
+        expect(within(row).getByText(/Git catalog \(read-only\)/)).toBeInTheDocument();
+        const defaultId = templates[0].roles[roleId];
+        const expectedModel = models.find((model) => model.id === defaultId);
+        expect(row).toHaveTextContent(expectedModel ? expectedModel.label : defaultId);
+      }
+
+      const workerRow = within(table).getByText(title("worker")).closest("tr") as HTMLElement;
+      const reviewerRow = within(table).getByText(title("reviewer")).closest("tr") as HTMLElement;
+      expect(workerRow).toHaveTextContent(/Model cascades/);
+      expect(reviewerRow).toHaveTextContent(/Model cascades/);
+      expect(backend.calls.filter((call) => call.method === "team_set_override")).toHaveLength(0);
+    });
+
+    it("renders an alert with the catalog state and error when team.catalog state is not ok", async () => {
+      const backend = createBackend({ catalog: { state: "error", error: "catalog parse failed" } });
+      const view = await mount(backend);
+      openTab(view, "team");
+      const alert = await view.findByRole("alert");
+      expect(alert).toHaveTextContent(/error/i);
+      expect(alert).toHaveTextContent("catalog parse failed");
+    });
+
+    it.each([
+      ["en", "Pending Git catalog overrides", "Coordinator", "Clear role overrides"],
+      ["pt", "Substituições pendentes do catálogo Git", "Coordenador", "Limpar substituições de papéis"],
+    ] as const)(
+      "preserves overrides on template switch and shows pendingCatalogOverrides after explicit clearOverrides reload in %s",
+      async (locale, heading, coordinatorTitle, clearButtonLabel) => {
+        const pending = [{ role: "coordinator" as OverrideRoleId, modelId: "codex/gpt-6.2-sol" }];
+        // 1. From team_get directly when supplied
+        const backendFromGet = createBackend({
+          locale,
+          catalog: { state: "ok", error: null },
+          pendingCatalogOverrides: pending,
+        });
+        const view1 = await mount(backendFromGet);
+        openTab(view1, "team");
+        const headingEl1 = await view1.findByText(heading);
+        const notice1 = headingEl1.closest("[role='status']") as HTMLElement;
+        expect(notice1).not.toBeNull();
+        expect(within(notice1).getByText("codex/gpt-6.2-sol")).toBeInTheDocument();
+        expect(within(notice1).getByText(coordinatorTitle)).toBeInTheDocument();
+        cleanup();
+
+        // 2. Switching template preserves overrides (no clearOverrides) -> no pending notice;
+        //    explicit clearOverrides action sends clearOverrides: true and preserves the notice across team_get reload
+        const backendFromApply = createBackend({
+          locale,
+          catalog: { state: "ok", error: null },
+          applyTemplatePendingCatalogOverrides: pending,
+        });
+        const view2 = await mount(backendFromApply);
+        openTab(view2, "team");
+        const target = templates[2];
+        fireEvent.click(await view2.findByText(locale === "pt" ? target.name.pt : target.name.en));
+        await waitFor(() => expect(backendFromApply.state().activeTemplateId).toBe(target.id));
+        expect(backendFromApply.calls.filter((call) => call.method === "team_apply_template")).toEqual([
+          { method: "team_apply_template", input: { templateId: target.id } },
+        ]);
+        expect(view2.queryByText(heading)).toBeNull();
+
+        const teamGetCountBeforeClear = backendFromApply.calls.filter((call) => call.method === "team_get").length;
+        fireEvent.click(view2.getByRole("button", { name: clearButtonLabel }));
+        await waitFor(() =>
+          expect(backendFromApply.calls.filter((call) => call.method === "team_get").length).toBeGreaterThan(teamGetCountBeforeClear),
+        );
+        expect(backendFromApply.calls.filter((call) => call.method === "team_apply_template").at(-1)).toEqual({
+          method: "team_apply_template",
+          input: { templateId: target.id, clearOverrides: true },
+        });
+        const headingEl2 = await view2.findByText(heading);
+        const notice2 = headingEl2.closest("[role='status']") as HTMLElement;
+        expect(notice2).not.toBeNull();
+        expect(within(notice2).getByText("codex/gpt-6.2-sol")).toBeInTheDocument();
+        expect(within(notice2).getByText(coordinatorTitle)).toBeInTheDocument();
+      },
+    );
   });
 });
 
