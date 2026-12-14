@@ -10,6 +10,14 @@ import type {
   PoolCapacitySnapshot,
 } from "./types";
 
+declare module "./types" {
+  interface DiscoveredProviderModel {
+    supportedReasoningEfforts?: string[];
+    defaultReasoningEffort?: string;
+    supportedServiceTiers?: string[];
+  }
+}
+
 const integrationIds = ["crew", "firstmate-crew", "account-pool-balanced"] as const;
 const graphStudioId = "graph-studio";
 const poolId = "account-pool-balanced";
@@ -175,16 +183,48 @@ async function readPoolCapacity(probe: BbRuntimeProbe, installedId: string, sour
   return undefined;
 }
 
+function normalizeCapabilityList(raw: unknown, objectKey: "reasoningEffort" | "id"): string[] | undefined {
+  if (!Array.isArray(raw)) return undefined;
+  const seen = new Set<string>();
+  const out: string[] = [];
+  for (const item of raw) {
+    const candidate = typeof item === "string"
+      ? item.trim()
+      : (item !== null && typeof item === "object" && objectKey in item
+        && typeof (item as Record<string, unknown>)[objectKey] === "string")
+        ? ((item as Record<string, unknown>)[objectKey] as string).trim()
+        : "";
+    if (candidate && !seen.has(candidate)) {
+      seen.add(candidate);
+      out.push(candidate);
+    }
+  }
+  return out;
+}
+
 function normalizeModels(models: DiscoveredProviderModel[]): DiscoveredProviderModel[] {
   if (!Array.isArray(models)) throw new TypeError("Expected a list of provider models.");
   const byId = new Map<string, DiscoveredProviderModel>();
   for (const entry of models) {
     if (!entry) continue;
-    const { id, provider, model, label } = entry;
+    const { id, provider, model, label, supportedReasoningEfforts, defaultReasoningEffort, supportedServiceTiers } = entry;
     if (typeof provider !== "string" || !/^[^/\s]+$/.test(provider)
       || typeof model !== "string" || !/^[^/\s]+(?:\/[^/\s]+)*$/.test(model)
       || id !== `${provider}/${model}` || byId.has(id)) continue;
-    byId.set(id, typeof label === "string" ? { id, provider, model, label } : { id, provider, model });
+    const efforts = normalizeCapabilityList(supportedReasoningEfforts, "reasoningEffort");
+    const defaultEffort = typeof defaultReasoningEffort === "string" && defaultReasoningEffort.trim()
+      ? defaultReasoningEffort.trim()
+      : undefined;
+    const tiers = normalizeCapabilityList(supportedServiceTiers, "id");
+    byId.set(id, {
+      id,
+      provider,
+      model,
+      ...(typeof label === "string" ? { label } : {}),
+      ...(efforts !== undefined ? { supportedReasoningEfforts: efforts } : {}),
+      ...(defaultEffort !== undefined ? { defaultReasoningEffort: defaultEffort } : {}),
+      ...(tiers !== undefined ? { supportedServiceTiers: tiers } : {}),
+    });
   }
   return [...byId.values()];
 }

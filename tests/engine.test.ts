@@ -836,4 +836,78 @@ waves:
       },
     })).toThrow(/owner_cascade_empty/);
   });
+
+  it("applies per-position reasoningEffort (default medium) and serviceTier (default fast when supported, never fast when unsupported)", () => {
+    const plan = exampleWave(exampleTask({ tier: "T3" }));
+    const sol = {
+      ...DEFAULT_MODELS.find((m) => m.id === "codex/gpt-6.2-sol")!,
+      supportedReasoningEfforts: ["low", "medium", "high", "max"],
+      defaultReasoningEffort: "low",
+      supportedServiceTiers: ["fast"],
+    };
+    const sonnet = {
+      ...DEFAULT_MODELS.find((m) => m.id === "claude-code/claude-sonnet-5-5")!,
+      supportedReasoningEfforts: ["low", "medium", "high"],
+      defaultReasoningEffort: "medium",
+      supportedServiceTiers: [] as string[],
+    };
+    const models = [sol, sonnet];
+
+    // Defaults: medium effort + fast serviceTier on sol; medium + no serviceTier on sonnet
+    const defaults = assignWave(plan, {
+      models,
+      dualReview: false,
+      cascades: {
+        workerCascade: [{ modelId: sol.id, enabled: true }],
+        reserveCascade: [],
+        reviewerCascade: [{ modelId: sonnet.id, enabled: true, serviceTier: "fast" }],
+      },
+    });
+    expect(defaults.assignments[0].author.reasoning).toBe("medium");
+    expect(defaults.assignments[0].author.serviceTier).toBe("fast");
+    expect(defaults.assignments[0].reviewers[0].reasoning).toBe("medium");
+    expect(defaults.assignments[0].reviewers[0].serviceTier).toBeUndefined();
+
+    // Explicit effort "max" + auto serviceTier -> "default"
+    const custom = assignWave(plan, {
+      models,
+      dualReview: false,
+      cascades: {
+        workerCascade: [{ modelId: sol.id, enabled: true, reasoningEffort: "max", serviceTier: "auto" }],
+        reserveCascade: [],
+        reviewerCascade: [{ modelId: sonnet.id, enabled: true, reasoningEffort: "high" }],
+      },
+    });
+    expect(custom.assignments[0].author.reasoning).toBe("max");
+    expect(custom.assignments[0].author.serviceTier).toBe("default");
+    expect(custom.assignments[0].reviewers[0].reasoning).toBe("high");
+    expect(custom.lotReview.reviewers[0].reasoning).toBe("high");
+
+    // Auto effort uses model's defaultReasoningEffort ("low" on sol)
+    const autoEffort = assignWave(plan, {
+      models,
+      dualReview: false,
+      cascades: {
+        workerCascade: [{ modelId: sol.id, enabled: true, reasoningEffort: "auto" }],
+        reserveCascade: [],
+        reviewerCascade: [{ modelId: sonnet.id, enabled: true }],
+      },
+    });
+    expect(autoEffort.assignments[0].author.reasoning).toBe("low");
+
+    // Omitted supportedServiceTiers metadata never emits "fast" even when requested
+    const unknownTierSonnet = { ...DEFAULT_MODELS.find((m) => m.id === "claude-code/claude-sonnet-5-5")! };
+    delete unknownTierSonnet.supportedServiceTiers;
+    const unknownTier = assignWave(plan, {
+      models: [sol, unknownTierSonnet],
+      dualReview: false,
+      cascades: {
+        workerCascade: [{ modelId: unknownTierSonnet.id, enabled: true, serviceTier: "fast" }],
+        reserveCascade: [],
+        reviewerCascade: [{ modelId: sol.id, enabled: true }],
+      },
+    });
+    expect(unknownTier.assignments[0].author.serviceTier).toBeUndefined();
+    expect(unknownTier.assignments[0].reviewers[0].serviceTier).toBe("fast");
+  });
 });

@@ -28,7 +28,7 @@ import {
   parsePlanContract, planContractSchema, selectCoordinatorFallback,
   profileIdSchema, resolveTeamTemplates, roleGuideEntrySchema, summarizeTriageTelemetry, schedulingTemplateSchema, withSchedulingPolicy,
   triageRecordSchema, triageRequest, triageVariantSchema, validatePlanContract,
-  taskAssignmentSchema, tierSchema, validationResultSchema, waveAssignmentResultSchema,
+  serviceTierSchema, taskAssignmentSchema, tierSchema, validationResultSchema, waveAssignmentResultSchema,
   type CatalogModel, type Tier,
 } from "./src/engine";
 import {
@@ -240,6 +240,7 @@ const preparedDispatchSchema = z.discriminatedUnion("ready", [
       workspace: z.object({ mode: DispatchWorkspaceModeSchema, target: z.string().nullable(), spawnArgs: strings }),
       skills: z.object({ skillNames: strings, skillPaths: strings, promptAppendix: z.string() }),
       ...taskAssignmentSchema.pick({ author: true, reviewers: true, warnings: true }).shape,
+      serviceTier: serviceTierSchema.nullable().optional(),
       requiresBlindReview: z.boolean(),
       promptFilePath: z.string(), promptText: z.string(), spawnArgs: strings,
     })),
@@ -563,6 +564,9 @@ const modelRowSchema = z.object({
   id: z.string().optional(), provider: z.string().optional(), providerId: z.string().optional(),
   routeProviderId: z.string().optional(), model: z.string().optional(),
   label: z.string().optional(), displayName: z.string().optional(),
+  supportedReasoningEfforts: z.array(z.unknown()).optional(),
+  defaultReasoningEffort: z.string().optional(),
+  supportedServiceTiers: z.array(z.unknown()).optional(),
 });
 const providerRowSchema = z.object({
   id: z.string().min(1), available: z.boolean().optional(), models: z.array(z.unknown()).optional(),
@@ -606,6 +610,25 @@ function* crewAttentionFromOverview(projectId: string, overview: unknown): Itera
   }
 }
 
+function extractCapabilityValues(raw: unknown[] | undefined, key: "reasoningEffort" | "id"): string[] | undefined {
+  if (!Array.isArray(raw)) return undefined;
+  const seen = new Set<string>();
+  const out: string[] = [];
+  for (const item of raw) {
+    const value = typeof item === "string"
+      ? item.trim()
+      : (item !== null && typeof item === "object" && key in item
+        && typeof (item as Record<string, unknown>)[key] === "string")
+        ? ((item as Record<string, unknown>)[key] as string).trim()
+        : "";
+    if (value && !seen.has(value)) {
+      seen.add(value);
+      out.push(value);
+    }
+  }
+  return out;
+}
+
 function normalizeModels(entries: unknown[], providerId?: string) {
   return entries.flatMap((entry) => {
     const { data } = modelRowSchema.safeParse(entry);
@@ -618,7 +641,18 @@ function normalizeModels(entries: unknown[], providerId?: string) {
     const model = modelId.startsWith(provider + "/") ? modelId.slice(provider.length + 1) : modelId;
     if (!/^[^/\s]+(?:\/[^/\s]+)*$/.test(model)) return [];
     const label = data.label ?? data.displayName;
-    return [{ id: `${provider}/${model}`, provider, model, ...(label ? { label } : {}) }];
+    const supportedReasoningEfforts = extractCapabilityValues(data.supportedReasoningEfforts, "reasoningEffort");
+    const defaultReasoningEffort = data.defaultReasoningEffort?.trim() || undefined;
+    const supportedServiceTiers = extractCapabilityValues(data.supportedServiceTiers, "id");
+    return [{
+      id: `${provider}/${model}`,
+      provider,
+      model,
+      ...(label ? { label } : {}),
+      ...(supportedReasoningEfforts !== undefined ? { supportedReasoningEfforts } : {}),
+      ...(defaultReasoningEffort !== undefined ? { defaultReasoningEffort } : {}),
+      ...(supportedServiceTiers !== undefined ? { supportedServiceTiers } : {}),
+    }];
   });
 }
 
@@ -2460,6 +2494,26 @@ export function createHarnessService({
         const reason = ineligibleReason(input.list, modelId);
         if (reason !== null) throw new Error(`${reason} (turn it off or remove it first)`);
       }
+      // Fail-closed validation of per-position reasoningEffort and serviceTier against known model capabilities.
+      const catalogById = new Map(catalog.map((model) => [model.id, model]));
+      for (const entry of input.entries) {
+        const model = catalogById.get(entry.modelId);
+        if (!model) continue;
+        if (entry.reasoningEffort && entry.reasoningEffort !== "auto" && model.supportedReasoningEfforts !== undefined) {
+          if (!model.supportedReasoningEfforts.includes(entry.reasoningEffort)) {
+            throw new Error(
+              `Unsupported reasoningEffort "${entry.reasoningEffort}" for ${entry.modelId}; supported: ${model.supportedReasoningEfforts.join(", ") || "none"}`,
+            );
+          }
+        }
+        if (entry.serviceTier === "fast" && model.supportedServiceTiers !== undefined) {
+          if (!model.supportedServiceTiers.includes("fast")) {
+            throw new Error(
+              `Unsupported serviceTier "fast" for ${entry.modelId}; supported: ${model.supportedServiceTiers.join(", ") || "none"}`,
+            );
+          }
+        }
+      }
       const resulting = cascadesSchema.parse(Object.fromEntries(CASCADE_LISTS.map((list) => [
         list,
         list === input.list ? cascades[list] : cascades[list].map((entry) =>
@@ -3770,9 +3824,12 @@ export function createHarnessService({
           const reason = checkEligibility(promoteList, modelId);
           if (reason !== null) throw new Error(reason);
           const cascades = stored.cascades ?? buildSeedCascades(stored, catalog, liveCodingModels, roleCatalog);
+          const existingEntry = cascades[promoteList].find((entry) => entry.modelId === modelId)
+            ?? (promoteList === "workerCascade" ? cascades.reserveCascade.find((entry) => entry.modelId === modelId) : undefined);
+          const promotedEntry = existingEntry ? { ...existingEntry, enabled: true } : { modelId, enabled: true };
           const next = cascadesSchema.parse({
             ...cascades,
-            [promoteList]: [{ modelId, enabled: true }, ...cascades[promoteList].filter((entry) => entry.modelId !== modelId)],
+            [promoteList]: [promotedEntry, ...cascades[promoteList].filter((entry) => entry.modelId !== modelId)],
             // A worker promoted from the reserve moves out of it: the lists cannot overlap.
             ...(promoteList === "workerCascade" ? { reserveCascade: cascades.reserveCascade.filter((entry) => entry.modelId !== modelId) } : {}),
           });

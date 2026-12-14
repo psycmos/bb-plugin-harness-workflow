@@ -116,6 +116,9 @@ export function buildSpawnArgv(spec: SpawnArgvSpec): string[] {
     "--reasoning-level",
     spec.reasoningLevel,
   ];
+  if (spec.serviceTier && spec.serviceTier !== "default") {
+    argv.push("--service-tier", spec.serviceTier);
+  }
   if (spec.parentThreadId === undefined) argv.push("--parent-self");
   else if (spec.parentThreadId !== null) argv.push("--parent-thread", spec.parentThreadId);
   argv.push("--json", ...spec.workspace.spawnArgs);
@@ -167,6 +170,7 @@ export function computeDispatchReceiptHash(payload: DispatchReceiptPayload): str
       model: unit.model,
       lab: unit.lab,
       reasoningLevel: unit.reasoningLevel,
+      ...(unit.serviceTier !== undefined && unit.serviceTier !== null ? { serviceTier: unit.serviceTier } : {}),
       requiresBlindReview: unit.requiresBlindReview,
       skillNames: [...unit.skillNames],
     })),
@@ -495,6 +499,9 @@ export function prepareDispatch(
       model: assignment.author.model,
       lab: assignment.author.lab,
       reasoningLevel: assignment.author.reasoning,
+      ...(assignment.author.serviceTier !== undefined && assignment.author.serviceTier !== null
+        ? { serviceTier: assignment.author.serviceTier }
+        : {}),
       requiresBlindReview,
       skillNames: skills.skillNames,
     };
@@ -549,6 +556,7 @@ export function prepareDispatch(
       provider: assignment.author.provider,
       model: assignment.author.model,
       reasoningLevel: assignment.author.reasoning,
+      ...(assignment.author.serviceTier !== undefined ? { serviceTier: assignment.author.serviceTier } : {}),
       workspace,
       kind: unit.kind,
       projectId,
@@ -567,6 +575,7 @@ export function prepareDispatch(
       skills,
       author: assignment.author,
       reviewers: assignment.reviewers,
+      ...(assignment.author.serviceTier !== undefined ? { serviceTier: assignment.author.serviceTier } : {}),
       requiresBlindReview,
       promptFilePath,
       promptText,

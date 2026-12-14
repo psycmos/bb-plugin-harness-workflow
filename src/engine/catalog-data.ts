@@ -94,9 +94,11 @@ export const DEFAULT_MODELS: readonly CatalogModel[] = [
   luna, sol, sonnet, opus, haiku, astra, neon, glm, glmFlash, ifm,
 ];
 
+export const DEFAULT_REASONING_EFFORT = "medium" as const;
+
 export const H4_SCHEDULING_DEFAULTS = {
   executorReserveOnly: [neon.id],
-  reasoningByModel: { [opus.id]: "medium" },
+  reasoningByModel: { [opus.id]: DEFAULT_REASONING_EFFORT },
   serviceTierByProvider: { codex: "fast" },
 } as const;
 

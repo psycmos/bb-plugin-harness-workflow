@@ -9,7 +9,17 @@ export type CascadeList = typeof CASCADE_LISTS[number];
 // D-H5-1 = (a): only these labs start ON in the seed; every other lab starts OFF.
 export const SEED_ENABLED_LABS = ["anthropic", "openai"] as const;
 
-export const cascadeEntrySchema = z.strictObject({ modelId: z.string().min(1), enabled: z.boolean() });
+export const cascadeServiceTierSchema = z.enum(["default", "fast", "auto"]);
+export type CascadeServiceTier = z.infer<typeof cascadeServiceTierSchema>;
+
+export const cascadeReasoningEffortSchema = z.string().trim().min(1).max(40).regex(/^[a-z0-9][a-z0-9._-]*$/i);
+
+export const cascadeEntrySchema = z.strictObject({
+  modelId: z.string().min(1),
+  enabled: z.boolean(),
+  reasoningEffort: cascadeReasoningEffortSchema.nullable().optional(),
+  serviceTier: cascadeServiceTierSchema.nullable().optional(),
+});
 export type CascadeEntry = z.infer<typeof cascadeEntrySchema>;
 
 const cascadeList = z.array(cascadeEntrySchema).max(MAX_CASCADE_ENTRIES).refine(
@@ -87,6 +97,14 @@ export function moveEntry<T>(list: readonly T[], index: number, delta: number): 
 
 export function toggleEntry(list: readonly CascadeEntry[], index: number): CascadeEntry[] {
   return list.map((entry, i) => i === index ? { ...entry, enabled: !entry.enabled } : { ...entry });
+}
+
+export function updateEntry(
+  list: readonly CascadeEntry[],
+  index: number,
+  patch: Partial<Pick<CascadeEntry, "enabled" | "reasoningEffort" | "serviceTier">>,
+): CascadeEntry[] {
+  return list.map((entry, i) => i === index ? { ...entry, ...patch } : { ...entry });
 }
 
 export function resolveCascadeEntries<T extends { modelId: string; enabled: boolean }>(
