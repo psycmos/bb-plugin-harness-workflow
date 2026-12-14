@@ -51,8 +51,8 @@ const haiku = model({
 });
 
 const astra = model({
-  provider: "codex", model: "gpt-6.2-astra", lab: "openai", modelClass: "balanced",
-  tiers: [], reviewerTiers: all, quotaBurn: 3, qualityScore: 87, label: "GPT-6.2 Astra",
+  provider: "codex", model: "gpt-6.3-astra", lab: "openai", modelClass: "balanced",
+  tiers: [], reviewerTiers: all, quotaBurn: 3, qualityScore: 87, label: "GPT-6.3 Astra",
   usageNote: text("Planning, integration and independent review.", "Planeamento, integração e revisão independente."),
   whenToUse: text("Integration or cross-lab review at any tier.", "Integração ou revisão entre laboratórios em qualquer grau."),
   whenNotToUse: text("Task authorship.", "Autoria de tarefas."),

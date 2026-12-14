@@ -1,6 +1,7 @@
 import { parse } from "yaml";
 import { z } from "zod";
 import { resolveLabAlias } from "../lab-aliases";
+import { resolveCascadeEntries } from "./cascade";
 import { DEFAULT_MODELS } from "./catalog-data";
 import { compareModelVersions, isNativeProviderForLab } from "./model-catalog";
 import {
@@ -386,8 +387,14 @@ export function assignWave(
   let authorPool = ranked;
   let reviewerPool = ranked;
   if (cascades) {
-    const workerIds = onOrder([cascades.workerCascade, cascades.reserveCascade]);
-    const reviewerIds = onOrder([cascades.reviewerCascade]);
+    const knownModelIds = new Set(models.map(({ id }) => id));
+    const workerIds = onOrder([
+      resolveCascadeEntries(cascades.workerCascade, knownModelIds),
+      resolveCascadeEntries(cascades.reserveCascade, knownModelIds),
+    ]);
+    const reviewerIds = onOrder([
+      resolveCascadeEntries(cascades.reviewerCascade, knownModelIds),
+    ]);
     if (workerIds.length === 0) throw new Error("owner_cascade_empty: no ON model in the worker/reserve cascades");
     if (reviewerIds.length === 0) throw new Error("owner_cascade_empty: no ON model in the reviewer cascade");
     authorPool = restrict(ranked, workerIds);

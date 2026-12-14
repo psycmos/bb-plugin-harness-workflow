@@ -73,7 +73,7 @@ describe("model catalog", () => {
   it("resolves every template slot against live coding models instead of offline defaults", () => {
     const ids = [
       "claude-code/claude-sonnet-5-5", "claude-code/claude-opus-5-5", "claude-code/claude-fable-5-1",
-      "acp-antigravity/claude-sonnet-5-5", "codex/gpt-6.2-sol", "codex/gpt-6.2-astra",
+      "acp-antigravity/claude-sonnet-5-5", "codex/gpt-6.2-sol", "codex/gpt-6.3-astra",
       "codex/gpt-6-luna", "codex/gpt-5.6-luna", "acp-antigravity/gemini-4-neon",
       "acp-antigravity/gemini-4-hydrogen", "acp-antigravity/gemini-pro-orchestrator",
       "zai-coding-plan/glm-5.4", "zai-coding-plan/glm-5.3",
@@ -93,7 +93,7 @@ describe("model catalog", () => {
     const offline = resolveTeamTemplates(catalog, []);
     expect(offline).toEqual(DEFAULT_TEAM_TEMPLATES);
     expect(offline[0].roles).toEqual({
-      coordinator: "claude-code/claude-opus-5-5", integrator: "codex/gpt-6.2-astra", reviewer: "acp-antigravity/gemini-4-neon",
+      coordinator: "claude-code/claude-opus-5-5", integrator: "codex/gpt-6.3-astra", reviewer: "acp-antigravity/gemini-4-neon",
       worker: "claude-code/claude-sonnet-5-5", triager: "claude-code/claude-sonnet-5-5", arbiter: "claude-code/claude-sonnet-5-5",
     });
     expect(offline[0].roles).not.toBe(DEFAULT_TEAM_TEMPLATES[0].roles);
@@ -180,7 +180,7 @@ describe("model catalog", () => {
 
   it("keeps reviewer-only models out of native authorship and skips GLM at exhausted quota", () => {
     const ids = [
-      "acp-antigravity/gemini-4-neon", "codex/gpt-6.2-astra",
+      "acp-antigravity/gemini-4-neon", "codex/gpt-6.3-astra",
       "acp-opencode-zai/zai-coding-plan/glm-5.4", "codex/gpt-6.2-sol",
     ];
     const models = DEFAULT_MODELS.filter(({ id }) => ids.includes(id));
@@ -301,7 +301,7 @@ describe("wave assignments", () => {
 
   it.each([
     ["codex/gpt-6.2-sol", "codex/gpt-6-astra", "codex/gpt-6.1-sol"],
-    ["codex/gpt-6.2-astra", "codex/gpt-6-astra", "codex/gpt-6.1-sol"],
+    ["codex/gpt-6.3-sol", "codex/gpt-6-sol", "codex/gpt-6.1-sol"],
     ["zai-coding-plan/glm-5.4", "zai-coding-plan/glm-5.3"],
     ["claude-code/claude-sonnet-5-5", "claude-code/claude-fable-5-1"],
     ["claude-code/claude-sonnet-5-5", "acp-antigravity/claude-sonnet-6-1"],
@@ -752,5 +752,88 @@ waves:
     expect(pro?.modelClass).toBe("frontier");
     expect(opus?.modelClass).toBe("frontier");
     expect(mergeDynamicModels([], ["_bad/x"])).toHaveLength(0);
+  });
+
+  it("promotes codex/gpt-6.3-astra as canonical integrator/reviewer and keeps future *-astra dynamic models reviewer-only", () => {
+    const astra = DEFAULT_MODELS.find(({ id }) => id === "codex/gpt-6.3-astra");
+    expect(astra).toBeDefined();
+    expect(astra).toMatchObject({
+      provider: "codex",
+      model: "gpt-6.3-astra",
+      label: "GPT-6.3 Astra",
+      tiers: [],
+      reviewerTiers: ["T1", "T2", "T3"],
+    });
+    expect(DEFAULT_MODELS.some(({ id }) => id === "codex/gpt-6.2-astra")).toBe(false);
+    for (const template of DEFAULT_TEAM_TEMPLATES) {
+      expect(template.roles.integrator).toBe("codex/gpt-6.3-astra");
+    }
+
+    const [futureAstra] = mergeDynamicModels([], ["codex/gpt-6.4-astra"]);
+    expect(futureAstra).toMatchObject({
+      id: "codex/gpt-6.4-astra",
+      lab: "openai",
+      tiers: [],
+      reviewerTiers: ["T1", "T2", "T3"],
+      dynamic: true,
+    });
+
+    const [unknownLabAstra] = mergeDynamicModels([], ["acp-acme/custom-astra"]);
+    expect(unknownLabAstra).toMatchObject({
+      id: "acp-acme/custom-astra",
+      lab: "unknown",
+      tiers: [],
+      reviewerTiers: [],
+      dynamic: true,
+    });
+    expect(() => assignWave(exampleWave(exampleTask({ tier: "T1" })), {
+      models: [...DEFAULT_MODELS, unknownLabAstra],
+      cascades: {
+        workerCascade: [{ modelId: "acp-acme/custom-astra", enabled: true }],
+        reserveCascade: [],
+        reviewerCascade: [{ modelId: "codex/gpt-6.3-astra", enabled: true }],
+      },
+    })).toThrow(/No eligible author/);
+
+    const reviewCheck = assignWave(exampleWave(exampleTask({ tier: "T2" })), {
+      models: [...DEFAULT_MODELS, unknownLabAstra],
+      cascades: {
+        workerCascade: [{ modelId: "claude-code/claude-sonnet-5-5", enabled: true }],
+        reserveCascade: [],
+        reviewerCascade: [{ modelId: "acp-acme/custom-astra", enabled: true }],
+      },
+    });
+    expect(reviewCheck.assignments[0].reviewers).toEqual([]);
+    expect(reviewCheck.lotReview.reviewers).toEqual([]);
+  });
+
+  it("resolves legacy codex/gpt-6.2-astra in stored reviewerCascade to codex/gpt-6.3-astra during assignWave", () => {
+    const plan = exampleWave(exampleTask({ tier: "T2" }));
+    const result = assignWave(plan, {
+      models: DEFAULT_MODELS,
+      cascades: {
+        workerCascade: [{ modelId: "claude-code/claude-sonnet-5-5", enabled: true }],
+        reserveCascade: [],
+        reviewerCascade: [{ modelId: "codex/gpt-6.2-astra", enabled: true }],
+      },
+    });
+    expect(result.assignments[0].reviewers.map(({ modelId }) => modelId)).toEqual(["codex/gpt-6.3-astra"]);
+    expect(result.lotReview.reviewers.map(({ modelId }) => modelId)).toEqual(["codex/gpt-6.3-astra"]);
+    expect(result.lotReview.warnings).toEqual([]);
+  });
+
+  it("keeps explicit codex/gpt-6.3-astra precedence over legacy codex/gpt-6.2-astra in assignWave", () => {
+    const plan = exampleWave(exampleTask({ tier: "T2" }));
+    expect(() => assignWave(plan, {
+      models: DEFAULT_MODELS,
+      cascades: {
+        workerCascade: [{ modelId: "claude-code/claude-sonnet-5-5", enabled: true }],
+        reserveCascade: [],
+        reviewerCascade: [
+          { modelId: "codex/gpt-6.2-astra", enabled: true },
+          { modelId: "codex/gpt-6.3-astra", enabled: false },
+        ],
+      },
+    })).toThrow(/owner_cascade_empty/);
   });
 });
