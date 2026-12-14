@@ -152,6 +152,14 @@ export interface AttentionResolveInput {
   selectedOption?: string | null;
   resolutionNote?: string | null;
 }
+export interface CatalogStatus {
+  state: string;
+  error: string | null;
+}
+export interface PendingCatalogOverride {
+  role: OverrideRoleId;
+  modelId: string;
+}
 export interface TeamResult {
   activeTemplateId: string;
   roleOverrides: Partial<RolePolicy>;
@@ -160,6 +168,8 @@ export interface TeamResult {
   roleGuide: RoleGuideEntry[];
   executionPolicy?: ExecutionPolicy;
   effectivePolicy: EffectivePolicy;
+  catalog?: CatalogStatus;
+  pendingCatalogOverrides?: PendingCatalogOverride[];
 }
 export interface TriageResult {
   record: TriageRecord;
@@ -208,8 +218,14 @@ export type HarnessRpcContract = {
   readonly set_locale: Method<{ locale: Locale }, { locale: Locale }>;
   readonly team_set_execution_policy: Method<Partial<ExecutionPolicy> | { reset: true }, { executionPolicy: ExecutionPolicy }>;
   readonly team_get: Method<null, TeamResult>;
-  readonly team_apply_template: Method<{ templateId: string; clearOverrides?: boolean }, Pick<TeamResult, "activeTemplateId" | "roleOverrides" | "effectivePolicy">>;
-  readonly team_set_override: Method<{ role: OverrideRoleId; modelId: string | null }, Pick<TeamResult, "activeTemplateId" | "roleOverrides" | "effectivePolicy">>;
+  readonly team_apply_template: Method<
+    { templateId: string; clearOverrides?: boolean },
+    Pick<TeamResult, "activeTemplateId" | "roleOverrides" | "effectivePolicy" | "catalog" | "pendingCatalogOverrides">
+  >;
+  readonly team_set_override: Method<
+    { role: OverrideRoleId; modelId: string | null },
+    Pick<TeamResult, "activeTemplateId" | "roleOverrides" | "effectivePolicy" | "catalog">
+  >;
   readonly decisor_triage: Method<{ request: string }, TriageResult>;
   readonly decisor_list: Method<null, DecisorListResult>;
   readonly decisor_clear: Method<null, { cleared: boolean }>;
