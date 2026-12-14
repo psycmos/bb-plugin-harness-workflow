@@ -894,5 +894,20 @@ waves:
       },
     });
     expect(autoEffort.assignments[0].author.reasoning).toBe("low");
+
+    // Omitted supportedServiceTiers metadata never emits "fast" even when requested
+    const unknownTierSonnet = { ...DEFAULT_MODELS.find((m) => m.id === "claude-code/claude-sonnet-5-5")! };
+    delete unknownTierSonnet.supportedServiceTiers;
+    const unknownTier = assignWave(plan, {
+      models: [sol, unknownTierSonnet],
+      dualReview: false,
+      cascades: {
+        workerCascade: [{ modelId: unknownTierSonnet.id, enabled: true, serviceTier: "fast" }],
+        reserveCascade: [],
+        reviewerCascade: [{ modelId: sol.id, enabled: true }],
+      },
+    });
+    expect(unknownTier.assignments[0].author.serviceTier).toBeUndefined();
+    expect(unknownTier.assignments[0].reviewers[0].serviceTier).toBe("fast");
   });
 });

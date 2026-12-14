@@ -354,19 +354,11 @@ function resolveReasoningEffort(model: CatalogModel, entry?: AssignmentCascadeEn
 }
 
 function resolveServiceTier(model: CatalogModel, entry?: AssignmentCascadeEntry): ServiceTier | undefined {
-  const tiers = model.supportedServiceTiers;
-  const tiersKnown = tiers !== undefined;
-  const supportsFast = tiers?.includes("fast") === true;
+  const supportsFast = model.supportedServiceTiers?.includes("fast") === true;
+  if (!supportsFast) return undefined;
   const requested = entry?.serviceTier;
-
-  if (tiersKnown) {
-    if (!supportsFast) return undefined;
-    if (requested === "default" || requested === "auto") return "default";
-    return "fast";
-  }
-  if (requested === "fast") return "fast";
-  if (requested === "default") return "default";
-  return undefined;
+  if (requested === "default" || requested === "auto") return "default";
+  return "fast";
 }
 
 function reviewerIdentity(model: CatalogModel, reasoning: ReasoningLevel, serviceTier?: ServiceTier) {

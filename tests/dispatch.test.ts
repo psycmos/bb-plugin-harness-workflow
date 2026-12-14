@@ -850,5 +850,24 @@ describe("prepareDispatch forwards cascades and dualReview", () => {
     expect((unsupportedPrepared.units[0].author as { serviceTier?: string | null }).serviceTier).toBeUndefined();
     expect(unsupportedPrepared.units[0].spawnArgs).not.toContain("--service-tier");
     expect((unsupportedPrepared.units[0].reviewers[0] as { serviceTier?: string | null }).serviceTier).toBe("fast");
+
+    // 4. Model with omitted supportedServiceTiers (undefined metadata) never emits --service-tier even if cascade requests "fast"
+    const unknownTierModel = {
+      ...DEFAULT_MODELS.find((m) => m.id === "claude-code/claude-sonnet-5-5")!,
+    };
+    delete unknownTierModel.supportedServiceTiers;
+    const unknownTierPrepared = prepareDispatch(t2Manifest, {
+      pluginDir, models: [fastModel, unknownTierModel], now,
+      cascades: {
+        workerCascade: [{ modelId: unknownTierModel.id, enabled: true, serviceTier: "fast" } as any],
+        reserveCascade: [],
+        reviewerCascade: [{ modelId: fastModel.id, enabled: true }],
+      },
+    });
+    expect(unknownTierPrepared.ready).toBe(true);
+    if (!unknownTierPrepared.ready) return;
+    expect((unknownTierPrepared.units[0].author as { serviceTier?: string | null }).serviceTier).toBeUndefined();
+    expect(unknownTierPrepared.units[0].spawnArgs).not.toContain("--service-tier");
+    expect((unknownTierPrepared.units[0].reviewers[0] as { serviceTier?: string | null }).serviceTier).toBe("fast");
   });
 });
