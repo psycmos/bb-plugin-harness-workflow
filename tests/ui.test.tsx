@@ -313,12 +313,13 @@ function createBackend(options: {
     team_apply_template: vi.fn((input: { templateId: string; clearOverrides?: boolean }) => {
       activeTemplateId = input.templateId;
       if (input.clearOverrides === true) overrides = {};
+      const pending = input.clearOverrides === true && options.applyTemplatePendingCatalogOverrides !== undefined
+        ? options.applyTemplatePendingCatalogOverrides
+        : undefined;
       return {
         ...teamView(),
         ...(options.catalog !== undefined ? { catalog: options.catalog } : {}),
-        ...(options.applyTemplatePendingCatalogOverrides !== undefined
-          ? { pendingCatalogOverrides: options.applyTemplatePendingCatalogOverrides }
-          : {}),
+        ...(pending !== undefined ? { pendingCatalogOverrides: pending } : {}),
       };
     }),
     team_set_override: vi.fn((input: { role: string; modelId: string | null }) => {
@@ -1094,13 +1095,13 @@ describe("Team & Templates", () => {
     });
 
     it.each([
-      ["en", "Pending Git catalog overrides", "Coordinator"],
-      ["pt", "Substituições pendentes do catálogo Git", "Coordenador"],
+      ["en", "Pending Git catalog overrides", "Coordinator", "Clear role overrides"],
+      ["pt", "Substituições pendentes do catálogo Git", "Coordenador", "Limpar substituições de papéis"],
     ] as const)(
-      "shows pendingCatalogOverrides from team_get and preserves them after applyTemplate reload in %s",
-      async (locale, heading, coordinatorTitle) => {
+      "preserves overrides on template switch and shows pendingCatalogOverrides after explicit clearOverrides reload in %s",
+      async (locale, heading, coordinatorTitle, clearButtonLabel) => {
         const pending = [{ role: "coordinator" as OverrideRoleId, modelId: "codex/gpt-6.2-sol" }];
-        // 1. From team_get directly
+        // 1. From team_get directly when supplied
         const backendFromGet = createBackend({
           locale,
           catalog: { state: "ok", error: null },
@@ -1115,7 +1116,8 @@ describe("Team & Templates", () => {
         expect(within(notice1).getByText(coordinatorTitle)).toBeInTheDocument();
         cleanup();
 
-        // 2. Returned by team_apply_template and preserved across the subsequent team_get reload
+        // 2. Switching template preserves overrides (no clearOverrides) -> no pending notice;
+        //    explicit clearOverrides action sends clearOverrides: true and preserves the notice across team_get reload
         const backendFromApply = createBackend({
           locale,
           catalog: { state: "ok", error: null },
@@ -1126,6 +1128,20 @@ describe("Team & Templates", () => {
         const target = templates[2];
         fireEvent.click(await view2.findByText(locale === "pt" ? target.name.pt : target.name.en));
         await waitFor(() => expect(backendFromApply.state().activeTemplateId).toBe(target.id));
+        expect(backendFromApply.calls.filter((call) => call.method === "team_apply_template")).toEqual([
+          { method: "team_apply_template", input: { templateId: target.id } },
+        ]);
+        expect(view2.queryByText(heading)).toBeNull();
+
+        const teamGetCountBeforeClear = backendFromApply.calls.filter((call) => call.method === "team_get").length;
+        fireEvent.click(view2.getByRole("button", { name: clearButtonLabel }));
+        await waitFor(() =>
+          expect(backendFromApply.calls.filter((call) => call.method === "team_get").length).toBeGreaterThan(teamGetCountBeforeClear),
+        );
+        expect(backendFromApply.calls.filter((call) => call.method === "team_apply_template").at(-1)).toEqual({
+          method: "team_apply_template",
+          input: { templateId: target.id, clearOverrides: true },
+        });
         const headingEl2 = await view2.findByText(heading);
         const notice2 = headingEl2.closest("[role='status']") as HTMLElement;
         expect(notice2).not.toBeNull();

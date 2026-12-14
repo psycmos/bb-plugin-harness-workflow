@@ -443,6 +443,7 @@ export const pt: Messages = {
     role: "Papel",
     model: "Modelo",
     saveOverrides: "Guardar substituições",
+    clearRoleOverrides: "Limpar substituições de papéis",
     manualFirstMateWarning: "Atribui manualmente o papel de FirstMate.",
     catalogReadOnlyBadge: "Catálogo Git (só leitura)",
     catalogManagedAction: "Gerido pelo catálogo Git",

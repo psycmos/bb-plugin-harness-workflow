@@ -443,6 +443,7 @@ export const en = {
     role: "Role",
     model: "Model",
     saveOverrides: "Save overrides",
+    clearRoleOverrides: "Clear role overrides",
     manualFirstMateWarning: "Assign the FirstMate role manually.",
     catalogReadOnlyBadge: "Git catalog (read-only)",
     catalogManagedAction: "Managed by Git catalog",

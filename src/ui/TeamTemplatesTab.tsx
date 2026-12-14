@@ -73,10 +73,10 @@ export function TeamTemplatesTab() {
       setBusy(null);
     }
   };
-  const applyTemplate = (templateId: string) =>
+  const applyTemplate = (templateId: string, clearOverrides = false) =>
     run(
-      `template:${templateId}`,
-      rpc.call("team_apply_template", { templateId }),
+      clearOverrides ? `template:${templateId}:clear` : `template:${templateId}`,
+      rpc.call("team_apply_template", clearOverrides ? { templateId, clearOverrides: true } : { templateId }),
       (value) => {
         setPendingCatalogOverrides(value.pendingCatalogOverrides ?? []);
         setTeam((current) => current === null ? current : { ...current, ...value });
@@ -125,10 +125,23 @@ export function TeamTemplatesTab() {
     <div className="flex h-full min-h-0 flex-1 flex-col gap-4 overflow-y-auto" data-testid="tab-team">
       <div className="flex flex-wrap items-center justify-between gap-2">
         <h3 className="text-sm font-semibold">{m.teamAndTemplates.roleGuideTitle}</h3>
-        <Button variant="outline" size="sm" onClick={() => openGuide(null)} aria-label={m.teamAndTemplates.openRoleGuide}>
-          <Icon name="Info" className="size-4" />
-          {m.teamAndTemplates.roleGuideButton}
-        </Button>
+        <div className="flex flex-wrap items-center gap-2">
+          <Button
+            type="button"
+            variant="outline"
+            size="sm"
+            disabled={busy !== null || team === null}
+            onClick={() => {
+              if (team !== null) void applyTemplate(team.activeTemplateId, true);
+            }}
+          >
+            {m.teamAndTemplates.clearRoleOverrides}
+          </Button>
+          <Button variant="outline" size="sm" onClick={() => openGuide(null)} aria-label={m.teamAndTemplates.openRoleGuide}>
+            <Icon name="Info" className="size-4" />
+            {m.teamAndTemplates.roleGuideButton}
+          </Button>
+        </div>
       </div>
       <section aria-label={m.teamAndTemplates.selectTemplate} className="grid min-w-0 grid-cols-[repeat(auto-fit,minmax(min(100%,14rem),1fr))] gap-3">
         {templates.map((template) => {
