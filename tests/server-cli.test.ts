@@ -5449,4 +5449,115 @@ describe("F9-P02 cascades in the server", () => {
     expect(prepared.ready).toBe(true);
     if (prepared.ready) for (const unit of prepared.units) expect(unit.author.model).toBe("zai-coding-plan/glm-5.4");
   });
+
+  it("discovers dynamic capabilities, validates cascade effort/speed fail-closed, exports them in CLI templates and propagates serviceTier in dispatch_prepare", async () => {
+    const probe = createBbRuntimeProbe({
+      sdk: {
+        plugins: { list: async () => [], callRpc: async () => null },
+        projects: { list: async () => [] },
+        providers: {
+          models: async () => ({
+            providers: [
+              {
+                id: "codex",
+                available: true,
+                models: [
+                  {
+                    id: "gpt-6.2-sol",
+                    model: "gpt-6.2-sol",
+                    displayName: "GPT-6.2 Sol",
+                    supportedReasoningEfforts: [
+                      { reasoningEffort: "low" },
+                      { reasoningEffort: "medium" },
+                      { reasoningEffort: "high" },
+                      { reasoningEffort: "max" },
+                    ],
+                    defaultReasoningEffort: "medium",
+                    supportedServiceTiers: [{ id: "fast", label: "Fast" }],
+                  },
+                ],
+              },
+              {
+                id: "claude-code",
+                available: true,
+                models: [
+                  {
+                    id: "claude-sonnet-5-5",
+                    model: "claude-sonnet-5-5",
+                    displayName: "Claude Sonnet 5.5",
+                    supportedReasoningEfforts: ["low", "medium", "high"],
+                    defaultReasoningEffort: "medium",
+                    supportedServiceTiers: [],
+                  },
+                ],
+              },
+            ],
+          }),
+        },
+      },
+    } as any);
+
+    const service = createHarnessService({ store: createHarnessStore(memoryKv()), probe });
+    const team = rpcContract.team_get.output.parse(await service.team_get(null));
+    const sol = team.models.find((m) => m.id === "codex/gpt-6.2-sol");
+    const sonnet = team.models.find((m) => m.id === "claude-code/claude-sonnet-5-5");
+    expect(sol?.supportedReasoningEfforts).toEqual(["low", "medium", "high", "max"]);
+    expect(sol?.defaultReasoningEffort).toBe("medium");
+    expect(sol?.supportedServiceTiers).toEqual(["fast"]);
+    expect(sonnet?.supportedReasoningEfforts).toEqual(["low", "medium", "high"]);
+    expect(sonnet?.supportedServiceTiers).toEqual([]);
+
+    // Fail-closed: unsupported reasoningEffort on sonnet ("max" not in ["low", "medium", "high"])
+    await expect(service.team_set_cascade({
+      list: "workerCascade",
+      entries: [{ modelId: "claude-code/claude-sonnet-5-5", enabled: true, reasoningEffort: "max" }],
+    })).rejects.toThrow(/reasoningEffort/i);
+
+    // Fail-closed: serviceTier "fast" on sonnet whose supportedServiceTiers is []
+    await expect(service.team_set_cascade({
+      list: "workerCascade",
+      entries: [{ modelId: "claude-code/claude-sonnet-5-5", enabled: true, serviceTier: "fast" }],
+    })).rejects.toThrow(/serviceTier/i);
+
+    // Valid: CLI templates cascade --set with optional effort/tier syntax and legacy id:off syntax
+    const cliSet = await runHarnessCli(
+      ["templates", "cascade", "worker", "--set", "codex/gpt-6.2-sol:effort=max:tier=fast,claude-code/claude-sonnet-5-5:off:effort=auto", "--json"],
+      { service },
+    );
+    expect(cliSet.exitCode, cliSet.stderr).toBe(0);
+    const setJson = JSON.parse(cliSet.stdout!);
+    expect(setJson.cascades.workerCascade).toEqual([
+      { modelId: "codex/gpt-6.2-sol", enabled: true, reasoningEffort: "max", serviceTier: "fast" },
+      { modelId: "claude-code/claude-sonnet-5-5", enabled: false, reasoningEffort: "auto" },
+    ]);
+
+    await service.team_set_cascade({
+      list: "reviewerCascade",
+      entries: [{ modelId: "claude-code/claude-sonnet-5-5", enabled: true, reasoningEffort: "high" }],
+    });
+
+    // CLI templates --json exports reasoningEffort/serviceTier and cascadeModels capabilities
+    const cliTemplates = await runHarnessCli(["templates", "--json"], { service });
+    expect(cliTemplates.exitCode, cliTemplates.stderr).toBe(0);
+    const tplJson = JSON.parse(cliTemplates.stdout!);
+    expect(tplJson.cascades.workerCascade[0]).toEqual({
+      modelId: "codex/gpt-6.2-sol", enabled: true, reasoningEffort: "max", serviceTier: "fast",
+    });
+    const solMeta = tplJson.cascadeModels.find((m: { id: string }) => m.id === "codex/gpt-6.2-sol");
+    expect(solMeta.supportedReasoningEfforts).toEqual(["low", "medium", "high", "max"]);
+    expect(solMeta.supportedServiceTiers).toEqual(["fast"]);
+
+    // dispatch_prepare propagates reasoningEffort ("max") and serviceTier ("fast") into spawnArgs
+    const prepared = await service.dispatch_prepare({ manifest: dispatchManifest });
+    expect(prepared.ready).toBe(true);
+    if (prepared.ready) {
+      expect(prepared.units[0].author.modelId).toBe("codex/gpt-6.2-sol");
+      expect(prepared.units[0].author.reasoning).toBe("max");
+      expect(prepared.units[0].author.serviceTier).toBe("fast");
+      expect(prepared.units[0].spawnArgs).toContain("--reasoning-level");
+      expect(prepared.units[0].spawnArgs[prepared.units[0].spawnArgs.indexOf("--reasoning-level") + 1]).toBe("max");
+      expect(prepared.units[0].spawnArgs).toContain("--service-tier");
+      expect(prepared.units[0].spawnArgs[prepared.units[0].spawnArgs.indexOf("--service-tier") + 1]).toBe("fast");
+    }
+  });
 });

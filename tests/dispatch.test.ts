@@ -787,4 +787,68 @@ describe("prepareDispatch forwards cascades and dualReview", () => {
       },
     })).toThrow(/owner_cascade_empty/);
   });
+
+  it("propagates serviceTier into receiptHash and emits --service-tier fast in buildSpawnArgv only when supported/active", () => {
+    const fastModel = {
+      ...DEFAULT_MODELS.find((m) => m.id === "codex/gpt-6.2-sol")!,
+      supportedReasoningEfforts: ["low", "medium", "high", "xhigh", "max"],
+      defaultReasoningEffort: "medium",
+      supportedServiceTiers: ["fast"],
+    };
+    const noTierModel = {
+      ...DEFAULT_MODELS.find((m) => m.id === "claude-code/claude-sonnet-5-5")!,
+      supportedReasoningEfforts: ["low", "medium", "high"],
+      defaultReasoningEffort: "medium",
+      supportedServiceTiers: [] as string[],
+    };
+    const models = [fastModel, noTierModel];
+
+    // 1. Default serviceTier on fast-capable model -> "fast" propagated to author, receiptHash and --service-tier fast
+    const fastPrepared = prepareDispatch(t2Manifest, {
+      pluginDir, models, now,
+      cascades: {
+        workerCascade: [{ modelId: fastModel.id, enabled: true }],
+        reserveCascade: [],
+        reviewerCascade: [{ modelId: noTierModel.id, enabled: true }],
+      },
+    });
+    expect(fastPrepared.ready).toBe(true);
+    if (!fastPrepared.ready) return;
+    expect(fastPrepared.units[0].author.reasoning).toBe("medium");
+    expect((fastPrepared.units[0].author as { serviceTier?: string | null }).serviceTier).toBe("fast");
+    expect(fastPrepared.units[0].spawnArgs).toContain("--service-tier");
+    const tierIdx = fastPrepared.units[0].spawnArgs.indexOf("--service-tier");
+    expect(fastPrepared.units[0].spawnArgs[tierIdx + 1]).toBe("fast");
+
+    // 2. Explicit serviceTier "default" omits --service-tier and changes receiptHash/receiptId
+    const defaultTierPrepared = prepareDispatch(t2Manifest, {
+      pluginDir, models, now,
+      cascades: {
+        workerCascade: [{ modelId: fastModel.id, enabled: true, serviceTier: "default" } as any],
+        reserveCascade: [],
+        reviewerCascade: [{ modelId: noTierModel.id, enabled: true }],
+      },
+    });
+    expect(defaultTierPrepared.ready).toBe(true);
+    if (!defaultTierPrepared.ready) return;
+    expect((defaultTierPrepared.units[0].author as { serviceTier?: string | null }).serviceTier).toBe("default");
+    expect(defaultTierPrepared.units[0].spawnArgs).not.toContain("--service-tier");
+    expect(defaultTierPrepared.receiptHash).not.toBe(fastPrepared.receiptHash);
+    expect(defaultTierPrepared.receiptId).not.toBe(fastPrepared.receiptId);
+
+    // 3. Model with supportedServiceTiers: [] never emits --service-tier even if cascade requests "fast"
+    const unsupportedPrepared = prepareDispatch(t2Manifest, {
+      pluginDir, models, now,
+      cascades: {
+        workerCascade: [{ modelId: noTierModel.id, enabled: true, serviceTier: "fast" } as any],
+        reserveCascade: [],
+        reviewerCascade: [{ modelId: fastModel.id, enabled: true }],
+      },
+    });
+    expect(unsupportedPrepared.ready).toBe(true);
+    if (!unsupportedPrepared.ready) return;
+    expect((unsupportedPrepared.units[0].author as { serviceTier?: string | null }).serviceTier).toBeUndefined();
+    expect(unsupportedPrepared.units[0].spawnArgs).not.toContain("--service-tier");
+    expect((unsupportedPrepared.units[0].reviewers[0] as { serviceTier?: string | null }).serviceTier).toBe("fast");
+  });
 });

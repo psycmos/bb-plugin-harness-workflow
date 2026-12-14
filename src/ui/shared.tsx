@@ -67,6 +67,9 @@ export interface CatalogModelLike {
   whenToUse: Localized;
   whenNotToUse: Localized;
   dynamic?: boolean;
+  supportedReasoningEfforts?: string[];
+  defaultReasoningEffort?: string;
+  supportedServiceTiers?: string[];
 }
 export type Localized = { en: string; pt: string };
 export type Severity = "critical" | "high" | "medium" | "info";

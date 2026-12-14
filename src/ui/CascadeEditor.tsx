@@ -1,6 +1,16 @@
 import { useState } from "react";
 import { Button } from "../../components/ui/button";
-import { moveEntry, toggleEntry, type CascadeList, type ViewCascadeEntry, type ViewCascades } from "../engine/cascade";
+import {
+  moveEntry,
+  toggleEntry,
+  updateEntry,
+  type CascadeEntry,
+  type CascadeList,
+  type CascadeServiceTier,
+  type ViewCascadeEntry,
+  type ViewCascades,
+} from "../engine/cascade";
+import { DEFAULT_REASONING_EFFORT } from "../engine/catalog-data";
 import { isCodingCatalogModel, isOrchestratorAliasModel, isUnversionedAliasModel } from "../engine/model-catalog";
 import type { CatalogModel } from "../engine/types";
 import { Badge, Panel, selectClass, type CatalogModelLike } from "./shared";
@@ -19,7 +29,7 @@ export interface CascadeEditorProps {
   selectableModels?: readonly CatalogModelLike[];
   labels: Messages["teamAndTemplates"]["cascade"];
   busy: boolean;
-  onSave: (list: CascadeList, entries: Array<{ modelId: string; enabled: boolean }>) => void;
+  onSave: (list: CascadeList, entries: CascadeEntry[]) => void;
   onReset: () => void;
 }
 
@@ -39,7 +49,44 @@ export const isEligibleForCascadeList = (model: CatalogModelLike, list: CascadeL
   return list === "reviewerCascade" ? reviewerTiers.length > 0 : tiers.length > 0;
 };
 
-const exportable = (entries: readonly ViewCascadeEntry[]) => entries.map(({ modelId, enabled }) => ({ modelId, enabled }));
+const exportable = (entries: readonly ViewCascadeEntry[]): CascadeEntry[] =>
+  entries.map(({ modelId, enabled, reasoningEffort, serviceTier }) => ({
+    modelId,
+    enabled,
+    ...(reasoningEffort !== undefined ? { reasoningEffort } : {}),
+    ...(serviceTier !== undefined ? { serviceTier } : {}),
+  }));
+
+const FALLBACK_EFFORTS = ["low", "medium", "high", "xhigh"] as const;
+const compactSelectClass =
+  "box-border h-7 max-w-full min-w-0 rounded-md border border-input bg-background px-1.5 text-xs text-foreground focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring disabled:cursor-not-allowed disabled:opacity-50";
+
+function effortOptionsFor(model: CatalogModelLike | undefined, current: string | null | undefined): string[] {
+  const base = model?.supportedReasoningEfforts !== undefined
+    ? [...model.supportedReasoningEfforts]
+    : [...FALLBACK_EFFORTS];
+  if (current && current !== "auto" && !base.includes(current)) {
+    base.push(current);
+  }
+  if (!base.includes("auto")) base.push("auto");
+  return base;
+}
+
+function effectiveEffortValue(model: CatalogModelLike | undefined, current: string | null | undefined, options: readonly string[]): string {
+  if (current) return current;
+  if (options.includes(DEFAULT_REASONING_EFFORT)) return DEFAULT_REASONING_EFFORT;
+  if (model?.defaultReasoningEffort && options.includes(model.defaultReasoningEffort)) return model.defaultReasoningEffort;
+  return options[0] ?? "auto";
+}
+
+function speedOptionsFor(model: CatalogModelLike | undefined): CascadeServiceTier[] {
+  const tiers = model?.supportedServiceTiers;
+  if (!tiers || tiers.length === 0) return [];
+  const out: CascadeServiceTier[] = [];
+  if (tiers.includes("fast")) out.push("fast");
+  out.push("default", "auto");
+  return out;
+}
 
 export function CascadeEditor({ cascades, source, models, selectableModels, labels, busy, onSave, onReset }: CascadeEditorProps) {
   const [chosen, setChosen] = useState<Partial<Record<CascadeList, string>>>({});
@@ -80,14 +127,48 @@ export function CascadeEditor({ cascades, source, models, selectableModels, labe
                 {entries.map((entry, index) => {
                   const model = byId.get(entry.modelId);
                   const name = model?.label ?? entry.modelId;
+                  const effortOptions = effortOptionsFor(model, entry.reasoningEffort);
+                  const effortValue = effectiveEffortValue(model, entry.reasoningEffort, effortOptions);
+                  const speedOptions = speedOptionsFor(model);
+                  const speedValue: CascadeServiceTier | undefined = speedOptions.length > 0
+                    ? (entry.serviceTier ?? (speedOptions.includes("fast") ? "fast" : "default"))
+                    : undefined;
                   return (
-                    <li key={entry.modelId} className="flex min-w-0 items-center gap-2 rounded-md border border-border bg-card/50 px-2 py-1.5 text-sm">
+                    <li key={entry.modelId} className="flex min-w-0 flex-wrap items-center gap-2 rounded-md border border-border bg-card/50 px-2 py-1.5 text-sm">
                       <span className="w-5 shrink-0 text-xs text-muted-foreground">{index + 1}</span>
                       <span className="min-w-0 flex-1 break-words [overflow-wrap:anywhere]">
                         <span className="block">{name}</span>
                         {model ? <span className="block text-xs text-muted-foreground">{model.id}</span> : null}
                       </span>
                       {model ? <Badge>{model.lab}</Badge> : <Badge tone="high">{labels.unknownModel}</Badge>}
+                      <select
+                        aria-label={`${labels.reasoningEffort}: ${name}`}
+                        className={compactSelectClass}
+                        value={effortValue}
+                        disabled={busy}
+                        onChange={(event) => onSave(list, exportable(updateEntry(entries, index, { reasoningEffort: event.target.value })))}
+                      >
+                        {effortOptions.map((effort) => (
+                          <option key={effort} value={effort}>
+                            {effort === "auto" ? labels.effortAuto : effort}
+                          </option>
+                        ))}
+                      </select>
+                      {speedOptions.length > 0 && speedValue !== undefined ? (
+                        <select
+                          aria-label={`${labels.serviceTier}: ${name}`}
+                          className={compactSelectClass}
+                          value={speedValue}
+                          disabled={busy}
+                          onChange={(event) => onSave(list, exportable(updateEntry(entries, index, { serviceTier: event.target.value as CascadeServiceTier })))}
+                        >
+                          {speedOptions.map((tier) => (
+                            <option key={tier} value={tier}>
+                              {tier === "fast" ? labels.speedFast : tier === "default" ? labels.speedDefault : labels.speedAuto}
+                            </option>
+                          ))}
+                        </select>
+                      ) : null}
                       <input type="checkbox" role="switch" className="size-4 shrink-0 accent-primary"
                         aria-label={`${labels.enable}: ${name}`} checked={entry.enabled} disabled={busy}
                         onChange={() => onSave(list, exportable(toggleEntry(entries, index)))} />

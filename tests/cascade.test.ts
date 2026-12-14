@@ -36,6 +36,11 @@ describe("cascade schema", () => {
   const entry = (modelId: string, enabled = true) => ({ modelId, enabled });
   it("accepts valid lists and rejects extras, duplicates, overlaps and >24", () => {
     expect(cascadeEntrySchema.safeParse({ modelId: "a/b", enabled: true }).success).toBe(true);
+    expect(cascadeEntrySchema.safeParse({ modelId: "a/b", enabled: true, reasoningEffort: "max", serviceTier: "fast" }).success).toBe(true);
+    expect(cascadeEntrySchema.safeParse({ modelId: "a/b", enabled: true, reasoningEffort: "auto", serviceTier: "auto" }).success).toBe(true);
+    expect(cascadeEntrySchema.safeParse({ modelId: "a/b", enabled: true, reasoningEffort: null, serviceTier: null }).success).toBe(true);
+    expect(cascadeEntrySchema.safeParse({ modelId: "a/b", enabled: true, serviceTier: "turbo" }).success).toBe(false);
+    expect(cascadeEntrySchema.safeParse({ modelId: "a/b", enabled: true, reasoningEffort: "--bad" }).success).toBe(false);
     expect(cascadeEntrySchema.safeParse({ modelId: "a/b", enabled: true, unknown: true }).success).toBe(false);
     expect(cascadeEntrySchema.safeParse({ modelId: "", enabled: true }).success).toBe(false);
     const ok = { workerCascade: [entry("a/1")], reserveCascade: [entry("a/2")], reviewerCascade: [entry("a/1")] };
