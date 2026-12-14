@@ -37,6 +37,7 @@ export const executionPolicyFields = z.strictObject({
   loopCooldownMinutes: z.int().min(30).max(1440),
   loopMaxDepth: z.int().min(1).max(3),
   loopMaxActiveItems: z.int().min(1).max(4),
+  autofillMaxDispatchesPerTurn: z.int().min(1).max(6),
 });
 
 export const executionPolicySchema = executionPolicyFields.refine(
@@ -81,7 +82,29 @@ export const DEFAULT_EXECUTION_POLICY: Readonly<ExecutionPolicy> = {
   loopCooldownMinutes: 360,
   loopMaxDepth: 3,
   loopMaxActiveItems: 2,
+  autofillMaxDispatchesPerTurn: 3,
 };
+
+const discoveryProjectFields = z.strictObject({
+  prefix: z.string().trim().toUpperCase().regex(/^[A-Z][A-Z0-9]{1,9}$/, "prefix must match ^[A-Z][A-Z0-9]{1,9}$"),
+  enabled: z.boolean(),
+  bbProjectId: z.string().regex(/^[a-z0-9_-]{3,64}$/, "bbProjectId must match ^[a-z0-9_-]{3,64}$").nullable(),
+  repo: z.string().trim().min(1, "repo must not be blank").refine((value) => /^(?:\/|[A-Za-z]:[\\/])/.test(value), "repo must be an absolute path").nullable(),
+  verifyCmdDefault: z.string().nullable(),
+  note: z.string().max(240).optional(),
+});
+
+/** Fail-closed: an enabled discovery project must say which BB project and repository it targets. */
+export const discoveryProjectSchema = discoveryProjectFields.superRefine((project, ctx) => {
+  if (!project.enabled) return;
+  if (project.bbProjectId === null) ctx.addIssue({ code: "custom", path: ["bbProjectId"], message: "bbProjectId is required when enabled" });
+  if (project.repo === null) ctx.addIssue({ code: "custom", path: ["repo"], message: "repo is required when enabled" });
+});
+export const discoveryProjectInputSchema = discoveryProjectFields.partial({
+  enabled: true, bbProjectId: true, repo: true, verifyCmdDefault: true,
+});
+export type DiscoveryProjectConfig = z.infer<typeof discoveryProjectSchema>;
+export type DiscoveryProjectsConfig = Record<string, DiscoveryProjectConfig>;
 
 export const schedulingTemplateSchema = teamTemplateSchema.extend({
   scheduling: z.strictObject({

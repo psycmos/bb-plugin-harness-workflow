@@ -310,6 +310,15 @@ export const en = {
           alerts: "Watch capacity shared with regular waves.",
         },
       },
+      autofillMaxDispatchesPerTurn: {
+        section: "intakeReview", label: "Autofill dispatches per turn", unit: "dispatches",
+        help: {
+          contract: "Maximum dispatches the queue autofill starts in a single turn.",
+          raise: "Fills the queue faster per turn.",
+          lower: "Spreads the autofill over more turns.",
+          alerts: "Watch slot usage and Pool headroom.",
+        },
+      },
       intakeBatchSize: {
         section: "intakeReview", label: "Tasks per intake window", unit: "tasks",
         help: {
