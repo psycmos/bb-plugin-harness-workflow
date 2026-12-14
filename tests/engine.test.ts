@@ -777,6 +777,34 @@ waves:
       reviewerTiers: ["T1", "T2", "T3"],
       dynamic: true,
     });
+
+    const [unknownLabAstra] = mergeDynamicModels([], ["acp-acme/custom-astra"]);
+    expect(unknownLabAstra).toMatchObject({
+      id: "acp-acme/custom-astra",
+      lab: "unknown",
+      tiers: [],
+      reviewerTiers: [],
+      dynamic: true,
+    });
+    expect(() => assignWave(exampleWave(exampleTask({ tier: "T1" })), {
+      models: [...DEFAULT_MODELS, unknownLabAstra],
+      cascades: {
+        workerCascade: [{ modelId: "acp-acme/custom-astra", enabled: true }],
+        reserveCascade: [],
+        reviewerCascade: [{ modelId: "codex/gpt-6.3-astra", enabled: true }],
+      },
+    })).toThrow(/No eligible author/);
+
+    const reviewCheck = assignWave(exampleWave(exampleTask({ tier: "T2" })), {
+      models: [...DEFAULT_MODELS, unknownLabAstra],
+      cascades: {
+        workerCascade: [{ modelId: "claude-code/claude-sonnet-5-5", enabled: true }],
+        reserveCascade: [],
+        reviewerCascade: [{ modelId: "acp-acme/custom-astra", enabled: true }],
+      },
+    });
+    expect(reviewCheck.assignments[0].reviewers).toEqual([]);
+    expect(reviewCheck.lotReview.reviewers).toEqual([]);
   });
 
   it("resolves legacy codex/gpt-6.2-astra in stored reviewerCascade to codex/gpt-6.3-astra during assignWave", () => {

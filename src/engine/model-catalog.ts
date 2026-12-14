@@ -263,13 +263,15 @@ export function mergeDynamicModels(
     const nonCoding = isNonCodingMediaModel(model);
     const lab = nonCoding ? "unknown" : modelLab(provider, model);
     const modelClass = inferredClass(lab, model);
-    const reviewerOnlyAstra = !nonCoding && lab !== "unknown" && isReviewerOnlyAstraModel(model);
+    const reviewerOnlyAstra = !nonCoding && isReviewerOnlyAstraModel(model);
     const eligibility: ModelEligibility = nonCoding
       ? { tiers: [], reviewerTiers: [], qualityScore: 0, quotaBurn: 5 }
-      : lab === "unknown"
-        ? { tiers: ["T1"], reviewerTiers: [], qualityScore: 5, quotaBurn: 5 }
-        : reviewerOnlyAstra
-          ? { ...codingEligibility[modelClass], tiers: [], reviewerTiers: ["T1", "T2", "T3"] }
+      : reviewerOnlyAstra
+        ? lab === "unknown"
+          ? { tiers: [], reviewerTiers: [], qualityScore: 5, quotaBurn: 5 }
+          : { ...codingEligibility[modelClass], tiers: [], reviewerTiers: ["T1", "T2", "T3"] }
+        : lab === "unknown"
+          ? { tiers: ["T1"], reviewerTiers: [], qualityScore: 5, quotaBurn: 5 }
           : codingEligibility[modelClass];
     merged.set(id, {
       id, provider, model, lab, modelClass, ...eligibility,
@@ -277,12 +279,18 @@ export function mergeDynamicModels(
       usageNote: { en: "Discovered from a configured provider.", pt: "Descoberto num fornecedor configurado." },
       whenToUse: nonCoding
         ? { en: "Specialized non-coding tasks.", pt: "Tarefas especializadas fora de programação." }
-        : lab === "unknown"
-          ? { en: "Trial runs on scoped T1 tasks.", pt: "Ensaios em tarefas T1 delimitadas." }
-          : { en: "Implementation or review at the eligible tiers.", pt: "Implementação ou revisão nos níveis elegíveis." },
+        : reviewerOnlyAstra
+          ? lab === "unknown"
+            ? { en: "Planning or integration only once lab provenance is verified.", pt: "Apenas planeamento ou integração após verificar o laboratório." }
+            : { en: "Planning, review, and integration only.", pt: "Apenas planeamento, revisão e integração." }
+          : lab === "unknown"
+            ? { en: "Trial runs on scoped T1 tasks.", pt: "Ensaios em tarefas T1 delimitadas." }
+            : { en: "Implementation or review at the eligible tiers.", pt: "Implementação ou revisão nos níveis elegíveis." },
       whenNotToUse: nonCoding
         ? { en: "Code authoring or review.", pt: "Implementação ou revisão de código." }
-        : { en: "Tasks outside the eligible tiers.", pt: "Tarefas fora dos níveis elegíveis." },
+        : reviewerOnlyAstra
+          ? { en: "Code authoring or implementation tasks.", pt: "Implementação ou autoria de código." }
+          : { en: "Tasks outside the eligible tiers.", pt: "Tarefas fora dos níveis elegíveis." },
       dynamic: true,
     });
   }
