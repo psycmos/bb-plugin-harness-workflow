@@ -181,6 +181,7 @@ const executionPolicyDefaults = {
   baseMeasureBudgetSeconds: 600, baseLockWaitSeconds: 280, baseQueueMarginSeconds: 5,
   gcMinFreeGb: 100, gcMaxEffects: 20, gcPressureMaxEffects: 100,
   gcGraceMinutes: 20, gcPressureGraceMinutes: 5, gcPeriodicAgeHours: 24,
+  diskPreemptiveCleanGb: 75, cleanExternalWorktreesOnIdle: true,
   intakeConfidenceMin: 0.6, intakeAutoLaunch: false,
   loopDescobertas: false, loopMaxAttempts: 2, loopCooldownMinutes: 360, loopMaxDepth: 3, loopMaxActiveItems: 2,
   autofillMaxDispatchesPerTurn: 3,
