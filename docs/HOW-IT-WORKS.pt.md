@@ -197,6 +197,38 @@ As atribuições de ondas paralelas distribuem workers com pontuação comparáv
 
 Para `operationKind: "rework"`, o despacho verifica os recibos retidos da mesma tarefa e faz correspondência pelo ID da unidade ou por `ownedPaths` sobrepostos. A quarta ronda fica bloqueada por omissão com código de saída 2 e uma decisão na caixa de Atenção. Define o limite em Capacidade & Guarda ou com `bb harness watchdog config --max-rework-rounds N` (1–10). Para uma excepção, pede ao dono que resolva a decisão de retrabalho com a opção `c` e depois repete com `--override-rework-limit "<reason>" --approval-id <id> --execute`. Sem ID, o despacho procura a decisão correspondente. A execução consome a aprovação e regista o seu ID no recibo. A porta verifica a decisão de Atenção guardada. O acesso para resolver itens de Atenção é governado pelo BB.
 
+## Comboio de Saída (Agrupador de Saída / Merge Queue)
+
+O Comboio de Saída agrupa lotes verificados numa só entrega, em vez de integrar cada lote isoladamente. É opcional e autónomo: sem configuração fica em `off`.
+
+**Directo ou Comboio?** Escolhe **Directo** para um lote isolado, uma correcção urgente ou um repositório sem custo de verificação que valha a pena partilhar. Escolhe o **Comboio** quando vários lotes verificados chegam próximos e uma só verificação de integração os cobre a todos.
+
+**Presets (4):** `off`, `direct`, `streaming-train` e `propose-manual`. Um preset só altera o modo, a pausa e a estratégia de integração; todos os campos continuam editáveis.
+
+**Modos (3):** `off` (nunca enfileira), `propose` (enfileira e propõe, um humano confirma) e `auto` (enfileira e entrega). A precedência é fail-closed: a definição da UI ganha, e um ficheiro `.bb/release-train.json` do repositório só pode manter o mesmo modo ou baixá-lo (`off` < `propose` < `auto`), nunca subi-lo.
+
+**Executores de entrega (5, plugáveis):** `deterministic-git` (omissão, funciona sozinho), `ephemeral-integrator-thread`, `crew-member`, `graph-studio-flow` e `external-command`. As integrações `crew` e `graph-studio` são auto-descobertas quando instaladas; caso contrário aplica-se a omissão. Comandos externos correm sem shell e rejeitam metacaracteres de shell, flags de avaliação inline e pushes forçados.
+
+**Streaming `train/<id>`:** os lotes entram num ramo contínuo `train/<id>` à medida que são verificados, e a janela fecha por tamanho ou idade sem esperar pelo lote mais lento.
+
+**Isolamento de risco:** lotes que coincidam com globs de risco editáveis (por exemplo migrações, credenciais ou ferramentas de release) seguem sozinhos, ou só com aprovação, conforme a definição `t3Policy`.
+
+**Bissecção:** quando a verificação combinada falha, o comboio bisseca os lotes em $O(\log n)$ passos (estilo Bors) para isolar o culpado e entregar o resto. Falhas externas (rede, quota, infraestrutura) nunca são bissectadas; o comboio repete ou estaciona.
+
+**Sincronização pós-release:** `sync-local --ff-only` avança o checkout local após uma release. Nunca usa `--force`.
+
+**Métricas:** `bb harness release-train metrics --json` devolve poupanças deterministas (verificações e integrações evitadas) calculadas só a partir de recibos registados.
+
+**Higiene de disco:** `diskPreemptiveCleanGb` dispara limpeza antes de o espaço livre acabar e `cleanExternalWorktreesOnIdle` remove worktrees externas inactivas. Nenhum usa `--force`.
+
+| Comando | Resultado |
+| --- | --- |
+| `bb harness release-train status` | Modo, fila e janela aberta |
+| `bb harness release-train preset <id>` | Aplica um dos 4 presets |
+| `bb harness release-train metrics --json` | Poupanças deterministas |
+
+Corre `bb harness release-train --help` para os subcomandos da versão instalada.
+
 ## Referência rápida da CLI
 
 | Comando | Resultado |
@@ -211,6 +243,7 @@ Para `operationKind: "rework"`, o despacho verifica os recibos retidos da mesma 
 | `bb harness templates` | Modelos de equipa e recomendações de papéis |
 | `bb harness attention list\|add\|resolve\|clear` | Caixa de achados e decisões |
 | `bb harness guard check` | Simulação de comando e regras correspondentes |
+| `bb harness release-train status\|preset\|metrics` | Modo, presets e poupanças do Comboio de Saída |
 | `bb harness doctor` | Diagnóstico da instalação e estado das integrações |
 
 Executa `bb harness --help` para os argumentos de comando da versão instalada.

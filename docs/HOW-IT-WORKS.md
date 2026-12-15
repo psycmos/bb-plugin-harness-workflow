@@ -197,6 +197,38 @@ Parallel wave assignments spread comparably scored workers across eligible provi
 
 For `operationKind: "rework"`, dispatch checks retained receipts for the same task and matches the unit ID or overlapping `ownedPaths`. The fourth round is blocked by default with exit code 2 and a decision in the Attention inbox. Set the limit in Capacity & Guard or with `bb harness watchdog config --max-rework-rounds N` (1–10). For an exception, ask the owner to resolve the rework decision with option `c`, then retry with `--override-rework-limit "<reason>" --approval-id <id> --execute`. With no ID, dispatch looks up the matching decision. Execution consumes the approval and records its ID in the receipt. The gate checks the saved Attention decision. Access to resolve Attention items is governed by BB.
 
+## Release Train (Output Batcher / Merge Queue)
+
+The Release Train batches verified lots into one delivery instead of integrating each lot on its own. It is optional and standalone: with no configuration it stays `off`.
+
+**Direct or Train?** Choose **Direct** for a single isolated lot, an urgent fix or a repository with no verification cost worth sharing. Choose the **Train** when several verified lots land close together and one integration check can cover them all.
+
+**Presets (4):** `off`, `direct`, `streaming-train` and `propose-manual`. A preset only patches the mode, pause flag and integration strategy; every field stays editable afterwards.
+
+**Modes (3):** `off` (never queues), `propose` (queues and proposes, a human confirms) and `auto` (queues and delivers). Precedence is fail-closed: the UI setting wins, and a repository file `.bb/release-train.json` can only keep the same mode or lower it (`off` < `propose` < `auto`), never raise it.
+
+**Delivery executors (5, pluggable):** `deterministic-git` (default, works standalone), `ephemeral-integrator-thread`, `crew-member`, `graph-studio-flow` and `external-command`. The `crew` and `graph-studio` integrations are auto-discovered when installed; otherwise the default applies. External commands run without a shell and reject shell metacharacters, inline-eval flags and forced pushes.
+
+**Streaming `train/<id>`:** lots join a rolling `train/<id>` branch as they are verified, so the window closes on size or age without waiting for the slowest lot.
+
+**Risk isolation:** lots matching editable risk globs (for example migrations, credentials or release tooling) are delivered alone, or only with approval, according to the `t3Policy` setting.
+
+**Bisection:** when the combined verification fails, the train bisects the lots in $O(\log n)$ steps (Bors style) to isolate the culprit and deliver the rest. External failures (network, quota, infrastructure) are never bisected; the train retries or parks instead.
+
+**Post-release sync:** `sync-local --ff-only` fast-forwards the local checkout after a release. It never uses `--force`.
+
+**Metrics:** `bb harness release-train metrics --json` reports deterministic savings (verification runs and integrations avoided) computed only from recorded receipts.
+
+**Disk hygiene:** `diskPreemptiveCleanGb` triggers cleanup before free space runs out and `cleanExternalWorktreesOnIdle` removes idle external worktrees. Neither uses `--force`.
+
+| Command | Result |
+| --- | --- |
+| `bb harness release-train status` | Mode, queue and open window |
+| `bb harness release-train preset <id>` | Apply one of the 4 presets |
+| `bb harness release-train metrics --json` | Deterministic savings |
+
+Run `bb harness release-train --help` for the installed version's subcommands.
+
 ## CLI Quick Reference
 
 | Command | Result |
@@ -211,6 +243,7 @@ For `operationKind: "rework"`, dispatch checks retained receipts for the same ta
 | `bb harness templates` | Team templates and role recommendations |
 | `bb harness attention list\|add\|resolve\|clear` | Findings and decisions inbox |
 | `bb harness guard check` | Command dry run and matched rules |
+| `bb harness release-train status\|preset\|metrics` | Release Train mode, presets and savings |
 | `bb harness doctor` | Installation diagnostics and integration health |
 
 Run `bb harness --help` for the installed version's command arguments.
