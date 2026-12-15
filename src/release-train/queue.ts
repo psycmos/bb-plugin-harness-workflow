@@ -1,0 +1,1639 @@
+import { spawn, type ChildProcess } from "node:child_process";
+import { createHash, randomBytes } from "node:crypto";
+import { existsSync, mkdirSync, readFileSync, renameSync, unlinkSync, writeFileSync } from "node:fs";
+import { dirname, join, resolve } from "node:path";
+import {
+  executeTrainDelivery,
+  type ExecutorDeps,
+  type PullRequestDeliveryRef,
+  type TrainDeliveryResult,
+} from "./executors";
+import {
+  composeTrainInObjectStore,
+  defaultGitRunner,
+  syncLocalCheckoutFfOnly,
+  verifyLotAttestationChain,
+  type AttestationTrustAnchor,
+  type AttestedLotInput,
+  type ComposeTrainResult,
+  type SyncLocalCheckoutResult,
+  type TrainLotInput,
+  type VerifyLotAttestationResult,
+} from "./git-ops";
+import {
+  createDefaultRepoConfig,
+  resolveEffectiveRepoConfig,
+  type ReleaseTrainMode,
+  type ReleaseTrainRepoConfig,
+  type ReleaseTrainStore,
+} from "./schema";
+import {
+  classifyLotRisk,
+  evaluateWindowDecision,
+  type RiskClass,
+  type WindowDecision,
+  type WindowLot,
+} from "./window";
+
+export const DEFAULT_LOCK_LEASE_MS = 60_000;
+
+export class ReleaseTrainLockBusyError extends Error {
+  readonly code = "LOCK_BUSY" as const;
+  readonly lockPath: string;
+
+  constructor(lockPath: string) {
+    super(`Release train state lock is busy: ${lockPath}`);
+    this.name = "ReleaseTrainLockBusyError";
+    this.lockPath = lockPath;
+  }
+}
+
+export class ReleaseTrainLockLostError extends Error {
+  readonly code = "LOCK_LOST" as const;
+  readonly lockPath: string;
+  readonly owner: string;
+
+  constructor(lockPath: string, owner: string) {
+    super(`Release train state lock ownership lost for ${owner}: ${lockPath}`);
+    this.name = "ReleaseTrainLockLostError";
+    this.lockPath = lockPath;
+    this.owner = owner;
+  }
+}
+
+export interface AtomicFileLockHandle {
+  (): void;
+  readonly owner: string;
+  readonly lockPath: string;
+  readonly leaseMs: number;
+  renew(): boolean;
+  isHeld(): boolean;
+  assertHeld(): void;
+  release(): void;
+}
+
+export interface ReleaseTrainMetrics {
+  trainsCompleted: number;
+  trainsFailed: number;
+  lotsDelivered: number;
+  lotsEvictedByBisect: number;
+  lotsDeferredConflict: number;
+  prsSaved: number;
+  deploysSaved: number;
+  verifyRunsSaved: number;
+  totalLeadTimeMs: number;
+  avgLeadTimeMs: number;
+  totalComposeMs: number;
+  lastDeliveredAt: string | null;
+  lastLocalSyncStatus: SyncLocalCheckoutResult["status"] | null;
+}
+
+export function createEmptyMetrics(): ReleaseTrainMetrics {
+  return {
+    trainsCompleted: 0,
+    trainsFailed: 0,
+    lotsDelivered: 0,
+    lotsEvictedByBisect: 0,
+    lotsDeferredConflict: 0,
+    prsSaved: 0,
+    deploysSaved: 0,
+    verifyRunsSaved: 0,
+    totalLeadTimeMs: 0,
+    avgLeadTimeMs: 0,
+    totalComposeMs: 0,
+    lastDeliveredAt: null,
+    lastLocalSyncStatus: null,
+  };
+}
+
+export interface QueuedLot extends TrainLotInput {
+  manifestDigest: string;
+  compositeTree: string;
+  sealedAtMs: number;
+  files?: number;
+  lines?: number;
+  urgent?: boolean;
+  mergeTreeOk?: boolean | null;
+  attestation: VerifyLotAttestationResult;
+}
+
+export interface PendingTrainProposal {
+  trainId: string;
+  dedupeKey: string;
+  lotIds: string[];
+  createdAtMs: number;
+}
+
+export interface PendingDelivery {
+  trainId: string;
+  strategy: ReleaseTrainRepoConfig["integrationStrategy"];
+  compositeSha: string | null;
+  trainRef: string | null;
+  lotIds: string[];
+  pullRequests: PullRequestDeliveryRef[];
+  externalRef?: string;
+  createdAtMs: number;
+  updatedAtMs: number;
+}
+
+export type RepoTrainRuntimeState =
+  | "idle"
+  | "collecting"
+  | "verifying"
+  | "bisecting"
+  | "paused"
+  | "guard-blocked";
+
+export interface RepoQueueState {
+  version: 1;
+  projectId: string;
+  projectName: string;
+  repo: string;
+  targetBranch: string;
+  paused: boolean;
+  runtimeState: RepoTrainRuntimeState;
+  pendingLots: QueuedLot[];
+  seenDigests: string[];
+  nextWakeAtMs: number | null;
+  localTruthAlert: boolean;
+  pendingProposal: PendingTrainProposal | null;
+  pendingDelivery?: PendingDelivery | null;
+  metrics: ReleaseTrainMetrics;
+  updatedAtMs: number;
+}
+
+interface RepoRegistryEntry {
+  projectId: string;
+  projectName: string;
+  repo: string;
+  targetBranch: string;
+  repoTargetHash: string;
+}
+
+interface RepoRegistryFile {
+  version: 1;
+  entries: Record<string, RepoRegistryEntry>;
+}
+
+export interface AttentionOption {
+  key: string;
+  label: string;
+  recommended?: boolean;
+}
+
+export interface AttentionProposalEvent {
+  dedupeKey: string;
+  projectId: string;
+  repo: string;
+  trainId: string;
+  title: string;
+  summary: string;
+  lotIds: string[];
+  options: AttentionOption[];
+}
+
+export interface ReleaseTrainAttentionSink {
+  publish(event: AttentionProposalEvent): Promise<void> | void;
+}
+
+export interface ReleaseTrainTimerScheduler {
+  scheduleOneShot(wakeAtMs: number, repoKey: string): Promise<void> | void;
+  cancelOneShot(repoKey: string): Promise<void> | void;
+}
+
+export interface ReleaseTrainEngineOptions {
+  storageDir: string;
+  getConfig: () => Promise<ReleaseTrainStore> | ReleaseTrainStore;
+  nowMs?: () => number;
+  deps?: ExecutorDeps;
+  attentionSink?: ReleaseTrainAttentionSink;
+  timerScheduler?: ReleaseTrainTimerScheduler;
+  leaseMs?: number;
+}
+
+export interface IngestLotInput {
+  projectId: string;
+  projectName?: string;
+  repo: string;
+  targetBranch?: string;
+  lot: TrainLotInput & {
+    manifestDigest: string;
+    compositeTree: string;
+    sealedAtMs?: number;
+    files?: number;
+    lines?: number;
+    urgent?: boolean;
+    passedCount?: number;
+    c1Count: number;
+    securityActive: readonly string[];
+    pesado?: AttestedLotInput["pesado"];
+    attestation?: AttestedLotInput["attestation"];
+  };
+  trustAnchor?: AttestationTrustAnchor;
+}
+
+export interface IngestLotResult {
+  ingested: boolean;
+  deduplicated: boolean;
+  lot: QueuedLot;
+  pendingCount: number;
+}
+
+export interface EvaluateRepoInput {
+  projectId: string;
+  repo: string;
+  activeRepoRuns: number;
+  repoFileConfig?: unknown;
+  baseSha?: string;
+}
+
+export interface EvaluateRepoResult {
+  action: "noop" | "wait" | "proposed" | "executed";
+  reason: string;
+  decision?: WindowDecision;
+  trainId?: string;
+  dedupeKey?: string;
+  delivery?: TrainDeliveryResult;
+  nextWakeAtMs: number | null;
+  refusedOverrides: string[];
+}
+
+export interface FlushNowInput {
+  projectId: string;
+  repo?: string;
+  baseSha?: string;
+  forceApproveProposal?: boolean;
+  repoFileConfig?: unknown;
+}
+
+export interface ComposeDryRunInput {
+  projectId: string;
+  repo?: string;
+  baseSha: string;
+}
+
+export interface ConfirmPendingDeliveryInput {
+  projectId: string;
+  repo?: string;
+  trainId?: string;
+  mergedSha?: string;
+}
+
+export interface ConfirmPendingDeliveryResult {
+  confirmed: boolean;
+  reason: string;
+  trainId?: string;
+  deliveredLotIds: string[];
+  localSync: SyncLocalCheckoutResult | null;
+}
+
+export interface ReleaseTrainStatusLot {
+  id: string;
+  taskKey: string;
+  headSha: string;
+  risk: RiskClass;
+  ageMinutes: number;
+  mergeTreeOk: boolean | null;
+}
+
+export interface ReleaseTrainStatusGuard {
+  id: string;
+  label: string;
+  ok: boolean;
+}
+
+export interface ReleaseTrainStatusEntry {
+  projectId: string;
+  projectName: string;
+  repo: string;
+  targetBranch: string;
+  mode: ReleaseTrainMode;
+  state: RepoTrainRuntimeState;
+  collected: number;
+  maxLots: number;
+  paused: boolean;
+  guards: ReleaseTrainStatusGuard[];
+  localTruthMinutes: number | null;
+  lots: ReleaseTrainStatusLot[];
+  metrics: ReleaseTrainMetrics;
+  nextWakeAtMs: number | null;
+  pendingProposal: PendingTrainProposal | null;
+}
+
+export interface ReleaseTrainStatusSummary {
+  trains: ReleaseTrainStatusEntry[];
+  metrics: ReleaseTrainMetrics;
+  nextWakeAtMs: number | null;
+}
+
+export function computeRepoTargetHash(repo: string, targetBranch: string): string {
+  return createHash("sha256").update(`${repo}\0${targetBranch}`, "utf8").digest("hex").slice(0, 16);
+}
+
+function computeDeterministicTrainId(repo: string, targetBranch: string, lots: readonly QueuedLot[]): string {
+  const sortedDigests = [...lots]
+    .map((lot) => lot.manifestDigest || `${lot.id}:${lot.headSha}`)
+    .sort()
+    .join(",");
+  const hash = createHash("sha256")
+    .update(`${repo}\0${targetBranch}\0${sortedDigests}`, "utf8")
+    .digest("hex")
+    .slice(0, 12);
+  return `tr-${hash}`;
+}
+
+interface LockPayload {
+  owner: string;
+  pid: number;
+  /** PID of the kernel-flock helper process that actually holds the exclusive lock. */
+  helperPid?: number | null;
+  acquiredAtMs: number;
+  expiresAtMs: number;
+}
+
+interface ActiveLock {
+  owner: string;
+  child: ChildProcess;
+}
+
+const activeInProcessLocks = new Map<string, ActiveLock>();
+const acquiringInProcessLocks = new Set<string>();
+/** Helper processes of released locks that have not exited yet (the kernel frees the flock on exit). */
+const releasingInProcessLocks = new Map<string, Promise<void>>();
+
+const FLOCK_BUSY_EXIT_CODE = 75;
+
+function writeAtomicJson(filePath: string, value: unknown): void {
+  mkdirSync(dirname(filePath), { recursive: true });
+  const tmpPath = `${filePath}.tmp.${process.pid}.${randomBytes(6).toString("hex")}`;
+  writeFileSync(tmpPath, `${JSON.stringify(value, null, 2)}\n`, "utf8");
+  renameSync(tmpPath, filePath);
+}
+
+function readJsonIfExists<T>(filePath: string): T | null {
+  if (!existsSync(filePath)) return null;
+  try {
+    return JSON.parse(readFileSync(filePath, "utf8")) as T;
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * Mutual exclusion backed by the kernel: a helper process holds `flock(2)` LOCK_EX on a dedicated
+ * `${lockPath}.flock` file (stable inode, never unlinked) for as long as its stdin stays open. The
+ * lock is released by the kernel when the helper exits, which also happens on SIGKILL of the owner
+ * (stdin EOF). A suspended or slow live holder is therefore never stolen, and there is no
+ * read-decide-unlink protocol left to race. `lockPath` itself only carries diagnostic metadata.
+ */
+export async function acquireAtomicFileLock(
+  lockPath: string,
+  nowMs: () => number,
+  leaseMs = DEFAULT_LOCK_LEASE_MS,
+): Promise<AtomicFileLockHandle> {
+  const resolvedPath = resolve(lockPath);
+  if (activeInProcessLocks.has(resolvedPath) || acquiringInProcessLocks.has(resolvedPath)) {
+    throw new ReleaseTrainLockBusyError(lockPath);
+  }
+  acquiringInProcessLocks.add(resolvedPath);
+  try {
+    // A lock released a moment ago in this process is only free once its helper has exited.
+    const pendingRelease = releasingInProcessLocks.get(resolvedPath);
+    if (pendingRelease) await pendingRelease;
+
+    mkdirSync(dirname(resolvedPath), { recursive: true });
+    const flockPath = `${resolvedPath}.flock`;
+    const flockBin = existsSync("/usr/bin/flock") ? "/usr/bin/flock" : "flock";
+    const child = spawn(
+      flockBin,
+      ["-n", "-F", "-E", String(FLOCK_BUSY_EXIT_CODE), flockPath, "sh", "-c", 'printf "LOCKED\\n"; exec cat'],
+      { stdio: ["pipe", "pipe", "ignore"] },
+    );
+
+    await new Promise<void>((resolveHandshake, rejectHandshake) => {
+      let settled = false;
+      let buffered = "";
+      const settle = (error: Error | null): void => {
+        if (settled) return;
+        settled = true;
+        child.stdout?.off("data", onData);
+        child.off("exit", onExit);
+        child.off("error", onError);
+        if (error) {
+          try {
+            child.kill("SIGKILL");
+          } catch {
+            // already gone
+          }
+          rejectHandshake(error);
+        } else {
+          resolveHandshake();
+        }
+      };
+      const onData = (chunk: Buffer): void => {
+        buffered += chunk.toString("utf8");
+        if (buffered.includes("LOCKED\n")) settle(null);
+      };
+      const onExit = (code: number | null): void => {
+        settle(
+          code === FLOCK_BUSY_EXIT_CODE || code === null || code === 0
+            ? new ReleaseTrainLockBusyError(lockPath)
+            : new Error(`flock helper exited with code ${code} while acquiring ${flockPath}`),
+        );
+      };
+      const onError = (error: Error): void => {
+        settle(
+          new Error(`cannot start flock helper (${flockBin}): ${error.message}`, { cause: error }),
+        );
+      };
+      child.stdout?.on("data", onData);
+      child.on("exit", onExit);
+      child.on("error", onError);
+    });
+    // The helper is now held open by the writer end of its stdin pipe; ignore EPIPE on teardown.
+    child.stdin?.on("error", () => undefined);
+
+    const owner = `${process.pid}-${randomBytes(8).toString("hex")}`;
+    const acquiredAtMs = nowMs();
+    const onProcessExit = (): void => {
+      try {
+        child.kill("SIGKILL");
+      } catch {
+        // already gone
+      }
+    };
+    process.once("exit", onProcessExit);
+    activeInProcessLocks.set(resolvedPath, { owner, child });
+    try {
+      writeAtomicJson(lockPath, {
+        owner,
+        pid: process.pid,
+        helperPid: child.pid ?? null,
+        acquiredAtMs,
+        expiresAtMs: acquiredAtMs + leaseMs,
+      } satisfies LockPayload);
+    } catch (error) {
+      process.off("exit", onProcessExit);
+      activeInProcessLocks.delete(resolvedPath);
+      onProcessExit();
+      throw error;
+    }
+    return createLockHandle(lockPath, resolvedPath, owner, acquiredAtMs, leaseMs, nowMs, child, onProcessExit);
+  } finally {
+    acquiringInProcessLocks.delete(resolvedPath);
+  }
+}
+
+function createLockHandle(
+  lockPath: string,
+  resolvedPath: string,
+  owner: string,
+  acquiredAtMs: number,
+  leaseMs: number,
+  nowMs: () => number,
+  child: ChildProcess,
+  onProcessExit: () => void,
+): AtomicFileLockHandle {
+  let released = false;
+
+  const isHeld = (): boolean => {
+    if (released) return false;
+    return (
+      child.exitCode === null &&
+      child.signalCode === null &&
+      !child.killed &&
+      activeInProcessLocks.get(resolvedPath)?.owner === owner
+    );
+  };
+
+  const assertHeld = (): void => {
+    if (!isHeld()) {
+      throw new ReleaseTrainLockLostError(lockPath, owner);
+    }
+  };
+
+  const renew = (): boolean => {
+    if (!isHeld()) return false;
+    try {
+      writeAtomicJson(lockPath, {
+        owner,
+        pid: process.pid,
+        helperPid: child.pid ?? null,
+        acquiredAtMs,
+        expiresAtMs: nowMs() + leaseMs,
+      } satisfies LockPayload);
+    } catch {
+      return false;
+    }
+    return isHeld();
+  };
+
+  const release = (): void => {
+    if (released) return;
+    released = true;
+    process.off("exit", onProcessExit);
+    if (activeInProcessLocks.get(resolvedPath)?.owner === owner) {
+      activeInProcessLocks.delete(resolvedPath);
+    }
+    if (child.exitCode === null && child.signalCode === null) {
+      const exited = new Promise<void>((resolveExit) => {
+        child.once("exit", () => resolveExit());
+      });
+      releasingInProcessLocks.set(resolvedPath, exited);
+      void exited.then(() => {
+        if (releasingInProcessLocks.get(resolvedPath) === exited) releasingInProcessLocks.delete(resolvedPath);
+      });
+      try {
+        child.stdin?.end();
+      } catch {
+        // already closed
+      }
+      try {
+        child.kill("SIGKILL");
+      } catch {
+        // already gone
+      }
+    }
+    try {
+      const current = readJsonIfExists<LockPayload>(lockPath);
+      if (current && current.owner === owner) {
+        unlinkSync(lockPath);
+      }
+    } catch {
+      // Diagnostic metadata already removed.
+    }
+  };
+
+  const handle = (() => {
+    release();
+  }) as AtomicFileLockHandle;
+  Object.defineProperties(handle, {
+    owner: { value: owner, enumerable: true },
+    lockPath: { value: lockPath, enumerable: true },
+    leaseMs: { value: leaseMs, enumerable: true },
+    renew: { value: renew, enumerable: true },
+    isHeld: { value: isHeld, enumerable: true },
+    assertHeld: { value: assertHeld, enumerable: true },
+    release: { value: release, enumerable: true },
+  });
+  return handle;
+}
+
+function primaryRiskClass(lot: QueuedLot, config: ReleaseTrainRepoConfig): RiskClass {
+  const classes = classifyLotRisk(
+    {
+      id: lot.id,
+      ownedPaths: [...lot.ownedPaths],
+      sealedAtMs: lot.sealedAtMs,
+      files: lot.files,
+      lines: lot.lines,
+      urgent: lot.urgent,
+    },
+    config.risk,
+  );
+  if (classes.includes("urgent")) return "urgent";
+  if (classes.includes("migration")) return "migration";
+  if (classes.includes("t3-critical")) return "t3-critical";
+  if (classes.includes("tests-only")) return "tests-only";
+  return "code-only";
+}
+
+function mergeMetrics(list: readonly ReleaseTrainMetrics[]): ReleaseTrainMetrics {
+  const out = createEmptyMetrics();
+  for (const m of list) {
+    out.trainsCompleted += m.trainsCompleted;
+    out.trainsFailed += m.trainsFailed;
+    out.lotsDelivered += m.lotsDelivered;
+    out.lotsEvictedByBisect += m.lotsEvictedByBisect;
+    out.lotsDeferredConflict += m.lotsDeferredConflict;
+    out.prsSaved += m.prsSaved;
+    out.deploysSaved += m.deploysSaved;
+    out.verifyRunsSaved += m.verifyRunsSaved;
+    out.totalLeadTimeMs += m.totalLeadTimeMs;
+    out.totalComposeMs += m.totalComposeMs;
+    if (m.lastDeliveredAt && (!out.lastDeliveredAt || m.lastDeliveredAt > out.lastDeliveredAt)) {
+      out.lastDeliveredAt = m.lastDeliveredAt;
+      out.lastLocalSyncStatus = m.lastLocalSyncStatus;
+    }
+  }
+  out.avgLeadTimeMs = out.lotsDelivered > 0 ? Math.round(out.totalLeadTimeMs / out.lotsDelivered) : 0;
+  return out;
+}
+
+function toWindowLots(lots: readonly QueuedLot[]): WindowLot[] {
+  return lots.map((lot) => ({
+    id: lot.id,
+    ownedPaths: [...lot.ownedPaths],
+    sealedAtMs: lot.sealedAtMs,
+    files: lot.files,
+    lines: lot.lines,
+    urgent: lot.urgent,
+  }));
+}
+
+export function createReleaseTrainEngine(options: ReleaseTrainEngineOptions) {
+  const nowMs = options.nowMs ?? (() => Date.now());
+  const leaseMs = options.leaseMs ?? DEFAULT_LOCK_LEASE_MS;
+  const gitRunner = options.deps?.gitRunner ?? defaultGitRunner;
+  const trainRootDir = join(options.storageDir, "release-train");
+  const registryPath = join(trainRootDir, "index.json");
+
+  function repoDir(repo: string, targetBranch: string): string {
+    return join(trainRootDir, computeRepoTargetHash(repo, targetBranch));
+  }
+
+  function stateFilePath(repo: string, targetBranch: string): string {
+    return join(repoDir(repo, targetBranch), "state.json");
+  }
+
+  function lockFilePath(repo: string, targetBranch: string): string {
+    return join(repoDir(repo, targetBranch), "state.lock");
+  }
+
+  function readRegistry(): RepoRegistryFile {
+    const existing = readJsonIfExists<RepoRegistryFile>(registryPath);
+    if (existing && existing.version === 1 && existing.entries && typeof existing.entries === "object") {
+      return existing;
+    }
+    return { version: 1, entries: {} };
+  }
+
+  function registerRepo(entry: RepoRegistryEntry): void {
+    const registry = readRegistry();
+    registry.entries[entry.projectId] = entry;
+    writeAtomicJson(registryPath, registry);
+  }
+
+  async function withRepoLock<T>(
+    repo: string,
+    targetBranch: string,
+    fn: (lock: AtomicFileLockHandle) => Promise<T> | T,
+  ): Promise<T> {
+    const lock = await acquireAtomicFileLock(lockFilePath(repo, targetBranch), nowMs, leaseMs);
+    const renewIntervalMs = Math.max(25, Math.floor(leaseMs / 3));
+    const heartbeat = setInterval(() => {
+      lock.renew();
+    }, renewIntervalMs);
+    heartbeat.unref?.();
+    try {
+      return await fn(lock);
+    } finally {
+      clearInterval(heartbeat);
+      lock.release();
+    }
+  }
+
+  function loadOrInitState(
+    projectId: string,
+    projectName: string,
+    repo: string,
+    targetBranch: string,
+  ): RepoQueueState {
+    const existing = readJsonIfExists<RepoQueueState>(stateFilePath(repo, targetBranch));
+    if (existing && existing.version === 1) {
+      return {
+        ...existing,
+        projectId,
+        projectName: projectName || existing.projectName || projectId,
+        metrics: { ...createEmptyMetrics(), ...existing.metrics },
+      };
+    }
+    return {
+      version: 1,
+      projectId,
+      projectName: projectName || projectId,
+      repo,
+      targetBranch,
+      paused: false,
+      runtimeState: "idle",
+      pendingLots: [],
+      seenDigests: [],
+      nextWakeAtMs: null,
+      localTruthAlert: false,
+      pendingProposal: null,
+      metrics: createEmptyMetrics(),
+      updatedAtMs: nowMs(),
+    };
+  }
+
+  function saveState(state: RepoQueueState, lock?: AtomicFileLockHandle): void {
+    lock?.assertHeld();
+    state.updatedAtMs = nowMs();
+    writeAtomicJson(stateFilePath(state.repo, state.targetBranch), state);
+  }
+
+  async function resolveProjectConfig(
+    projectId: string,
+    repoFileConfig?: unknown,
+  ): Promise<{ config: ReleaseTrainRepoConfig; refusedOverrides: string[] }> {
+    const store = await options.getConfig();
+    const ownerCfg = store.projects[projectId] ?? createDefaultRepoConfig();
+    return resolveEffectiveRepoConfig(ownerCfg, repoFileConfig);
+  }
+
+  function resolveRepoEntry(projectId: string, repo?: string, targetBranch?: string): {
+    repo: string;
+    targetBranch: string;
+    projectName: string;
+  } {
+    const registry = readRegistry();
+    const known = registry.entries[projectId];
+    const resolvedRepo = repo ?? known?.repo;
+    if (!resolvedRepo) {
+      throw new Error(`No repository registered for project "${projectId}"`);
+    }
+    return {
+      repo: resolvedRepo,
+      targetBranch: targetBranch ?? known?.targetBranch ?? "main",
+      projectName: known?.projectName ?? projectId,
+    };
+  }
+
+  function resolveBaseSha(repo: string, targetBranch: string, remote: string, explicitBaseSha?: string): string {
+    if (explicitBaseSha && /^[0-9a-f]{40}$/i.test(explicitBaseSha)) {
+      return explicitBaseSha.toLowerCase();
+    }
+    for (const ref of [`refs/remotes/${remote}/${targetBranch}`, `refs/heads/${targetBranch}`, "HEAD"]) {
+      const res = gitRunner(repo, ["rev-parse", "--verify", "--quiet", ref]);
+      const sha = res.stdout.trim();
+      if (res.status === 0 && /^[0-9a-f]{40}$/i.test(sha)) {
+        return sha.toLowerCase();
+      }
+    }
+    throw new Error(`Unable to resolve baseSha for ${repo} (${targetBranch})`);
+  }
+
+  function recordConfirmedDelivery(
+    state: RepoQueueState,
+    deliveredLots: readonly QueuedLot[],
+    strategy: ReleaseTrainRepoConfig["integrationStrategy"],
+    localSync: SyncLocalCheckoutResult | null,
+    completedAtMs: number,
+  ): void {
+    const deliveredCount = deliveredLots.length;
+    const deliveredSet = new Set(deliveredLots.map((lot) => lot.id));
+    state.metrics.trainsCompleted += 1;
+    state.metrics.lotsDelivered += deliveredCount;
+    if (strategy === "streaming-train-pr" || strategy === "local-merge-push") {
+      state.metrics.prsSaved += Math.max(0, deliveredCount - 1);
+    }
+    state.metrics.deploysSaved += Math.max(0, deliveredCount - 1);
+    for (const lot of deliveredLots) {
+      if (lot.attestation.canSkipIntermediateSuite) {
+        state.metrics.verifyRunsSaved += 1;
+      }
+      state.metrics.totalLeadTimeMs += Math.max(0, completedAtMs - lot.sealedAtMs);
+    }
+    state.metrics.avgLeadTimeMs =
+      state.metrics.lotsDelivered > 0
+        ? Math.round(state.metrics.totalLeadTimeMs / state.metrics.lotsDelivered)
+        : 0;
+    state.metrics.lastDeliveredAt = new Date(completedAtMs).toISOString();
+    state.metrics.lastLocalSyncStatus = localSync?.status ?? null;
+
+    state.pendingLots = state.pendingLots.filter((lot) => !deliveredSet.has(lot.id));
+    state.pendingProposal = null;
+    state.pendingDelivery = null;
+    state.nextWakeAtMs = null;
+    state.runtimeState = state.pendingLots.length > 0 ? "collecting" : "idle";
+  }
+
+  function isShaInTargetBranch(
+    repo: string,
+    targetBranch: string,
+    remote: string,
+    sha: string,
+  ): boolean {
+    if (!/^[0-9a-f]{40}$/i.test(sha)) return false;
+    // Best-effort fetch to pick up remote merges
+    gitRunner(repo, ["fetch", remote, targetBranch]);
+    for (const ref of [`refs/remotes/${remote}/${targetBranch}`, `refs/heads/${targetBranch}`]) {
+      const check = gitRunner(repo, ["merge-base", "--is-ancestor", sha, ref]);
+      if (check.status === 0) return true;
+    }
+    return false;
+  }
+
+  function applyDeliveryOutcome(
+    state: RepoQueueState,
+    batchLots: readonly QueuedLot[],
+    config: ReleaseTrainRepoConfig,
+    delivery: TrainDeliveryResult,
+    completedAtMs: number,
+  ): void {
+    const includedSet = new Set(delivery.includedLotIds);
+    const evictedSet = new Set(delivery.evictedLotIds);
+    const mainConflictSet = new Set(delivery.mainConflictLotIds);
+
+    state.metrics.totalComposeMs += delivery.durationMs;
+    state.metrics.lotsEvictedByBisect += delivery.evictedLotIds.length;
+    state.metrics.lotsDeferredConflict += delivery.deferredLotIds.length;
+
+    if (delivery.status === "delivered") {
+      const deliveredLots = batchLots.filter((lot) => includedSet.has(lot.id));
+      recordConfirmedDelivery(
+        state,
+        deliveredLots,
+        config.integrationStrategy,
+        delivery.localSync,
+        completedAtMs,
+      );
+      if (evictedSet.size > 0 || mainConflictSet.size > 0) {
+        state.pendingLots = state.pendingLots.filter(
+          (lot) => !evictedSet.has(lot.id) && !mainConflictSet.has(lot.id),
+        );
+      }
+      state.runtimeState = state.pendingLots.length > 0 ? "collecting" : "idle";
+      return;
+    }
+
+    if (delivery.status === "pending-pr" || delivery.status === "dispatched") {
+      // Remove only evicted/main-conflict lots; keep delivered-pending lots queued until promotion is confirmed.
+      if (evictedSet.size > 0 || mainConflictSet.size > 0) {
+        state.pendingLots = state.pendingLots.filter(
+          (lot) => !evictedSet.has(lot.id) && !mainConflictSet.has(lot.id),
+        );
+      }
+      state.pendingProposal = null;
+      state.pendingDelivery = {
+        trainId: delivery.trainId,
+        strategy: config.integrationStrategy,
+        compositeSha: delivery.compositeSha,
+        trainRef: delivery.trainRef,
+        lotIds: [...delivery.includedLotIds],
+        pullRequests: delivery.pullRequests ? [...delivery.pullRequests] : [],
+        externalRef: delivery.externalRef,
+        createdAtMs: state.pendingDelivery?.trainId === delivery.trainId
+          ? state.pendingDelivery.createdAtMs
+          : completedAtMs,
+        updatedAtMs: completedAtMs,
+      };
+      state.nextWakeAtMs = null;
+      state.runtimeState = "verifying";
+      return;
+    }
+
+    // Delivery did not succeed
+    if (delivery.status !== "no-op") {
+      state.metrics.trainsFailed += 1;
+    }
+    if (evictedSet.size > 0 || mainConflictSet.size > 0) {
+      state.pendingLots = state.pendingLots.filter(
+        (lot) => !evictedSet.has(lot.id) && !mainConflictSet.has(lot.id),
+      );
+    }
+    if (delivery.status === "parked-external" || delivery.status === "parked-flaky-or-budget") {
+      state.runtimeState = "guard-blocked";
+    } else {
+      state.runtimeState = state.pendingLots.length > 0 ? "collecting" : "idle";
+    }
+  }
+
+  async function ingestLot(input: IngestLotInput): Promise<IngestLotResult> {
+    const { config } = await resolveProjectConfig(input.projectId);
+    const targetBranch = input.targetBranch ?? config.targetBranch;
+    const projectName = input.projectName ?? input.projectId;
+    const repoTargetHash = computeRepoTargetHash(input.repo, targetBranch);
+
+    return withRepoLock(input.repo, targetBranch, (lock) => {
+      registerRepo({
+        projectId: input.projectId,
+        projectName,
+        repo: input.repo,
+        targetBranch,
+        repoTargetHash,
+      });
+
+      const state = loadOrInitState(input.projectId, projectName, input.repo, targetBranch);
+      const existingPending = state.pendingLots.find(
+        (lot) => lot.manifestDigest === input.lot.manifestDigest,
+      );
+      if (existingPending) {
+        return {
+          ingested: false,
+          deduplicated: true,
+          lot: existingPending,
+          pendingCount: state.pendingLots.length,
+        };
+      }
+      if (state.seenDigests.includes(input.lot.manifestDigest)) {
+        const stub: QueuedLot = {
+          id: input.lot.id,
+          taskKey: input.lot.taskKey,
+          baseSha: input.lot.baseSha,
+          headSha: input.lot.headSha,
+          bundleDigest: input.lot.bundleDigest,
+          ownedPaths: [...input.lot.ownedPaths],
+          manifestDigest: input.lot.manifestDigest,
+          compositeTree: input.lot.compositeTree,
+          sealedAtMs: input.lot.sealedAtMs ?? nowMs(),
+          files: input.lot.files,
+          lines: input.lot.lines,
+          urgent: input.lot.urgent,
+          mergeTreeOk: null,
+          attestation: { trusted: false, canSkipIntermediateSuite: false, reasons: ["already-ingested"] },
+        };
+        return {
+          ingested: false,
+          deduplicated: true,
+          lot: stub,
+          pendingCount: state.pendingLots.length,
+        };
+      }
+
+      const attestation = verifyLotAttestationChain({
+        lot: {
+          id: input.lot.id,
+          taskKey: input.lot.taskKey,
+          manifestDigest: input.lot.manifestDigest,
+          compositeTree: input.lot.compositeTree,
+          passedCount: input.lot.passedCount,
+          c1Count: input.lot.c1Count,
+          securityActive: input.lot.securityActive,
+          ownedPaths: input.lot.ownedPaths,
+          pesado: input.lot.pesado,
+          attestation: input.lot.attestation,
+        },
+        existingLots: state.pendingLots.map((existing) => ({
+          id: existing.id,
+          taskKey: existing.taskKey,
+          ownedPaths: existing.ownedPaths,
+        })),
+        trustAnchor: input.trustAnchor,
+      });
+
+      const queuedLot: QueuedLot = {
+        id: input.lot.id,
+        taskKey: input.lot.taskKey,
+        baseSha: input.lot.baseSha,
+        headSha: input.lot.headSha,
+        bundleDigest: input.lot.bundleDigest,
+        ownedPaths: [...input.lot.ownedPaths],
+        manifestDigest: input.lot.manifestDigest,
+        compositeTree: input.lot.compositeTree,
+        sealedAtMs: input.lot.sealedAtMs ?? nowMs(),
+        files: input.lot.files,
+        lines: input.lot.lines,
+        urgent: input.lot.urgent,
+        mergeTreeOk: null,
+        attestation,
+      };
+
+      state.pendingLots.push(queuedLot);
+      state.seenDigests.push(input.lot.manifestDigest);
+      if (state.seenDigests.length > 500) {
+        state.seenDigests = state.seenDigests.slice(-500);
+      }
+      if (!state.paused) {
+        state.runtimeState = "collecting";
+      }
+      saveState(state, lock);
+
+      return {
+        ingested: true,
+        deduplicated: false,
+        lot: queuedLot,
+        pendingCount: state.pendingLots.length,
+      };
+    });
+  }
+
+  async function evaluateRepo(input: EvaluateRepoInput): Promise<EvaluateRepoResult> {
+    const { config, refusedOverrides } = await resolveProjectConfig(
+      input.projectId,
+      input.repoFileConfig,
+    );
+    const targetBranch = config.targetBranch;
+    const repoKey = computeRepoTargetHash(input.repo, targetBranch);
+
+    return withRepoLock(input.repo, targetBranch, async (lock) => {
+      const registry = readRegistry();
+      const projectName = registry.entries[input.projectId]?.projectName ?? input.projectId;
+      registerRepo({
+        projectId: input.projectId,
+        projectName,
+        repo: input.repo,
+        targetBranch,
+        repoTargetHash: repoKey,
+      });
+
+      const state = loadOrInitState(input.projectId, projectName, input.repo, targetBranch);
+      if (config.mode === "off") {
+        lock.assertHeld();
+        await options.timerScheduler?.cancelOneShot(repoKey);
+        state.nextWakeAtMs = null;
+        state.runtimeState = "idle";
+        saveState(state, lock);
+        return {
+          action: "noop",
+          reason: "mode-off",
+          nextWakeAtMs: null,
+          refusedOverrides,
+        };
+      }
+
+      if (config.paused || state.paused) {
+        lock.assertHeld();
+        await options.timerScheduler?.cancelOneShot(repoKey);
+        state.nextWakeAtMs = null;
+        state.runtimeState = "paused";
+        saveState(state, lock);
+        return {
+          action: "noop",
+          reason: "paused",
+          nextWakeAtMs: null,
+          refusedOverrides,
+        };
+      }
+
+      if (state.pendingDelivery) {
+        const reconciled = await tryConfirmPendingDeliveryLocked(
+          state,
+          config,
+          lock,
+        );
+        if (!reconciled.confirmed) {
+          const pendingSet = new Set(state.pendingDelivery.lotIds);
+          const hasNewLots = state.pendingLots.some((lot) => !pendingSet.has(lot.id));
+          if (!hasNewLots) {
+            saveState(state, lock);
+            return {
+              action: "wait",
+              reason: "pending-pr",
+              trainId: state.pendingDelivery.trainId,
+              nextWakeAtMs: null,
+              refusedOverrides,
+            };
+          }
+        }
+      }
+
+      const decision = evaluateWindowDecision({
+        pendingLots: toWindowLots(state.pendingLots),
+        policy: {
+          ...config.window,
+          alertAfterPendingLots: config.localTruthGuard.alertAfterPendingLots,
+          alertAfterMinutes: config.localTruthGuard.alertAfterMinutes,
+        },
+        riskPolicy: config.risk,
+        activeRepoRuns: input.activeRepoRuns,
+        nowMs: nowMs(),
+        blackoutWindows: config.blackoutWindows,
+      });
+
+      state.localTruthAlert = decision.localTruthAlert;
+      state.nextWakeAtMs = decision.nextWakeAtMs;
+
+      if (decision.action === "wait") {
+        state.runtimeState =
+          decision.reason === "empty"
+            ? "idle"
+            : decision.reason === "blackout"
+              ? "guard-blocked"
+              : "collecting";
+        if (decision.nextWakeAtMs !== null) {
+          lock.assertHeld();
+          await options.timerScheduler?.scheduleOneShot(decision.nextWakeAtMs, repoKey);
+        } else {
+          lock.assertHeld();
+          await options.timerScheduler?.cancelOneShot(repoKey);
+        }
+        saveState(state, lock);
+        return {
+          action: "wait",
+          reason: decision.reason,
+          decision,
+          nextWakeAtMs: decision.nextWakeAtMs,
+          refusedOverrides,
+        };
+      }
+
+      // decision.action === "dispatch"
+      const batchIds = new Set(decision.batch.map((lot) => lot.id));
+      const batchLots = state.pendingLots.filter((lot) => batchIds.has(lot.id));
+      const trainId = computeDeterministicTrainId(input.repo, targetBranch, batchLots);
+      const dedupeKey = `release-train:${trainId}`;
+
+      if (config.mode === "propose") {
+        lock.assertHeld();
+        await options.timerScheduler?.cancelOneShot(repoKey);
+        state.nextWakeAtMs = null;
+        state.runtimeState = "collecting";
+
+        if (state.pendingProposal?.dedupeKey !== dedupeKey) {
+          lock.assertHeld();
+          await options.attentionSink?.publish({
+            dedupeKey,
+            projectId: input.projectId,
+            repo: input.repo,
+            trainId,
+            title: `Release train ready (${batchLots.length} lots)`,
+            summary: `Lots: ${batchLots.map((l) => l.taskKey).join(", ")}`,
+            lotIds: batchLots.map((l) => l.id),
+            options: [
+              { key: "a", label: "Aprovar comboio", recommended: true },
+              { key: "b", label: "Pausar comboio" },
+            ],
+          });
+          state.pendingProposal = {
+            trainId,
+            dedupeKey,
+            lotIds: batchLots.map((l) => l.id),
+            createdAtMs: nowMs(),
+          };
+        }
+
+        saveState(state, lock);
+        return {
+          action: "proposed",
+          reason: decision.reason,
+          decision,
+          trainId,
+          dedupeKey,
+          nextWakeAtMs: null,
+          refusedOverrides,
+        };
+      }
+
+      // config.mode === "auto"
+      lock.assertHeld();
+      await options.timerScheduler?.cancelOneShot(repoKey);
+      state.nextWakeAtMs = null;
+      state.runtimeState = "verifying";
+      saveState(state, lock);
+
+      const baseSha = resolveBaseSha(input.repo, targetBranch, config.remote, input.baseSha);
+      const manifestPath = join(repoDir(input.repo, targetBranch), "manifests", `${trainId}.json`);
+      lock.assertHeld();
+      const delivery = await executeTrainDelivery({
+        projectId: input.projectId,
+        repo: input.repo,
+        baseSha,
+        trainId,
+        lots: batchLots,
+        config,
+        manifestPath,
+        deps: { ...options.deps, nowMs },
+        assertLockHeld: () => lock.assertHeld(),
+      });
+
+      lock.assertHeld();
+      applyDeliveryOutcome(state, batchLots, config, delivery, nowMs());
+      saveState(state, lock);
+
+      return {
+        action: "executed",
+        reason: decision.reason,
+        decision,
+        trainId,
+        delivery,
+        nextWakeAtMs: state.nextWakeAtMs,
+        refusedOverrides,
+      };
+    });
+  }
+
+  async function composeDryRun(input: ComposeDryRunInput): Promise<ComposeTrainResult> {
+    const { config } = await resolveProjectConfig(input.projectId);
+    const entry = resolveRepoEntry(input.projectId, input.repo, config.targetBranch);
+    return withRepoLock(entry.repo, entry.targetBranch, () => {
+      const state = loadOrInitState(
+        input.projectId,
+        entry.projectName,
+        entry.repo,
+        entry.targetBranch,
+      );
+      const trainId = computeDeterministicTrainId(entry.repo, entry.targetBranch, state.pendingLots);
+      return composeTrainInObjectStore({
+        repo: entry.repo,
+        baseSha: input.baseSha,
+        lots: state.pendingLots,
+        trainId,
+        gitRunner,
+      });
+    });
+  }
+
+  async function tryConfirmPendingDeliveryLocked(
+    state: RepoQueueState,
+    config: ReleaseTrainRepoConfig,
+    lock: AtomicFileLockHandle,
+    explicitMergedSha?: string,
+  ): Promise<ConfirmPendingDeliveryResult> {
+    const pending = state.pendingDelivery;
+    if (!pending) {
+      return {
+        confirmed: false,
+        reason: "no-pending-delivery",
+        deliveredLotIds: [],
+        localSync: null,
+      };
+    }
+
+    let isConfirmed = false;
+    const pendingLotMap = new Map(state.pendingLots.map((lot) => [lot.id, lot]));
+    const pendingLots = pending.lotIds
+      .map((id) => pendingLotMap.get(id))
+      .filter((lot): lot is QueuedLot => Boolean(lot));
+    const isAncestor = (ancestor: string, descendant: string): boolean =>
+      gitRunner(state.repo, ["merge-base", "--is-ancestor", ancestor, descendant]).status === 0;
+    const isBurst = pending.strategy === "streaming-train-burst-prs";
+    let burstChanged = false;
+    if (explicitMergedSha && /^[0-9a-f]{40}$/i.test(explicitMergedSha)) {
+      const sha = explicitMergedSha.toLowerCase();
+      if (isBurst) {
+        // Burst: one SHA can only prove the PR(s) it contains, never the whole train.
+        if (isShaInTargetBranch(state.repo, state.targetBranch, config.remote, sha)) {
+          for (const pr of pending.pullRequests) {
+            if (pr.merged) continue;
+            const prLots = pr.lotIds.map((id) => pendingLotMap.get(id));
+            const contained =
+              pr.mergeCommitSha?.toLowerCase() === sha ||
+              (prLots.length > 0 &&
+                prLots.every((lot) => lot !== undefined && isAncestor(lot.headSha, sha)));
+            if (contained) {
+              pr.merged = true;
+              pr.mergeCommitSha = sha;
+              burstChanged = true;
+            }
+          }
+        }
+      } else {
+        // The SHA must belong to THIS pending delivery, not just be any commit on the target branch.
+        const known = new Set<string>();
+        if (pending.compositeSha) known.add(pending.compositeSha.toLowerCase());
+        for (const pr of pending.pullRequests) {
+          if (pr.mergeCommitSha) known.add(pr.mergeCommitSha.toLowerCase());
+        }
+        const bound =
+          known.has(sha) ||
+          (pending.compositeSha ? isAncestor(pending.compositeSha, sha) : false) ||
+          (pendingLots.length > 0 &&
+            pendingLots.length === pending.lotIds.length &&
+            pendingLots.every((lot) => isAncestor(lot.headSha, sha)));
+        if (bound) {
+          isConfirmed = isShaInTargetBranch(state.repo, state.targetBranch, config.remote, sha);
+        }
+      }
+    }
+
+    if (!isConfirmed && pending.compositeSha && pending.strategy === "streaming-train-pr") {
+      isConfirmed = isShaInTargetBranch(state.repo, state.targetBranch, config.remote, pending.compositeSha);
+    }
+
+    if (!isConfirmed && pending.pullRequests.length > 0 && options.deps?.ensurePullRequest) {
+      let allMerged = true;
+      for (const pr of pending.pullRequests) {
+        if (pr.merged) continue;
+        const checked = await options.deps.ensurePullRequest({
+          repo: state.repo,
+          remote: config.remote,
+          baseBranch: state.targetBranch,
+          headBranch: pr.headBranch,
+          trainId: pending.trainId,
+          strategy:
+            pending.strategy === "streaming-train-burst-prs"
+              ? "streaming-train-burst-prs"
+              : "streaming-train-pr",
+          lotIds: pr.lotIds,
+          title: `Release train ${pending.trainId}`,
+          body: `Release train ${pending.trainId}`,
+        });
+        if (checked.ok && checked.merged) {
+          pr.merged = true;
+          pr.mergeCommitSha = checked.mergeCommitSha;
+          burstChanged = true;
+        } else {
+          allMerged = false;
+        }
+      }
+      if (allMerged) {
+        isConfirmed = true;
+      }
+    }
+
+    if (isBurst && pending.pullRequests.length > 0) {
+      isConfirmed = pending.pullRequests.every((pr) => pr.merged === true);
+    }
+
+    if (!isConfirmed) {
+      pending.updatedAtMs = nowMs();
+      if (burstChanged) saveState(state, lock);
+      return {
+        confirmed: false,
+        reason: "awaiting-merge",
+        trainId: pending.trainId,
+        deliveredLotIds: [],
+        localSync: null,
+      };
+    }
+
+    lock.assertHeld();
+    let localSync: SyncLocalCheckoutResult | null = null;
+    if (config.postReleaseLocalSync.enabled) {
+      localSync = syncLocalCheckoutFfOnly({
+        repo: state.repo,
+        targetBranch: state.targetBranch,
+        remote: config.remote,
+        gitRunner,
+      });
+    }
+
+    const pendingIdSet = new Set(pending.lotIds);
+    const deliveredLots = state.pendingLots.filter((lot) => pendingIdSet.has(lot.id));
+    recordConfirmedDelivery(state, deliveredLots, pending.strategy, localSync, nowMs());
+    saveState(state, lock);
+
+    return {
+      confirmed: true,
+      reason: "confirmed",
+      trainId: pending.trainId,
+      deliveredLotIds: deliveredLots.map((lot) => lot.id),
+      localSync,
+    };
+  }
+
+  async function confirmPendingDelivery(
+    input: ConfirmPendingDeliveryInput,
+  ): Promise<ConfirmPendingDeliveryResult> {
+    const { config } = await resolveProjectConfig(input.projectId);
+    const entry = resolveRepoEntry(input.projectId, input.repo, config.targetBranch);
+    return withRepoLock(entry.repo, entry.targetBranch, async (lock) => {
+      const state = loadOrInitState(
+        input.projectId,
+        entry.projectName,
+        entry.repo,
+        entry.targetBranch,
+      );
+      if (input.trainId && state.pendingDelivery && state.pendingDelivery.trainId !== input.trainId) {
+        return {
+          confirmed: false,
+          reason: "train-id-mismatch",
+          trainId: state.pendingDelivery.trainId,
+          deliveredLotIds: [],
+          localSync: null,
+        };
+      }
+      const res = await tryConfirmPendingDeliveryLocked(state, config, lock, input.mergedSha);
+      if (!res.confirmed && state.pendingDelivery) {
+        saveState(state, lock);
+      }
+      return res;
+    });
+  }
+
+  async function flushNow(input: FlushNowInput): Promise<TrainDeliveryResult> {
+    const { config } = await resolveProjectConfig(input.projectId, input.repoFileConfig);
+    const entry = resolveRepoEntry(input.projectId, input.repo, config.targetBranch);
+    const repoKey = computeRepoTargetHash(entry.repo, entry.targetBranch);
+
+    return withRepoLock(entry.repo, entry.targetBranch, async (lock) => {
+      lock.assertHeld();
+      await options.timerScheduler?.cancelOneShot(repoKey);
+      const state = loadOrInitState(
+        input.projectId,
+        entry.projectName,
+        entry.repo,
+        entry.targetBranch,
+      );
+
+      let batchLots = [...state.pendingLots];
+      if (input.forceApproveProposal && state.pendingProposal) {
+        const proposedSet = new Set(state.pendingProposal.lotIds);
+        const matched = state.pendingLots.filter((lot) => proposedSet.has(lot.id));
+        if (matched.length > 0) batchLots = matched;
+      }
+
+      if (batchLots.length === 0) {
+        state.nextWakeAtMs = null;
+        state.runtimeState = state.paused ? "paused" : "idle";
+        saveState(state, lock);
+        return {
+          status: "no-op",
+          executorKind: config.deliveryExecutor.kind,
+          trainId: `tr-empty-${nowMs()}`,
+          includedLotIds: [],
+          evictedLotIds: [],
+          deferredLotIds: [],
+          mainConflictLotIds: [],
+          compositeSha: null,
+          compositeTree: null,
+          trainRef: null,
+          localSync: null,
+          verifyAttempts: 0,
+          bisectionSteps: 0,
+          durationMs: 0,
+        };
+      }
+
+      const trainId = computeDeterministicTrainId(entry.repo, entry.targetBranch, batchLots);
+      const baseSha = resolveBaseSha(entry.repo, entry.targetBranch, config.remote, input.baseSha);
+      const manifestPath = join(repoDir(entry.repo, entry.targetBranch), "manifests", `${trainId}.json`);
+      lock.assertHeld();
+      const delivery = await executeTrainDelivery({
+        projectId: input.projectId,
+        repo: entry.repo,
+        baseSha,
+        trainId,
+        lots: batchLots,
+        config,
+        manifestPath,
+        deps: { ...options.deps, nowMs },
+        assertLockHeld: () => lock.assertHeld(),
+      });
+
+      lock.assertHeld();
+      applyDeliveryOutcome(state, batchLots, config, delivery, nowMs());
+      saveState(state, lock);
+      return delivery;
+    });
+  }
+
+  async function pauseRepo(projectId: string, repo?: string): Promise<void> {
+    const { config } = await resolveProjectConfig(projectId);
+    const entry = resolveRepoEntry(projectId, repo, config.targetBranch);
+    const repoKey = computeRepoTargetHash(entry.repo, entry.targetBranch);
+    await withRepoLock(entry.repo, entry.targetBranch, async (lock) => {
+      lock.assertHeld();
+      await options.timerScheduler?.cancelOneShot(repoKey);
+      const state = loadOrInitState(projectId, entry.projectName, entry.repo, entry.targetBranch);
+      state.paused = true;
+      state.runtimeState = "paused";
+      state.nextWakeAtMs = null;
+      saveState(state, lock);
+    });
+  }
+
+  async function resumeRepo(projectId: string, repo?: string): Promise<void> {
+    const { config } = await resolveProjectConfig(projectId);
+    const entry = resolveRepoEntry(projectId, repo, config.targetBranch);
+    await withRepoLock(entry.repo, entry.targetBranch, (lock) => {
+      const state = loadOrInitState(projectId, entry.projectName, entry.repo, entry.targetBranch);
+      state.paused = false;
+      state.runtimeState = state.pendingLots.length > 0 ? "collecting" : "idle";
+      saveState(state, lock);
+    });
+  }
+
+  async function excludeLot(projectId: string, lotId: string, repo?: string): Promise<boolean> {
+    const { config } = await resolveProjectConfig(projectId);
+    const entry = resolveRepoEntry(projectId, repo, config.targetBranch);
+    return withRepoLock(entry.repo, entry.targetBranch, (lock) => {
+      const state = loadOrInitState(projectId, entry.projectName, entry.repo, entry.targetBranch);
+      const before = state.pendingLots.length;
+      state.pendingLots = state.pendingLots.filter((lot) => lot.id !== lotId);
+      if (state.pendingProposal?.lotIds.includes(lotId)) {
+        state.pendingProposal = null;
+      }
+      if (state.pendingLots.length === 0 && !state.paused) {
+        state.runtimeState = "idle";
+        state.nextWakeAtMs = null;
+      }
+      saveState(state, lock);
+      return state.pendingLots.length < before;
+    });
+  }
+
+  async function promoteLot(projectId: string, lotId: string, repo?: string): Promise<boolean> {
+    const { config } = await resolveProjectConfig(projectId);
+    const entry = resolveRepoEntry(projectId, repo, config.targetBranch);
+    return withRepoLock(entry.repo, entry.targetBranch, (lock) => {
+      const state = loadOrInitState(projectId, entry.projectName, entry.repo, entry.targetBranch);
+      const target = state.pendingLots.find((lot) => lot.id === lotId);
+      if (!target) return false;
+      target.urgent = true;
+      saveState(state, lock);
+      return true;
+    });
+  }
+
+  async function getStatus(projectId?: string): Promise<ReleaseTrainStatusSummary> {
+    const store = await options.getConfig();
+    const registry = readRegistry();
+    const projectIds = new Set<string>([
+      ...Object.keys(registry.entries),
+      ...Object.keys(store.projects),
+    ]);
+    const targetIds = projectId ? [projectId] : [...projectIds];
+    const now = nowMs();
+
+    const trains: ReleaseTrainStatusEntry[] = [];
+    let earliestWake: number | null = null;
+
+    for (const pid of targetIds) {
+      const reg = registry.entries[pid];
+      const cfg = store.projects[pid] ?? createDefaultRepoConfig();
+      const repo = reg?.repo ?? "";
+      const targetBranch = reg?.targetBranch ?? cfg.targetBranch;
+      const state = repo
+        ? loadOrInitState(pid, reg?.projectName ?? pid, repo, targetBranch)
+        : {
+            version: 1 as const,
+            projectId: pid,
+            projectName: pid,
+            repo: "",
+            targetBranch,
+            paused: cfg.paused,
+            runtimeState: cfg.paused ? ("paused" as const) : ("idle" as const),
+            pendingLots: [] as QueuedLot[],
+            seenDigests: [] as string[],
+            nextWakeAtMs: null,
+            localTruthAlert: false,
+            pendingProposal: null,
+            metrics: createEmptyMetrics(),
+            updatedAtMs: now,
+          };
+
+      const oldestSealedAt =
+        state.pendingLots.length > 0
+          ? Math.min(...state.pendingLots.map((lot) => lot.sealedAtMs))
+          : null;
+      const ageMinutes =
+        oldestSealedAt !== null ? Math.max(0, Math.floor((now - oldestSealedAt) / 60_000)) : null;
+      const localTruthMinutes =
+        oldestSealedAt !== null &&
+        (state.localTruthAlert ||
+          state.pendingLots.length > cfg.localTruthGuard.alertAfterPendingLots ||
+          (ageMinutes !== null && ageMinutes >= cfg.localTruthGuard.alertAfterMinutes))
+          ? ageMinutes
+          : null;
+
+      if (state.nextWakeAtMs !== null) {
+        earliestWake =
+          earliestWake === null ? state.nextWakeAtMs : Math.min(earliestWake, state.nextWakeAtMs);
+      }
+
+      const effectivePaused = cfg.paused || state.paused;
+      const effectiveState: RepoTrainRuntimeState =
+        cfg.mode === "off"
+          ? "idle"
+          : effectivePaused
+            ? "paused"
+            : state.runtimeState;
+
+      trains.push({
+        projectId: pid,
+        projectName: state.projectName,
+        repo,
+        targetBranch,
+        mode: cfg.mode,
+        state: effectiveState,
+        collected: state.pendingLots.length,
+        maxLots: cfg.window.maxLots,
+        paused: effectivePaused,
+        guards: cfg.preMergeGuards.map((g) => ({ id: g.id, label: g.id, ok: true })),
+        localTruthMinutes,
+        lots: state.pendingLots.map((lot) => ({
+          id: lot.id,
+          taskKey: lot.taskKey,
+          headSha: lot.headSha,
+          risk: primaryRiskClass(lot, cfg),
+          ageMinutes: Math.max(0, Math.floor((now - lot.sealedAtMs) / 60_000)),
+          mergeTreeOk: lot.mergeTreeOk ?? null,
+        })),
+        metrics: state.metrics,
+        nextWakeAtMs: state.nextWakeAtMs,
+        pendingProposal: state.pendingProposal,
+      });
+    }
+
+    return {
+      trains,
+      metrics: mergeMetrics(trains.map((t) => t.metrics)),
+      nextWakeAtMs: earliestWake,
+    };
+  }
+
+  async function getMetrics(projectId?: string): Promise<ReleaseTrainMetrics> {
+    const status = await getStatus(projectId);
+    return status.metrics;
+  }
+
+  function runPostReleaseSync(params: {
+    repo: string;
+    targetBranch: string;
+    remote?: string;
+  }): SyncLocalCheckoutResult {
+    return syncLocalCheckoutFfOnly({
+      repo: params.repo,
+      targetBranch: params.targetBranch,
+      remote: params.remote,
+      gitRunner,
+    });
+  }
+
+  return {
+    ingestLot,
+    evaluateRepo,
+    composeDryRun,
+    flushNow,
+    confirmPendingDelivery,
+    pauseRepo,
+    resumeRepo,
+    excludeLot,
+    promoteLot,
+    getStatus,
+    getMetrics,
+    runPostReleaseSync,
+  };
+}

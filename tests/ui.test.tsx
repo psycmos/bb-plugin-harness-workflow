@@ -45,8 +45,14 @@ import type {
   HarnessAlert,
   OverrideRoleId,
   OverviewResult,
+  ReleaseTrainActionInput,
+  ReleaseTrainConfigResetInput,
+  ReleaseTrainConfigResult,
+  ReleaseTrainConfigUpsertInput,
+  ReleaseTrainStatusResult,
   TeamResult,
 } from "../src/ui/shared";
+import type { TrainProjectConfig } from "../src/ui/ReleaseTrainSettings";
 
 const node = (element: unknown): Element | null => (element instanceof Element ? element : null);
 const matchers = {
@@ -1784,4 +1790,156 @@ it.each([
   expect(panel.getByText("thread-orchestrator")).toBeInTheDocument();
   expect(panel.getByText("Release coordination")).toBeInTheDocument();
   expect(panel.getByText(new RegExp(hard))).toHaveTextContent(locale === "en" ? "77.5%" : "77,5%");
+});
+
+describe("Release Train UI wiring", () => {
+  const sampleConfig = (over: Partial<TrainProjectConfig> = {}): TrainProjectConfig => ({
+    mode: "off",
+    executor: "deterministic-git",
+    crew: "",
+    memberAddress: "",
+    graphId: "",
+    modelOverride: "",
+    externalProgram: "",
+    externalArgs: "",
+    externalTimeoutMs: 300000,
+    strategy: "streaming-train-pr",
+    minLots: 2,
+    maxLots: 6,
+    maxWaitMinutes: 10,
+    quiescenceSeconds: 60,
+    riskGlobs: "",
+    attestation: true,
+    bisect: true,
+    syncFfOnly: true,
+    blackouts: "",
+    guards: "",
+    verifyCommand: "",
+    ...over,
+  });
+
+  it("renders ReleaseTrainCard in OverviewTab and dispatches release_train_action for flush and pause", async () => {
+    const backend = createBackend();
+    let status: ReleaseTrainStatusResult = {
+      trains: [
+        {
+          projectId: "p-alpha",
+          projectName: "Alpha",
+          mode: "auto",
+          state: "collecting",
+          collected: 2,
+          maxLots: 6,
+          paused: false,
+          guards: [],
+          localTruthMinutes: null,
+          lots: [
+            { id: "lot-1", taskKey: "T-10", headSha: "abcdef1234567", risk: "code-only", ageMinutes: 4, mergeTreeOk: true },
+          ],
+        },
+      ],
+    };
+    backend.tracked.release_train_status = vi.fn(() => {
+      backend.calls.push({ method: "release_train_status", input: null });
+      return status;
+    });
+    backend.tracked.release_train_action = vi.fn((input: ReleaseTrainActionInput) => {
+      backend.calls.push({ method: "release_train_action", input });
+      if (input.action === "pause") {
+        status = { trains: status.trains.map((t) => ({ ...t, paused: true, state: "paused" })) };
+      }
+      return status;
+    });
+
+    const view = await mount(backend);
+    const card = await view.findByTestId("release-train-overview");
+    expect(within(card).getByText("Alpha")).toBeInTheDocument();
+    expect(within(card).getByText("Collecting 2/6")).toBeInTheDocument();
+    expect(within(card).getByText("T-10")).toBeInTheDocument();
+
+    fireEvent.click(within(card).getByRole("button", { name: /Release now — Alpha/ }));
+    await waitFor(() =>
+      expect(backend.calls.filter((c) => c.method === "release_train_action").map((c) => c.input)).toContainEqual({
+        action: "flush",
+        projectId: "p-alpha",
+      }),
+    );
+
+    fireEvent.click(within(card).getByRole("button", { name: /Hold — Alpha/ }));
+    await waitFor(() =>
+      expect(backend.calls.filter((c) => c.method === "release_train_action").map((c) => c.input)).toContainEqual({
+        action: "pause",
+        projectId: "p-alpha",
+      }),
+    );
+    expect(await within(card).findByRole("button", { name: /Resume — Alpha/ })).toBeInTheDocument();
+  });
+
+  it("stays green in fail-open mode when release_train_status rejects", async () => {
+    const backend = createBackend();
+    backend.tracked.release_train_status = vi.fn(() => Promise.reject(new Error("method not implemented")));
+
+    const view = await mount(backend);
+    expect(view.getByText("Blocked destructive command")).toBeInTheDocument();
+    expect(view.queryByTestId("release-train-overview")).toBeNull();
+    expect(view.queryByText(/method not implemented/)).toBeNull();
+  });
+
+  it("renders ReleaseTrainSettings in ParametersTab standalone mode and saves with expectedRevision", async () => {
+    const backend = createBackend();
+    let configState: ReleaseTrainConfigResult = {
+      configRevision: 3,
+      projects: [{ id: "p-alpha", name: "Alpha", config: sampleConfig() }],
+      capabilities: { mode: "standalone", availableCrewIntegrators: [], availableGraphs: [] },
+    };
+    backend.tracked.release_train_config_get = vi.fn(() => {
+      backend.calls.push({ method: "release_train_config_get", input: null });
+      return configState;
+    });
+    backend.tracked.release_train_config_upsert = vi.fn((input: ReleaseTrainConfigUpsertInput) => {
+      backend.calls.push({ method: "release_train_config_upsert", input });
+      if (input.expectedRevision !== configState.configRevision) {
+        const err = new Error("Revision conflict") as Error & { code?: string };
+        err.code = "REVISION_CONFLICT";
+        throw err;
+      }
+      configState = {
+        ...configState,
+        configRevision: configState.configRevision + 1,
+        projects: configState.projects.map((p) => (p.id === input.projectId ? { ...p, config: input.config } : p)),
+      };
+      return configState;
+    });
+    backend.tracked.release_train_config_reset = vi.fn((input: ReleaseTrainConfigResetInput) => {
+      backend.calls.push({ method: "release_train_config_reset", input });
+      return configState;
+    });
+
+    const view = await mount(backend);
+    fireEvent.click(view.getByRole("tab", { name: "Parameters & Contracts" }));
+    const section = within(await view.findByTestId("release-train-settings-section"));
+    const executorOptions = Array.from(section.getByLabelText("Delivery executor").querySelectorAll("option")).map((o) => o.textContent);
+    expect(executorOptions).toContain("Deterministic Git/PR");
+    expect(executorOptions).not.toContain("Crew member");
+    expect(executorOptions).not.toContain("Graph flow");
+
+    fireEvent.change(section.getByLabelText("Quick preset"), { target: { value: "streaming-train" } });
+    fireEvent.click(section.getByRole("button", { name: "Save project" }));
+    await waitFor(() =>
+      expect(backend.calls.filter((c) => c.method === "release_train_config_upsert")).toEqual([
+        {
+          method: "release_train_config_upsert",
+          input: expect.objectContaining({
+            projectId: "p-alpha",
+            expectedRevision: 3,
+            config: expect.objectContaining({ mode: "auto", strategy: "streaming-train-pr", maxLots: 6 }),
+          }),
+        },
+      ]),
+    );
+
+    // Simulate concurrent server bump to verify revision conflict error handling
+    configState = { ...configState, configRevision: 9 };
+    fireEvent.click(section.getByRole("button", { name: "Save project" }));
+    expect(await section.findByRole("alert")).toHaveTextContent(/Revision conflict/i);
+  });
 });
