@@ -15,6 +15,7 @@ export const DispatchReceiptUnitSchema = z.object({
   domain: requiredText,
   authorModelId: requiredText,
   authorLab: requiredText,
+  serviceTier: z.enum(["default", "fast"]).nullable().optional(),
   reviewerModelIds: z.array(z.string()),
   workspaceMode: z.enum(["new-worktree", "existing-workspace", "personal-workspace"]),
   workspaceTarget: z.string().nullable(),

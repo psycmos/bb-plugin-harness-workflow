@@ -57,15 +57,17 @@ const exportable = (entries: readonly ViewCascadeEntry[]): CascadeEntry[] =>
     ...(serviceTier !== undefined ? { serviceTier } : {}),
   }));
 
-const FALLBACK_EFFORTS = ["low", "medium", "high", "xhigh"] as const;
 const compactSelectClass =
   "box-border h-7 max-w-full min-w-0 rounded-md border border-input bg-background px-1.5 text-xs text-foreground focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring disabled:cursor-not-allowed disabled:opacity-50";
 
 function effortOptionsFor(model: CatalogModelLike | undefined, current: string | null | undefined): string[] {
-  const base = model?.supportedReasoningEfforts !== undefined
-    ? [...model.supportedReasoningEfforts]
-    : [...FALLBACK_EFFORTS];
-  if (current && current !== "auto" && !base.includes(current)) {
+  // Without confirmed capabilities only the omission (medium) and auto are offered, never specific levels.
+  const confirmed = model?.supportedReasoningEfforts !== undefined && model.supportedReasoningEfforts.length > 0;
+  const base = confirmed
+    ? [...model!.supportedReasoningEfforts!]
+    : [DEFAULT_REASONING_EFFORT as string];
+  // An unconfirmed current level is never kept as a selectable option when capabilities are unknown (BBP-119).
+  if (confirmed && current && current !== "auto" && !base.includes(current)) {
     base.push(current);
   }
   if (!base.includes("auto")) base.push("auto");
@@ -73,17 +75,19 @@ function effortOptionsFor(model: CatalogModelLike | undefined, current: string |
 }
 
 function effectiveEffortValue(model: CatalogModelLike | undefined, current: string | null | undefined, options: readonly string[]): string {
-  if (current) return current;
+  if (current && options.includes(current)) return current;
   if (options.includes(DEFAULT_REASONING_EFFORT)) return DEFAULT_REASONING_EFFORT;
   if (model?.defaultReasoningEffort && options.includes(model.defaultReasoningEffort)) return model.defaultReasoningEffort;
   return options[0] ?? "auto";
 }
 
-function speedOptionsFor(model: CatalogModelLike | undefined): CascadeServiceTier[] {
+function speedOptionsFor(model: CatalogModelLike | undefined, current?: string | null): CascadeServiceTier[] {
   const tiers = model?.supportedServiceTiers;
-  if (!tiers || tiers.length === 0) return [];
+  // A saved "fast" whose support was withdrawn keeps the control visible so it can be reset.
+  if (!tiers || tiers.length === 0) return current === "fast" ? ["fast", "default", "auto"] : [];
   const out: CascadeServiceTier[] = [];
   if (tiers.includes("fast")) out.push("fast");
+  else if (current === "fast") out.push("fast");
   out.push("default", "auto");
   return out;
 }
@@ -129,7 +133,8 @@ export function CascadeEditor({ cascades, source, models, selectableModels, labe
                   const name = model?.label ?? entry.modelId;
                   const effortOptions = effortOptionsFor(model, entry.reasoningEffort);
                   const effortValue = effectiveEffortValue(model, entry.reasoningEffort, effortOptions);
-                  const speedOptions = speedOptionsFor(model);
+                  const speedOptions = speedOptionsFor(model, entry.serviceTier);
+                  const staleFast = entry.serviceTier === "fast" && model?.supportedServiceTiers?.includes("fast") !== true;
                   const speedValue: CascadeServiceTier | undefined = speedOptions.length > 0
                     ? (entry.serviceTier ?? (speedOptions.includes("fast") ? "fast" : "default"))
                     : undefined;
@@ -163,7 +168,7 @@ export function CascadeEditor({ cascades, source, models, selectableModels, labe
                           onChange={(event) => onSave(list, exportable(updateEntry(entries, index, { serviceTier: event.target.value as CascadeServiceTier })))}
                         >
                           {speedOptions.map((tier) => (
-                            <option key={tier} value={tier}>
+                            <option key={tier} value={tier} disabled={tier === "fast" && staleFast}>
                               {tier === "fast" ? labels.speedFast : tier === "default" ? labels.speedDefault : labels.speedAuto}
                             </option>
                           ))}

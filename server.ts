@@ -34,7 +34,7 @@ import {
 import {
   DEFAULT_EXECUTION_POLICY, discoveryProjectInputSchema, discoveryProjectSchema, executionPolicyFields, executionPolicySchema, isOrchestratorAliasModel, isUnversionedAliasModel,
 } from "./src/engine/model-catalog";
-import { cascadeEntrySchema, CASCADE_LISTS, cascadesSchema, effectiveCascades, MAX_CASCADE_ENTRIES, seedCascades, type CascadeList, type Cascades } from "./src/engine/cascade";
+import { cascadeEntrySchema, CASCADE_LISTS, cascadesSchema, effectiveCascades, MAX_CASCADE_ENTRIES, resolveCascadeEntries, seedCascades, type CascadeList, type Cascades } from "./src/engine/cascade";
 import {
   appendAuditEvent, evaluateCommand, GuardAuditEventSchema, GuardConfigSchema, GuardModeSchema,
   GuardRulePackIdSchema, GuardSeveritySchema, GUARD_RULE_PACKS, summarizeGuardEvents,
@@ -2625,17 +2625,26 @@ export function createHarnessService({
             );
           }
         }
-        if (entry.serviceTier === "fast" && model.supportedServiceTiers !== undefined) {
-          if (!model.supportedServiceTiers.includes("fast")) {
+        // A disabled position may still carry a stale "fast" so the owner can switch it off; it is never accepted as an active choice.
+        // An unchanged stale ON fast already stored for the same position (same list, same model) is kept as-is,
+        // so two stale positions never deadlock each other's correction; new or reactivated ones are still rejected.
+        const unchangedStale = base[input.list].some((prev) =>
+          prev.modelId === entry.modelId && prev.enabled && prev.serviceTier === "fast");
+        if (entry.enabled && entry.serviceTier === "fast" && !unchangedStale) {
+          // BBP-120: absent capabilities are not confirmation; new or reactivated fast needs explicit catalog support.
+          if (!model.supportedServiceTiers?.includes("fast")) {
             throw new Error(
-              `Unsupported serviceTier "fast" for ${entry.modelId}; supported: ${model.supportedServiceTiers.join(", ") || "none"}`,
+              `Unsupported serviceTier "fast" for ${entry.modelId}; supported: ${model.supportedServiceTiers?.join(", ") || "none"}`,
             );
           }
         }
       }
+      // Superseded legacy ids (e.g. gpt-6.2-astra -> gpt-6.3-astra) are resolved first, as the selector does, so a
+      // promoted entry is checked as its successor and not switched OFF as an unknown legacy model.
+      const knownCatalogIds = new Set(catalog.map(({ id }) => id));
       const resulting = cascadesSchema.parse(Object.fromEntries(CASCADE_LISTS.map((list) => [
         list,
-        list === input.list ? cascades[list] : cascades[list].map((entry) =>
+        list === input.list ? cascades[list] : resolveCascadeEntries(cascades[list], knownCatalogIds).map((entry) =>
           entry.enabled && ineligibleReason(list, entry.modelId) !== null ? { ...entry, enabled: false } : entry),
       ])));
       const saved = await store.setTeam({ ...team, cascades: resulting });
@@ -3340,6 +3349,7 @@ export function createHarnessService({
           return {
             id: unit.id, kind: unit.kind, title: unit.title, tier: unit.tier, domain: unit.domain,
             authorModelId: unit.author.modelId, authorLab: unit.author.lab,
+            ...(unit.serviceTier !== undefined && unit.serviceTier !== null ? { serviceTier: unit.serviceTier } : {}),
             reviewerModelIds: unit.reviewers.map(({ modelId }) => modelId),
             workspaceMode: unit.workspace.mode, workspaceTarget: unit.workspace.target,
             injectedSkills: unit.skills.skillNames, requiresBlindReview: unit.requiresBlindReview,
