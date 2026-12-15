@@ -6317,6 +6317,51 @@ describe("release train RPCs, auto-discovery and CLI", () => {
         lot: { headSha: gitFixture.lotBSha, taskKey: "DEM-20" },
       });
 
+      // 3b. HAR-550: manifest without bundleDigest never adopts compositeGate.compositeSha
+      const waveRootNoManifestDigest = join(gitFixture.rootDir, "wave-2");
+      await mkdir(waveRootNoManifestDigest, { recursive: true });
+      await writeFile(join(waveRootNoManifestDigest, "state.json"), JSON.stringify({
+        compositeGate: { bundleDigest: "8".repeat(64), compositeSha: gitFixture.lotBSha },
+      }), "utf8");
+      const noDigestManifest = join(gitFixture.rootDir, "LOTE-MANIFEST-nodigest.json");
+      await writeFile(noDigestManifest, JSON.stringify({
+        projectId: "demo-live",
+        baseSha: gitFixture.baseSha,
+        items: [
+          { taskId: "DEM-50", commit: gitFixture.lotASha, ownedPaths: ["src/x.ts"] },
+          { taskId: "DEM-51", commit: gitFixture.lotBSha, ownedPaths: ["src/y.ts"] },
+        ],
+      }), "utf8");
+      const ingestNoDigest = await cli([
+        "release-train", "ingest", "--manifest", noDigestManifest, "--wave-root", waveRootNoManifestDigest,
+      ]);
+      expect(ingestNoDigest.exitCode).toBe(1);
+
+      // 3c. HAR-550: gate without bundleDigest falls back to integratedSha, not compositeSha
+      const waveRootNoGateDigest = join(gitFixture.rootDir, "wave-3");
+      await mkdir(waveRootNoGateDigest, { recursive: true });
+      await writeFile(join(waveRootNoGateDigest, "state.json"), JSON.stringify({
+        integratedSha: gitFixture.lotASha,
+        compositeGate: { compositeSha: gitFixture.lotBSha },
+      }), "utf8");
+      const noGateDigestManifest = join(gitFixture.rootDir, "LOTE-MANIFEST-nogatedigest.json");
+      await writeFile(noGateDigestManifest, JSON.stringify({
+        projectId: "demo-live",
+        baseSha: gitFixture.baseSha,
+        bundleDigest: "7".repeat(64),
+        items: [
+          { taskId: "DEM-60", commit: gitFixture.lotASha, ownedPaths: ["src/x.ts"] },
+          { taskId: "DEM-61", commit: gitFixture.lotBSha, ownedPaths: ["src/y.ts"] },
+        ],
+      }), "utf8");
+      const ingestNoGateDigest = await cli([
+        "release-train", "ingest", "--manifest", noGateDigestManifest, "--wave-root", waveRootNoGateDigest,
+      ]);
+      expect(ingestNoGateDigest.exitCode, ingestNoGateDigest.stderr).toBe(0);
+      expect(JSON.parse(ingestNoGateDigest.stdout!)).toMatchObject({
+        lot: { headSha: gitFixture.lotASha, taskKey: "DEM-60" },
+      });
+
       // 4. Multi-item LOTE-MANIFEST without compositeSha and without waveRoot fails explicitly
       const badMultiManifest = join(gitFixture.rootDir, "LOTE-MANIFEST-bad.json");
       await writeFile(badMultiManifest, JSON.stringify({
@@ -6341,7 +6386,7 @@ describe("release train RPCs, auto-discovery and CLI", () => {
       expect(ingestSingle.exitCode, ingestSingle.stderr).toBe(0);
       expect(JSON.parse(ingestSingle.stdout!)).toMatchObject({
         ok: true,
-        pendingCount: 3,
+        pendingCount: 4,
         lot: { id: "DEM-40", taskKey: "DEM-40", headSha: gitFixture.lotASha },
       });
 

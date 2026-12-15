@@ -5559,7 +5559,7 @@ export function createHarnessService({
                 : null;
               const gateBundle = nonEmpty(compositeGate?.bundleDigest);
               const gateSha = nonEmpty(compositeGate?.compositeSha);
-              if (gateSha && (!bundleDigestStr || !gateBundle || gateBundle === bundleDigestStr)) {
+              if (gateSha && bundleDigestStr && gateBundle === bundleDigestStr) {
                 headSha = gateSha;
               } else {
                 headSha = nonEmpty(stateObj.integratedSha);
