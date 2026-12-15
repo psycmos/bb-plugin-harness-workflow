@@ -1,5 +1,5 @@
 import { execFileSync } from "node:child_process";
-import { createHash } from "node:crypto";
+import { createHash, createHmac } from "node:crypto";
 import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
@@ -8,6 +8,7 @@ import {
   InvalidLotBaseError,
   OwnedPathsViolationError,
   composeTrainInObjectStore,
+  computeAttestationContentDigest,
   defaultGitRunner,
   syncLocalCheckoutFfOnly,
   updateTrainBranchRef,
@@ -434,16 +435,25 @@ describe("updateTrainBranchRef", () => {
 });
 
 describe("verifyLotAttestationChain", () => {
-  it("trusts a cryptographically valid, disjoint lot and allows skipping intermediate suite", () => {
-    const payload = JSON.stringify({ exitCode: 0, passedCount: 5 });
+  it("trusts a cryptographically valid, bound, anchored, disjoint lot and allows skipping intermediate suite", () => {
+    const manifestDigest = "a".repeat(64);
+    const compositeTree = "b".repeat(40);
+    const payload = JSON.stringify({
+      lotId: "lot-1",
+      taskKey: "TASK-401",
+      manifestDigest,
+      compositeTree,
+      exitCode: 0,
+      passedCount: 5,
+    });
     const integritySha256 = createHash("sha256").update(payload, "utf8").digest("hex");
 
     const result = verifyLotAttestationChain({
       lot: {
         id: "lot-1",
         taskKey: "TASK-401",
-        manifestDigest: "a".repeat(64),
-        compositeTree: "b".repeat(40),
+        manifestDigest,
+        compositeTree,
         passedCount: 5,
         c1Count: 0,
         securityActive: [],
@@ -459,6 +469,9 @@ describe("verifyLotAttestationChain", () => {
       existingLots: [
         { id: "lot-0", taskKey: "TASK-400", ownedPaths: ["src/beta.ts", "tests/beta.test.ts"] },
       ],
+      trustAnchor: {
+        expectedIntegritySha256: integritySha256,
+      },
       fsApi: {
         readFileSync: () => payload,
       },
@@ -469,6 +482,203 @@ describe("verifyLotAttestationChain", () => {
       canSkipIntermediateSuite: true,
       reasons: [],
     });
+  });
+
+  it("supports HMAC trust anchor and manifestPayload trust anchor, plus valid embedded integritySha256", () => {
+    const compositeTree = "c".repeat(40);
+    const hmacKey = "release-train-test-signing-key";
+
+    // Case 1: embedded integritySha256 with HMAC trust anchor
+    const manifestDigest1 = "d".repeat(64);
+    const body1 = {
+      lotId: "lot-hmac",
+      taskKey: "TASK-405",
+      manifestDigest: manifestDigest1,
+      compositeTree,
+      exitCode: 0,
+      passedCount: 7,
+    };
+    const canonicalDigest1 = computeAttestationContentDigest(body1);
+    const validHmac = createHmac("sha256", hmacKey).update(canonicalDigest1, "utf8").digest("hex");
+    const embeddedFile = JSON.stringify({
+      ...body1,
+      integritySha256: canonicalDigest1,
+      hmacSha256: validHmac,
+    });
+
+    const hmacOk = verifyLotAttestationChain({
+      lot: {
+        id: "lot-hmac",
+        taskKey: "TASK-405",
+        manifestDigest: manifestDigest1,
+        compositeTree,
+        passedCount: 7,
+        c1Count: 0,
+        securityActive: [],
+        ownedPaths: ["src/gamma.ts"],
+        pesado: {
+          integritySha256: canonicalDigest1,
+          filePath: "/virtual/embedded.json",
+        },
+      },
+      existingLots: [],
+      trustAnchor: { hmacKey },
+      fsApi: { readFileSync: () => embeddedFile },
+    });
+    expect(hmacOk).toEqual({ trusted: true, canSkipIntermediateSuite: true, reasons: [] });
+
+    // Invalid HMAC must fail closed
+    const hmacBad = verifyLotAttestationChain({
+      lot: {
+        id: "lot-hmac",
+        taskKey: "TASK-405",
+        manifestDigest: manifestDigest1,
+        compositeTree,
+        passedCount: 7,
+        c1Count: 0,
+        securityActive: [],
+        ownedPaths: ["src/gamma.ts"],
+        pesado: {
+          integritySha256: canonicalDigest1,
+          filePath: "/virtual/embedded.json",
+        },
+      },
+      existingLots: [],
+      trustAnchor: { hmacKey: "wrong-signing-key" },
+      fsApi: { readFileSync: () => embeddedFile },
+    });
+    expect(hmacBad.trusted).toBe(false);
+    expect(hmacBad.canSkipIntermediateSuite).toBe(false);
+    expect(hmacBad.reasons).toContain("attestation-hmac-mismatch");
+
+    // Case 2: manifestPayload trust anchor (manifestDigest = sha256(manifest) -> binds attestation digest + tree + lot)
+    const rawAttestation = JSON.stringify({
+      lotId: "lot-manifest",
+      taskKey: "TASK-406",
+      compositeTree,
+      exitCode: 0,
+      passedCount: 3,
+    });
+    const attDigest = createHash("sha256").update(rawAttestation, "utf8").digest("hex");
+    const manifestPayload = JSON.stringify({
+      lotId: "lot-manifest",
+      taskKey: "TASK-406",
+      compositeTree,
+      attestationIntegritySha256: attDigest,
+    });
+    const manifestDigest = createHash("sha256").update(manifestPayload, "utf8").digest("hex");
+
+    const manifestOk = verifyLotAttestationChain({
+      lot: {
+        id: "lot-manifest",
+        taskKey: "TASK-406",
+        manifestDigest,
+        compositeTree,
+        passedCount: 3,
+        c1Count: 0,
+        securityActive: [],
+        ownedPaths: ["src/delta.ts"],
+        pesado: {
+          integritySha256: attDigest,
+          payload: rawAttestation,
+        },
+      },
+      existingLots: [],
+      trustAnchor: { manifestPayload },
+    });
+    expect(manifestOk).toEqual({ trusted: true, canSkipIntermediateSuite: true, reasons: [] });
+
+    // Tampered manifestPayload (digest mismatch) must fail closed
+    const manifestBad = verifyLotAttestationChain({
+      lot: {
+        id: "lot-manifest",
+        taskKey: "TASK-406",
+        manifestDigest: "1".repeat(64),
+        compositeTree,
+        passedCount: 3,
+        c1Count: 0,
+        securityActive: [],
+        ownedPaths: ["src/delta.ts"],
+        pesado: {
+          integritySha256: attDigest,
+          payload: rawAttestation,
+        },
+      },
+      existingLots: [],
+      trustAnchor: { manifestPayload },
+    });
+    expect(manifestBad.trusted).toBe(false);
+    expect(manifestBad.canSkipIntermediateSuite).toBe(false);
+    expect(manifestBad.reasons).toContain("manifest-payload-digest-mismatch");
+  });
+
+  it("rejects proof with missing content or mismatched payload vs file", () => {
+    const manifestDigest = "a".repeat(64);
+    const compositeTree = "b".repeat(40);
+    const digest = "f".repeat(64);
+
+    const noContent = verifyLotAttestationChain({
+      lot: {
+        id: "lot-empty",
+        taskKey: "TASK-407",
+        manifestDigest,
+        compositeTree,
+        passedCount: 2,
+        c1Count: 0,
+        securityActive: [],
+        ownedPaths: ["src/empty.ts"],
+        pesado: {
+          integritySha256: digest,
+          expectedIntegritySha256: digest,
+        },
+      },
+      existingLots: [],
+    });
+    expect(noContent.trusted).toBe(false);
+    expect(noContent.canSkipIntermediateSuite).toBe(false);
+    expect(noContent.reasons).toContain("missing-attestation-content");
+
+    const payloadA = JSON.stringify({
+      lotId: "lot-mismatch",
+      taskKey: "TASK-408",
+      manifestDigest,
+      compositeTree,
+      exitCode: 0,
+      passedCount: 2,
+    });
+    const payloadB = JSON.stringify({
+      lotId: "lot-mismatch",
+      taskKey: "TASK-408",
+      manifestDigest,
+      compositeTree,
+      exitCode: 0,
+      passedCount: 9,
+    });
+    const digestB = createHash("sha256").update(payloadB, "utf8").digest("hex");
+
+    const filePayloadMismatch = verifyLotAttestationChain({
+      lot: {
+        id: "lot-mismatch",
+        taskKey: "TASK-408",
+        manifestDigest,
+        compositeTree,
+        passedCount: 2,
+        c1Count: 0,
+        securityActive: [],
+        ownedPaths: ["src/mismatch.ts"],
+        pesado: {
+          integritySha256: digestB,
+          expectedIntegritySha256: digestB,
+          payload: payloadA,
+          filePath: "/virtual/b.json",
+        },
+      },
+      existingLots: [],
+      fsApi: { readFileSync: () => payloadB },
+    });
+    expect(filePayloadMismatch.trusted).toBe(false);
+    expect(filePayloadMismatch.canSkipIntermediateSuite).toBe(false);
+    expect(filePayloadMismatch.reasons).toContain("attestation-payload-file-mismatch");
   });
 
   it("rejects tampered digests, overlapping ownedPaths, nonzero c1Count, active security findings, or 0 passed tests", () => {
@@ -503,6 +713,122 @@ describe("verifyLotAttestationChain", () => {
         "nonzero-c1-count",
         "security-active-present",
         "owned-paths-overlap:lot-existing:src/shared/**:src/shared/utils.ts",
+      ]),
+    );
+  });
+
+  it("fails closed when proof is omitted altogether (C1 release-train-attestation-binding)", () => {
+    const res = verifyLotAttestationChain({
+      lot: {
+        id: "lot-no-proof",
+        taskKey: "TASK-402",
+        manifestDigest: "a".repeat(64),
+        compositeTree: "b".repeat(40),
+        passedCount: 5,
+        c1Count: 0,
+        securityActive: [],
+        ownedPaths: ["src/alpha.ts"],
+      },
+      existingLots: [],
+    });
+
+    expect(res.trusted).toBe(false);
+    expect(res.canSkipIntermediateSuite).toBe(false);
+    expect(res.reasons).toContain("missing-attestation-proof");
+  });
+
+  it("recomputes digest over file content even when file embeds integritySha256 (detects tampering)", () => {
+    const manifestDigest = "a".repeat(64);
+    const compositeTree = "b".repeat(40);
+    const originalBody = {
+      lotId: "lot-1",
+      taskKey: "TASK-403",
+      manifestDigest,
+      compositeTree,
+      exitCode: 0,
+      passedCount: 5,
+    };
+    const declaredDigest = createHash("sha256")
+      .update(JSON.stringify(originalBody), "utf8")
+      .digest("hex");
+
+    // Attacker tampers with passedCount/compositeTree while keeping embedded integritySha256 unchanged
+    const tamperedFileContent = JSON.stringify({
+      ...originalBody,
+      compositeTree: "c".repeat(40),
+      passedCount: 99,
+      integritySha256: declaredDigest,
+    });
+
+    const res = verifyLotAttestationChain({
+      lot: {
+        id: "lot-1",
+        taskKey: "TASK-403",
+        manifestDigest,
+        compositeTree,
+        passedCount: 99,
+        c1Count: 0,
+        securityActive: [],
+        ownedPaths: ["src/alpha.ts"],
+        pesado: {
+          integritySha256: declaredDigest,
+          expectedIntegritySha256: declaredDigest,
+          filePath: "/virtual/tampered.json",
+        },
+      },
+      existingLots: [],
+      fsApi: {
+        readFileSync: () => tamperedFileContent,
+      },
+    });
+
+    expect(res.trusted).toBe(false);
+    expect(res.canSkipIntermediateSuite).toBe(false);
+    expect(res.reasons).toContain("attestation-content-digest-mismatch");
+  });
+
+  it("rejects self-attested proof without a trust anchor and rejects mismatched lot/manifest/tree bindings", () => {
+    const manifestDigest = "a".repeat(64);
+    const compositeTree = "b".repeat(40);
+    const payload = JSON.stringify({
+      lotId: "lot-other",
+      taskKey: "TASK-OTHER",
+      manifestDigest: "f".repeat(64),
+      compositeTree: "e".repeat(40),
+      exitCode: 0,
+      passedCount: 4,
+    });
+    const digest = createHash("sha256").update(payload, "utf8").digest("hex");
+
+    const unanchored = verifyLotAttestationChain({
+      lot: {
+        id: "lot-1",
+        taskKey: "TASK-404",
+        manifestDigest,
+        compositeTree,
+        passedCount: 4,
+        c1Count: 0,
+        securityActive: [],
+        ownedPaths: ["src/alpha.ts"],
+        pesado: {
+          integritySha256: digest,
+          payload,
+          exitCode: 0,
+          passedCount: 4,
+        },
+      },
+      existingLots: [],
+    });
+
+    expect(unanchored.trusted).toBe(false);
+    expect(unanchored.canSkipIntermediateSuite).toBe(false);
+    expect(unanchored.reasons).toEqual(
+      expect.arrayContaining([
+        "missing-trust-anchor",
+        "attestation-manifest-binding-mismatch",
+        "attestation-tree-binding-mismatch",
+        "attestation-lot-id-binding-mismatch",
+        "attestation-task-key-binding-mismatch",
       ]),
     );
   });

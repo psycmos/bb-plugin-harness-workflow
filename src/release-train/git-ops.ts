@@ -1,5 +1,5 @@
 import { execFileSync } from "node:child_process";
-import { createHash, timingSafeEqual } from "node:crypto";
+import { createHash, createHmac, timingSafeEqual } from "node:crypto";
 import { readFileSync } from "node:fs";
 import { pathsOverlap } from "../engine/wave-selector";
 
@@ -83,10 +83,17 @@ export interface UpdateTrainBranchRefResult {
 export interface LotAttestationProof {
   integritySha256?: string;
   expectedIntegritySha256?: string;
+  hmacSha256?: string;
   passedCount?: number;
   exitCode?: number;
   filePath?: string;
   payload?: string | Buffer;
+}
+
+export interface AttestationTrustAnchor {
+  expectedIntegritySha256?: string;
+  hmacKey?: string | Buffer;
+  manifestPayload?: string | Buffer;
 }
 
 export interface AttestedLotInput {
@@ -111,6 +118,7 @@ export interface ExistingLotScope {
 export interface VerifyLotAttestationParams {
   lot: AttestedLotInput;
   existingLots: readonly ExistingLotScope[];
+  trustAnchor?: AttestationTrustAnchor;
   fsApi?: AttestationFsApi;
 }
 
@@ -568,30 +576,50 @@ export function updateTrainBranchRef(params: UpdateTrainBranchRefParams): Update
   };
 }
 
+function canonicalizeJsonValue(value: unknown): unknown {
+  if (Array.isArray(value)) {
+    return value.map((item) => canonicalizeJsonValue(item));
+  }
+  if (value && typeof value === "object") {
+    const out: Record<string, unknown> = {};
+    for (const key of Object.keys(value as Record<string, unknown>).sort()) {
+      const entry = (value as Record<string, unknown>)[key];
+      if (entry !== undefined) {
+        out[key] = canonicalizeJsonValue(entry);
+      }
+    }
+    return out;
+  }
+  return value;
+}
+
+export function computeAttestationContentDigest(content: Record<string, unknown> | string | Buffer): string {
+  if (typeof content === "string" || Buffer.isBuffer(content)) {
+    return createHash("sha256").update(content).digest("hex");
+  }
+  const stripped: Record<string, unknown> = {};
+  for (const [key, value] of Object.entries(content)) {
+    if (key === "integritySha256" || key === "hmacSha256" || key === "signature") continue;
+    stripped[key] = value;
+  }
+  const canonical = JSON.stringify(canonicalizeJsonValue(stripped));
+  return createHash("sha256").update(canonical, "utf8").digest("hex");
+}
+
+export function computeAttestationHmac(contentDigest: string, hmacKey: string | Buffer): string {
+  return createHmac("sha256", hmacKey).update(contentDigest.toLowerCase(), "utf8").digest("hex");
+}
+
 function validateProof(
   proof: LotAttestationProof,
+  lot: AttestedLotInput,
+  trustAnchor: AttestationTrustAnchor | undefined,
   reasons: string[],
   fsApi: AttestationFsApi,
-): void {
+): Record<string, unknown> | null {
   if (proof.integritySha256 !== undefined) {
     if (typeof proof.integritySha256 !== "string" || !HEX64_RE.test(proof.integritySha256)) {
       reasons.push("invalid-attestation-integrity-sha256");
-    } else {
-      if (proof.expectedIntegritySha256 !== undefined) {
-        if (
-          typeof proof.expectedIntegritySha256 !== "string" ||
-          !HEX64_RE.test(proof.expectedIntegritySha256) ||
-          !timingSafeHexEqual(proof.integritySha256, proof.expectedIntegritySha256)
-        ) {
-          reasons.push("attestation-integrity-mismatch");
-        }
-      }
-      if (proof.payload !== undefined) {
-        const computed = createHash("sha256").update(proof.payload).digest("hex");
-        if (!timingSafeHexEqual(computed, proof.integritySha256)) {
-          reasons.push("attestation-payload-digest-mismatch");
-        }
-      }
     }
   }
 
@@ -599,57 +627,277 @@ function validateProof(
     reasons.push("attestation-exit-code-nonzero");
   }
 
+  let fileBytes: Buffer | null = null;
   if (proof.filePath !== undefined) {
-    let raw: string;
     try {
-      raw = fsApi.readFileSync(proof.filePath, "utf8");
+      const rawFile = fsApi.readFileSync(proof.filePath, "utf8");
+      fileBytes = Buffer.from(rawFile, "utf8");
     } catch {
       reasons.push("attestation-file-unreadable");
-      return;
+      return null;
     }
+  }
 
-    let parsed: Record<string, unknown>;
-    try {
-      const value = JSON.parse(raw);
-      if (!value || typeof value !== "object" || Array.isArray(value)) {
-        reasons.push("attestation-file-invalid-json");
-        return;
+  let payloadBytes: Buffer | null = null;
+  if (proof.payload !== undefined) {
+    payloadBytes = Buffer.isBuffer(proof.payload) ? proof.payload : Buffer.from(proof.payload, "utf8");
+  }
+
+  if (fileBytes !== null && payloadBytes !== null && !fileBytes.equals(payloadBytes)) {
+    reasons.push("attestation-payload-file-mismatch");
+  }
+
+  const rawBytes = fileBytes ?? payloadBytes;
+  if (rawBytes === null) {
+    reasons.push("missing-attestation-content");
+    return null;
+  }
+
+  let parsed: Record<string, unknown>;
+  try {
+    const value = JSON.parse(rawBytes.toString("utf8"));
+    if (!value || typeof value !== "object" || Array.isArray(value)) {
+      reasons.push("attestation-content-invalid-json");
+      return null;
+    }
+    parsed = value as Record<string, unknown>;
+  } catch {
+    reasons.push("attestation-content-invalid-json");
+    return null;
+  }
+
+  // Always recompute content digest from actual content (never trust embedded integritySha256 blindly)
+  let effectiveContentDigest: string;
+  if (parsed.integritySha256 !== undefined) {
+    const canonicalDigest = computeAttestationContentDigest(parsed);
+    effectiveContentDigest = canonicalDigest;
+    if (typeof parsed.integritySha256 !== "string" || !HEX64_RE.test(parsed.integritySha256)) {
+      reasons.push("attestation-file-integrity-invalid");
+    } else if (!timingSafeHexEqual(parsed.integritySha256, canonicalDigest)) {
+      reasons.push("attestation-content-digest-mismatch");
+    }
+  } else {
+    effectiveContentDigest = createHash("sha256").update(rawBytes).digest("hex");
+  }
+
+  if (typeof proof.integritySha256 === "string" && HEX64_RE.test(proof.integritySha256)) {
+    if (!timingSafeHexEqual(effectiveContentDigest, proof.integritySha256)) {
+      reasons.push(
+        proof.payload !== undefined && proof.filePath === undefined
+          ? "attestation-payload-digest-mismatch"
+          : "attestation-content-digest-mismatch",
+      );
+    }
+  }
+
+  // Validate execution outcome inside the verified content
+  if (parsed.exitCode === undefined) {
+    reasons.push("missing-attestation-exit-code");
+  } else if (parsed.exitCode !== 0) {
+    reasons.push("attestation-file-exit-code-nonzero");
+  }
+
+  if (
+    typeof parsed.passedCount !== "number" ||
+    !Number.isInteger(parsed.passedCount) ||
+    parsed.passedCount < 1
+  ) {
+    reasons.push("attestation-file-passed-count-invalid");
+  } else {
+    if (lot.passedCount !== undefined && lot.passedCount !== parsed.passedCount) {
+      reasons.push("attestation-passed-count-mismatch");
+    }
+    if (proof.passedCount !== undefined && proof.passedCount !== parsed.passedCount) {
+      reasons.push("attestation-passed-count-mismatch");
+    }
+  }
+
+  // Validate trust anchor(s): at least one verifiable trust anchor is required (fail-closed)
+  let anchorsChecked = 0;
+  let manifestBindsAttestation = false;
+
+  const anchorExpectedDigest = trustAnchor?.expectedIntegritySha256;
+  const proofExpectedDigest = proof.expectedIntegritySha256;
+  if (anchorExpectedDigest !== undefined && proofExpectedDigest !== undefined) {
+    if (
+      typeof anchorExpectedDigest !== "string" ||
+      typeof proofExpectedDigest !== "string" ||
+      !HEX64_RE.test(anchorExpectedDigest) ||
+      !HEX64_RE.test(proofExpectedDigest) ||
+      !timingSafeHexEqual(anchorExpectedDigest, proofExpectedDigest)
+    ) {
+      reasons.push("attestation-trust-anchor-conflict");
+    }
+  }
+
+  const expectedDigest = anchorExpectedDigest ?? proofExpectedDigest;
+  if (expectedDigest !== undefined) {
+    anchorsChecked += 1;
+    if (
+      typeof expectedDigest !== "string" ||
+      !HEX64_RE.test(expectedDigest) ||
+      !timingSafeHexEqual(effectiveContentDigest, expectedDigest)
+    ) {
+      reasons.push("attestation-trust-anchor-digest-mismatch");
+    }
+  }
+
+  if (trustAnchor?.hmacKey !== undefined) {
+    anchorsChecked += 1;
+    const key = trustAnchor.hmacKey;
+    const keyEmpty =
+      (typeof key === "string" && key.length === 0) ||
+      (Buffer.isBuffer(key) && key.length === 0);
+    if (keyEmpty) {
+      reasons.push("invalid-trust-anchor-hmac-key");
+    } else {
+      const proofHmac = typeof proof.hmacSha256 === "string" ? proof.hmacSha256 : null;
+      const contentHmac = typeof parsed.hmacSha256 === "string" ? parsed.hmacSha256 : null;
+      if (proofHmac && contentHmac && !timingSafeHexEqual(proofHmac, contentHmac)) {
+        reasons.push("attestation-hmac-mismatch");
       }
-      parsed = value as Record<string, unknown>;
-    } catch {
-      reasons.push("attestation-file-invalid-json");
-      return;
-    }
-
-    if (typeof parsed.exitCode === "number" && parsed.exitCode !== 0) {
-      reasons.push("attestation-file-exit-code-nonzero");
-    }
-    if (typeof parsed.passedCount === "number" && (!Number.isInteger(parsed.passedCount) || parsed.passedCount < 1)) {
-      reasons.push("attestation-file-passed-count-invalid");
-    }
-
-    const fileIntegrity = typeof parsed.integritySha256 === "string" ? parsed.integritySha256 : null;
-    if (fileIntegrity !== null) {
-      if (!HEX64_RE.test(fileIntegrity)) {
-        reasons.push("attestation-file-integrity-invalid");
-      } else if (
-        typeof proof.integritySha256 === "string" &&
-        HEX64_RE.test(proof.integritySha256) &&
-        !timingSafeHexEqual(fileIntegrity, proof.integritySha256)
-      ) {
-        reasons.push("attestation-file-integrity-mismatch");
-      }
-    } else if (typeof proof.integritySha256 === "string" && HEX64_RE.test(proof.integritySha256)) {
-      const fileDigest = createHash("sha256").update(raw, "utf8").digest("hex");
-      if (!timingSafeHexEqual(fileDigest, proof.integritySha256)) {
-        reasons.push("attestation-file-digest-mismatch");
+      const providedHmac = proofHmac ?? contentHmac;
+      if (!providedHmac || !HEX64_RE.test(providedHmac)) {
+        reasons.push("missing-attestation-hmac");
+      } else {
+        const expectedHmac = computeAttestationHmac(effectiveContentDigest, key);
+        if (!timingSafeHexEqual(providedHmac, expectedHmac)) {
+          reasons.push("attestation-hmac-mismatch");
+        }
       }
     }
   }
+
+  if (trustAnchor?.manifestPayload !== undefined) {
+    anchorsChecked += 1;
+    const computedManifestDigest = createHash("sha256").update(trustAnchor.manifestPayload).digest("hex");
+    let manifestDigestValid = false;
+    if (typeof lot.manifestDigest === "string" && HEX64_RE.test(lot.manifestDigest)) {
+      if (timingSafeHexEqual(computedManifestDigest, lot.manifestDigest)) {
+        manifestDigestValid = true;
+      } else {
+        reasons.push("manifest-payload-digest-mismatch");
+      }
+    }
+
+    const manifestRaw = Buffer.isBuffer(trustAnchor.manifestPayload)
+      ? trustAnchor.manifestPayload.toString("utf8")
+      : trustAnchor.manifestPayload;
+    let manifestObj: Record<string, unknown> | null = null;
+    try {
+      const parsedManifest = JSON.parse(manifestRaw);
+      if (parsedManifest && typeof parsedManifest === "object" && !Array.isArray(parsedManifest)) {
+        manifestObj = parsedManifest as Record<string, unknown>;
+      }
+    } catch {
+      manifestObj = null;
+    }
+
+    if (!manifestObj) {
+      reasons.push("manifest-payload-invalid-json");
+    } else {
+      const manifestAttestationDigest =
+        typeof manifestObj.attestationIntegritySha256 === "string"
+          ? manifestObj.attestationIntegritySha256
+          : typeof manifestObj.integritySha256 === "string"
+            ? manifestObj.integritySha256
+            : null;
+      let digestBound = false;
+      if (
+        !manifestAttestationDigest ||
+        !HEX64_RE.test(manifestAttestationDigest) ||
+        !timingSafeHexEqual(manifestAttestationDigest, effectiveContentDigest)
+      ) {
+        reasons.push("manifest-attestation-digest-mismatch");
+      } else {
+        digestBound = true;
+      }
+
+      if (
+        typeof manifestObj.compositeTree !== "string" ||
+        !HEX40_RE.test(manifestObj.compositeTree) ||
+        !HEX40_RE.test(lot.compositeTree) ||
+        !timingSafeHexEqual(manifestObj.compositeTree, lot.compositeTree)
+      ) {
+        reasons.push("manifest-tree-mismatch");
+      }
+
+      const manifestLotId =
+        typeof manifestObj.lotId === "string"
+          ? manifestObj.lotId
+          : typeof manifestObj.id === "string"
+            ? manifestObj.id
+            : null;
+      if (typeof lot.id === "string" && lot.id.trim() !== "" && manifestLotId !== lot.id) {
+        reasons.push("manifest-lot-mismatch");
+      }
+      if (
+        typeof lot.taskKey === "string" &&
+        lot.taskKey.trim() !== "" &&
+        manifestObj.taskKey !== lot.taskKey
+      ) {
+        reasons.push("manifest-lot-mismatch");
+      }
+
+      if (manifestDigestValid && digestBound) {
+        manifestBindsAttestation = true;
+      }
+    }
+  }
+
+  if (anchorsChecked === 0) {
+    reasons.push("missing-trust-anchor");
+  }
+
+  // Verify cryptographic binding to manifest, tree, and lot identity
+  if (parsed.manifestDigest !== undefined) {
+    if (typeof parsed.manifestDigest !== "string" || !HEX64_RE.test(parsed.manifestDigest)) {
+      reasons.push("missing-attestation-manifest-binding");
+    } else if (
+      typeof lot.manifestDigest === "string" &&
+      HEX64_RE.test(lot.manifestDigest) &&
+      !timingSafeHexEqual(parsed.manifestDigest, lot.manifestDigest)
+    ) {
+      reasons.push("attestation-manifest-binding-mismatch");
+    }
+  } else if (!manifestBindsAttestation) {
+    reasons.push("missing-attestation-manifest-binding");
+  }
+
+  if (typeof parsed.compositeTree !== "string" || !HEX40_RE.test(parsed.compositeTree)) {
+    reasons.push("missing-attestation-tree-binding");
+  } else if (
+    typeof lot.compositeTree === "string" &&
+    HEX40_RE.test(lot.compositeTree) &&
+    !timingSafeHexEqual(parsed.compositeTree, lot.compositeTree)
+  ) {
+    reasons.push("attestation-tree-binding-mismatch");
+  }
+
+  const proofLotId =
+    typeof parsed.lotId === "string"
+      ? parsed.lotId
+      : typeof parsed.id === "string"
+        ? parsed.id
+        : null;
+  const proofTaskKey = typeof parsed.taskKey === "string" ? parsed.taskKey : null;
+
+  if (typeof lot.id === "string" && lot.id.trim() !== "") {
+    if (proofLotId !== lot.id) {
+      reasons.push("attestation-lot-id-binding-mismatch");
+    }
+  }
+  if (typeof lot.taskKey === "string" && lot.taskKey.trim() !== "") {
+    if (proofTaskKey !== lot.taskKey) {
+      reasons.push("attestation-task-key-binding-mismatch");
+    }
+  }
+
+  return parsed;
 }
 
 export function verifyLotAttestationChain(params: VerifyLotAttestationParams): VerifyLotAttestationResult {
-  const { lot, existingLots } = params;
+  const { lot, existingLots, trustAnchor } = params;
   const fsApi: AttestationFsApi = params.fsApi ?? { readFileSync };
   const reasons: string[] = [];
 
@@ -659,6 +907,12 @@ export function verifyLotAttestationChain(params: VerifyLotAttestationParams): V
 
   if (typeof lot.compositeTree !== "string" || !HEX40_RE.test(lot.compositeTree)) {
     reasons.push("invalid-composite-tree");
+  }
+
+  const hasLotId = typeof lot.id === "string" && lot.id.trim() !== "";
+  const hasTaskKey = typeof lot.taskKey === "string" && lot.taskKey.trim() !== "";
+  if (!hasLotId && !hasTaskKey) {
+    reasons.push("missing-lot-identity");
   }
 
   const proof = lot.pesado ?? lot.attestation;
@@ -672,13 +926,32 @@ export function verifyLotAttestationChain(params: VerifyLotAttestationParams): V
     ) {
       reasons.push("conflicting-attestation-digests");
     }
+    if (lot.attestation.exitCode !== undefined && lot.attestation.exitCode !== 0) {
+      reasons.push("attestation-exit-code-nonzero");
+    }
+    if (
+      lot.pesado.expectedIntegritySha256 &&
+      lot.attestation.expectedIntegritySha256 &&
+      (!HEX64_RE.test(lot.pesado.expectedIntegritySha256) ||
+        !HEX64_RE.test(lot.attestation.expectedIntegritySha256) ||
+        !timingSafeHexEqual(lot.pesado.expectedIntegritySha256, lot.attestation.expectedIntegritySha256))
+    ) {
+      reasons.push("attestation-trust-anchor-conflict");
+    }
   }
 
-  if (proof) {
-    validateProof(proof, reasons, fsApi);
+  let verifiedContent: Record<string, unknown> | null = null;
+  if (!proof) {
+    reasons.push("missing-attestation-proof");
+  } else {
+    verifiedContent = validateProof(proof, lot, trustAnchor, reasons, fsApi);
   }
 
-  const passedCount = lot.passedCount ?? proof?.passedCount;
+  const verifiedPassedCount =
+    verifiedContent && typeof verifiedContent.passedCount === "number"
+      ? verifiedContent.passedCount
+      : undefined;
+  const passedCount = lot.passedCount ?? proof?.passedCount ?? verifiedPassedCount;
   if (typeof passedCount !== "number" || !Number.isInteger(passedCount) || passedCount < 1) {
     reasons.push("insufficient-passed-count");
   }
