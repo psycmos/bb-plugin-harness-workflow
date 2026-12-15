@@ -38,6 +38,13 @@ import type { summarizeWatchdog, ThreadContextSnapshot, WatchdogConfig } from ".
 import { getMessages, type Locale, type Messages } from "../i18n/index";
 export type { Locale, Messages } from "../i18n/index";
 export type { RoleGuideEntry, TriageRecord } from "../engine/index";
+import type { ReleaseTrainCardLabels, TrainView } from "./ReleaseTrainCard";
+import type {
+  ReleaseTrainSettingsLabels,
+  TrainCapabilities,
+  TrainProjectConfig,
+  TrainSettingsProject,
+} from "./ReleaseTrainSettings";
 import { Card, CardContent, CardHeader, CardTitle } from "../../components/ui/card";
 import { Button } from "../../components/ui/button";
 import { Icon } from "../../components/ui/icon";
@@ -108,6 +115,7 @@ export interface OverviewRuntimeResult {
   poolCapacity: PoolCapacitySnapshot;
   /** `null` when Graph Studio cannot be read: the card stays hidden. */
   activeGraphRuns: ActiveGraphRun[] | null;
+  releaseTrains?: TrainView[] | null;
   integrationsState: "ready" | "error";
   detail?: string;
 }
@@ -129,6 +137,7 @@ export interface OverviewResult {
   integrationsState?: IntegrationsState;
   interactionEvents?: "subscribed" | "unavailable";
   activeGraphRuns?: ActiveGraphRun[] | null;
+  releaseTrains?: TrainView[] | null;
 }
 export interface AttentionListResult {
   items: AttentionItem[];
@@ -233,6 +242,45 @@ export interface GuardUpdateInput {
   enabledPacks?: Partial<Record<GuardRulePackId, boolean>>;
   confirmEnforce?: boolean;
 }
+export interface ReleaseTrainMetricsSummary {
+  trainsCompleted: number;
+  trainsFailed: number;
+  lotsDelivered: number;
+  lotsEvictedByBisect: number;
+  lotsDeferredConflict: number;
+  prsSaved: number;
+  deploysSaved: number;
+  verifyRunsSaved: number;
+  totalLeadTimeMs: number;
+  avgLeadTimeMs: number;
+  totalComposeMs: number;
+  lastDeliveredAt: string | null;
+  lastLocalSyncStatus: string | null;
+}
+export interface ReleaseTrainStatusResult {
+  trains: TrainView[];
+  metrics?: ReleaseTrainMetricsSummary;
+}
+export type ReleaseTrainAction = "flush" | "pause" | "resume" | "exclude" | "promote";
+export interface ReleaseTrainActionInput {
+  action: ReleaseTrainAction;
+  projectId: string;
+  lotId?: string;
+}
+export interface ReleaseTrainConfigResult {
+  configRevision: number;
+  projects: TrainSettingsProject[];
+  capabilities: TrainCapabilities;
+}
+export interface ReleaseTrainConfigUpsertInput {
+  projectId: string;
+  config: TrainProjectConfig;
+  expectedRevision?: number;
+}
+export interface ReleaseTrainConfigResetInput {
+  projectId: string;
+  expectedRevision?: number;
+}
 
 export type HarnessRpcContract = {
   readonly get_overview: Method<null, OverviewResult>;
@@ -265,6 +313,11 @@ export type HarnessRpcContract = {
   readonly attention_add: Method<AttentionAddInput, { item: AttentionItem; deduplicated: boolean; summary: AttentionSummary }>;
   readonly attention_resolve: Method<AttentionResolveInput, { item: AttentionItem; summary: AttentionSummary }>;
   readonly attention_clear_resolved: Method<null, { removed: number; summary: AttentionSummary }>;
+  readonly release_train_status: Method<null, ReleaseTrainStatusResult>;
+  readonly release_train_action: Method<ReleaseTrainActionInput, ReleaseTrainStatusResult>;
+  readonly release_train_config_get: Method<null, ReleaseTrainConfigResult>;
+  readonly release_train_config_upsert: Method<ReleaseTrainConfigUpsertInput, ReleaseTrainConfigResult>;
+  readonly release_train_config_reset: Method<ReleaseTrainConfigResetInput, ReleaseTrainConfigResult>;
 };
 
 export function useHarnessRpc() {
@@ -591,6 +644,280 @@ export function useAttentionSummary(): AttentionSummary {
   return attention?.summary ?? overview?.attentionSummary ?? EMPTY_ATTENTION_SUMMARY;
 }
 export const pendingAttentionCount = (summary: AttentionSummary) => summary.open + summary.crewPending;
+
+function isRevisionConflictError(cause: unknown): boolean {
+  if (cause && typeof cause === "object" && "code" in cause && (cause as { code?: unknown }).code === "REVISION_CONFLICT") {
+    return true;
+  }
+  return /revision|conflict/i.test(errorMessage(cause));
+}
+
+/** Fail-open status & action hook for the Release Train overview card. Never propagates RPC unavailability to global error state. */
+export function useReleaseTrainStatus() {
+  const { rpc, overview } = useHarness();
+  const [status, setStatus] = useState<ReleaseTrainStatusResult | null>(null);
+  const [unavailable, setUnavailable] = useState(false);
+  const [busy, setBusy] = useState(false);
+  const [error, setError] = useState<string | null>(null);
+  const [tick, setTick] = useState(0);
+
+  useEffect(() => {
+    let active = true;
+    Promise.resolve()
+      .then(() => rpc.call("release_train_status", null))
+      .then(
+        (value) => {
+          if (!active) return;
+          setStatus(value);
+          setUnavailable(false);
+        },
+        () => {
+          if (!active) return;
+          setUnavailable(true);
+        },
+      );
+    return () => { active = false; };
+  }, [rpc, tick]);
+
+  const onChanged = useCallback((payload: unknown) => {
+    const topic = payload && typeof payload === "object" && "topic" in payload ? payload.topic : null;
+    if (topic === "release-train" || topic === null) setTick((value) => value + 1);
+  }, []);
+  useRealtime("harness-changed", onChanged);
+
+  const runAction = useCallback(async (input: ReleaseTrainActionInput) => {
+    setBusy(true);
+    setError(null);
+    try {
+      const next = await Promise.resolve().then(() => rpc.call("release_train_action", input));
+      setStatus(next);
+      setUnavailable(false);
+      return true;
+    } catch (cause) {
+      setError(errorMessage(cause));
+      return false;
+    } finally {
+      setBusy(false);
+    }
+  }, [rpc]);
+
+  return {
+    trains: status?.trains ?? overview?.releaseTrains ?? null,
+    metrics: status?.metrics,
+    unavailable,
+    busy,
+    error,
+    refresh: () => setTick((value) => value + 1),
+    flush: (projectId: string) => runAction({ action: "flush", projectId }),
+    togglePause: (projectId: string, paused: boolean) => runAction({ action: paused ? "pause" : "resume", projectId }),
+    excludeLot: (projectId: string, lotId: string) => runAction({ action: "exclude", projectId, lotId }),
+    promoteLot: (projectId: string, lotId: string) => runAction({ action: "promote", projectId, lotId }),
+  };
+}
+
+/** Fail-open configuration hook for Release Train settings with optimistic concurrency via `expectedRevision`. */
+export function useReleaseTrainConfig() {
+  const { rpc, locale } = useHarness();
+  const [config, setConfig] = useState<ReleaseTrainConfigResult | null>(null);
+  const [unavailable, setUnavailable] = useState(false);
+  const [busy, setBusy] = useState(false);
+  const [error, setError] = useState<string | null>(null);
+  const [revisionConflict, setRevisionConflict] = useState(false);
+  const [tick, setTick] = useState(0);
+
+  useEffect(() => {
+    let active = true;
+    Promise.resolve()
+      .then(() => rpc.call("release_train_config_get", null))
+      .then(
+        (value) => {
+          if (!active) return;
+          setConfig(value);
+          setUnavailable(false);
+          setError(null);
+          setRevisionConflict(false);
+        },
+        () => {
+          if (!active) return;
+          setUnavailable(true);
+        },
+      );
+    return () => { active = false; };
+  }, [rpc, tick]);
+
+  const onChanged = useCallback((payload: unknown) => {
+    const topic = payload && typeof payload === "object" && "topic" in payload ? payload.topic : null;
+    if (topic === "release-train") setTick((value) => value + 1);
+  }, []);
+  useRealtime("harness-changed", onChanged);
+
+  const runMutation = useCallback(async (action: () => Promise<ReleaseTrainConfigResult>) => {
+    setBusy(true);
+    setError(null);
+    setRevisionConflict(false);
+    try {
+      const next = await Promise.resolve().then(action);
+      setConfig(next);
+      setUnavailable(false);
+      return true;
+    } catch (cause) {
+      if (isRevisionConflictError(cause)) {
+        setRevisionConflict(true);
+        setError(
+          locale === "pt"
+            ? "Conflito de revisão: a configuração do comboio mudou entretanto. Actualize e tente novamente."
+            : "Revision conflict: release train settings changed elsewhere. Refresh and try again.",
+        );
+      } else {
+        setError(errorMessage(cause));
+      }
+      return false;
+    } finally {
+      setBusy(false);
+    }
+  }, [locale]);
+
+  const expectedRevision = config?.configRevision;
+
+  return {
+    config,
+    configRevision: expectedRevision ?? null,
+    projects: config?.projects ?? null,
+    capabilities: config?.capabilities ?? null,
+    unavailable,
+    busy,
+    error,
+    revisionConflict,
+    refresh: () => setTick((value) => value + 1),
+    saveProject: (projectId: string, nextConfig: TrainProjectConfig) =>
+      runMutation(() =>
+        rpc.call("release_train_config_upsert", {
+          projectId,
+          config: nextConfig,
+          ...(expectedRevision !== undefined ? { expectedRevision } : {}),
+        }),
+      ),
+    resetProject: (projectId: string) =>
+      runMutation(() =>
+        rpc.call("release_train_config_reset", {
+          projectId,
+          ...(expectedRevision !== undefined ? { expectedRevision } : {}),
+        }),
+      ),
+  };
+}
+
+export function buildReleaseTrainCardLabels(m: Messages, locale?: Locale): ReleaseTrainCardLabels {
+  const rt = m.releaseTrain;
+  const isPt = locale ? locale === "pt" : m.language.label === "Idioma";
+  return {
+    title: rt.title,
+    empty: rt.empty,
+    mode: {
+      off: rt.modes.off,
+      propose: rt.modes.propose,
+      auto: rt.modes.auto,
+    },
+    state: {
+      idle: rt.status.idle,
+      collecting: rt.status.collecting,
+      verifying: rt.status.verifying,
+      bisecting: rt.status.bisecting,
+      paused: rt.status.paused,
+      "guard-blocked": rt.status.blockedByGuard,
+    },
+    risk: isPt
+      ? {
+          "tests-only": "só testes",
+          "code-only": "código",
+          migration: "migração",
+          "t3-critical": "crítico",
+          urgent: "urgente",
+        }
+      : {
+          "tests-only": "tests only",
+          "code-only": "code",
+          migration: "migration",
+          "t3-critical": "critical",
+          urgent: "urgent",
+        },
+    collecting: (n, max) => rt.status.collecting.replace("{count}", String(n)).replace("{max}", String(max)),
+    localOnly: (minutes) => rt.status.localOnlyAlert.replace("{minutes}", String(minutes)),
+    flush: rt.actions.flush,
+    pause: rt.actions.hold,
+    resume: rt.actions.resume,
+    urgent: rt.actions.urgent,
+    exclude: rt.actions.exclude,
+    mergeOk: rt.lot.mergeTreeOk,
+    mergeFail: rt.lot.mergeTreeFail,
+    minutes: (n) => `${n} min`,
+  };
+}
+
+export function buildReleaseTrainSettingsLabels(m: Messages, locale: Locale): ReleaseTrainSettingsLabels {
+  const rt = m.releaseTrain;
+  const pt = locale === "pt";
+  return {
+    title: rt.title,
+    empty: pt ? "Nenhum projecto descoberto." : "No projects discovered.",
+    preset: pt ? "Preset rápido" : "Quick preset",
+    presets: {
+      off: rt.presets.off,
+      direct: rt.presets.direct,
+      "streaming-train": rt.presets["streaming-train"],
+      "propose-manual": rt.presets["propose-manual"],
+    },
+    modelOverride: pt ? "Modelo alternativo (opcional)" : "Model override (optional)",
+    memberAddress: pt ? "Endereço do membro" : "Member address",
+    externalProgram: pt ? "Programa" : "Program",
+    externalArgs: pt ? "Argumentos (um por linha)" : "Arguments (one per line)",
+    externalTimeout: pt ? "Limite de tempo (ms)" : "Timeout (ms)",
+    invalid: pt ? "Corrija antes de guardar:" : "Fix before saving:",
+    presetPlaceholder: pt ? "Escolha um preset" : "Choose a preset",
+    mode: pt ? "Modo" : "Mode",
+    modes: {
+      off: rt.modes.off,
+      propose: rt.modes.propose,
+      auto: rt.modes.auto,
+    },
+    executor: pt ? "Executor de entrega" : "Delivery executor",
+    executors: {
+      "deterministic-git": rt.executors["deterministic-git"],
+      "ephemeral-integrator-thread": rt.executors["ephemeral-integrator-thread"],
+      "crew-member": rt.executors["crew-member"],
+      "graph-studio-flow": rt.executors["graph-studio-flow"],
+      "external-command": rt.executors["external-command"],
+    },
+    crew: "Crew",
+    crewMember: pt ? "Integrador da crew" : "Crew integrator",
+    graph: pt ? "Grafo" : "Graph",
+    strategy: pt ? "Estratégia Git" : "Git strategy",
+    strategies: {
+      "local-merge-push": rt.strategies["local-merge-push"],
+      "streaming-train-pr": rt.strategies["streaming-train-pr"],
+      "streaming-train-burst-prs": rt.strategies["streaming-train-burst-prs"],
+      "direct-main": rt.strategies["direct-main"],
+    },
+    directMainWarning: rt.strategyWarnings["direct-main"],
+    window: rt.sections.window,
+    minLots: pt ? "Mínimo de lotes" : "Minimum lots",
+    maxLots: rt.fields.maxLots,
+    maxWait: rt.fields.windowMaxMinutes,
+    quiescence: pt ? "Quiescência (s)" : "Quiescence (s)",
+    risk: rt.fields.riskGlobs,
+    attestation: rt.fields.attestationRequired,
+    bisect: rt.fields.bisectEnabled,
+    sync: rt.fields.syncEnabled,
+    advanced: `${rt.sections.guards}, ${rt.sections.blackouts} & ${rt.sections.commands}`,
+    guards: rt.fields.guardCommand,
+    blackouts: rt.fields.blackoutRange,
+    verifyCommand: rt.fields.verifyCommand,
+    save: rt.actions.saveProject,
+    reset: rt.actions.resetProject,
+    standalone: rt.standalone,
+    enhanced: rt.enhanced,
+  };
+}
 
 export function useT(locale: Locale) {
   return useCallback((en: string, pt: string) => (locale === "pt" ? pt : en), [locale]);

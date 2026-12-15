@@ -116,4 +116,23 @@ describe("ReleaseTrainSettings", () => {
     fireEvent.change(screen.getByLabelText("Maximum lots"), { target: { value: "13" } });
     expect((screen.getByRole("button", { name: "Save" }) as HTMLButtonElement).disabled).toBe(true);
   });
+
+  it("auto-selects the single available graph when switching to graph-studio-flow and allows immediate save", () => {
+    const save = vi.fn();
+    render(
+      <ReleaseTrainSettings
+        projects={projects}
+        capabilities={{ mode: "enhanced", availableCrewIntegrators: [], availableGraphs: ["flow-only"] }}
+        onSaveProject={save}
+        onResetProject={vi.fn()}
+      />,
+    );
+    fireEvent.change(screen.getByLabelText("Delivery executor"), { target: { value: "graph-studio-flow" } });
+    const graphSelect = screen.getByLabelText("Graph") as HTMLSelectElement;
+    expect(graphSelect.value).toBe("flow-only");
+    expect(Array.from(graphSelect.options).map((option) => option.value)).toEqual(["", "flow-only"]);
+    expect((screen.getByRole("button", { name: "Save" }) as HTMLButtonElement).disabled).toBe(false);
+    fireEvent.click(screen.getByRole("button", { name: "Save" }));
+    expect(save).toHaveBeenCalledWith("p1", expect.objectContaining({ executor: "graph-studio-flow", graphId: "flow-only" }));
+  });
 });

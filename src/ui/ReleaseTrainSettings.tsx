@@ -239,7 +239,24 @@ function ProjectForm({
         </div>
         <div className="min-w-0">
           <label htmlFor={id("executor")} className="mb-1 block text-xs font-medium">{labels.executor}</label>
-          <select id={id("executor")} className={selectClass} value={cfg.executor} onChange={(e) => set("executor", e.target.value as DeliveryExecutorId)}>
+          <select
+            id={id("executor")}
+            className={selectClass}
+            value={cfg.executor}
+            onChange={(e) => {
+              const nextExecutor = e.target.value as DeliveryExecutorId;
+              setCfg((c) => ({
+                ...c,
+                executor: nextExecutor,
+                graphId:
+                  nextExecutor === "graph-studio-flow" &&
+                  c.graphId.trim() === "" &&
+                  capabilities.availableGraphs.length === 1
+                    ? capabilities.availableGraphs[0]
+                    : c.graphId,
+              }));
+            }}
+          >
             {executors.map((x) => <option key={x} value={x}>{labels.executors[x]}</option>)}
           </select>
           <Badge className="mt-1">{capabilities.mode === "enhanced" ? labels.enhanced : labels.standalone}</Badge>
@@ -294,6 +311,7 @@ function ProjectForm({
           <div className="min-w-0">
             <label htmlFor={id("graph")} className="mb-1 block text-xs font-medium">{labels.graph}</label>
             <select id={id("graph")} className={selectClass} value={cfg.graphId} onChange={(e) => set("graphId", e.target.value)}>
+              <option value="">—</option>
               {capabilities.availableGraphs.map((g) => <option key={g} value={g}>{g}</option>)}
             </select>
           </div>
