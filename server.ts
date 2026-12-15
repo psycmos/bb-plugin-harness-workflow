@@ -34,7 +34,7 @@ import {
 import {
   DEFAULT_EXECUTION_POLICY, discoveryProjectInputSchema, discoveryProjectSchema, executionPolicyFields, executionPolicySchema, isOrchestratorAliasModel, isUnversionedAliasModel,
 } from "./src/engine/model-catalog";
-import { cascadeEntrySchema, CASCADE_LISTS, cascadesSchema, effectiveCascades, MAX_CASCADE_ENTRIES, seedCascades, type CascadeList, type Cascades } from "./src/engine/cascade";
+import { cascadeEntrySchema, CASCADE_LISTS, cascadesSchema, effectiveCascades, MAX_CASCADE_ENTRIES, resolveCascadeEntries, seedCascades, type CascadeList, type Cascades } from "./src/engine/cascade";
 import {
   appendAuditEvent, evaluateCommand, GuardAuditEventSchema, GuardConfigSchema, GuardModeSchema,
   GuardRulePackIdSchema, GuardSeveritySchema, GUARD_RULE_PACKS, summarizeGuardEvents,
@@ -2639,9 +2639,12 @@ export function createHarnessService({
           }
         }
       }
+      // Superseded legacy ids (e.g. gpt-6.2-astra -> gpt-6.3-astra) are resolved first, as the selector does, so a
+      // promoted entry is checked as its successor and not switched OFF as an unknown legacy model.
+      const knownCatalogIds = new Set(catalog.map(({ id }) => id));
       const resulting = cascadesSchema.parse(Object.fromEntries(CASCADE_LISTS.map((list) => [
         list,
-        list === input.list ? cascades[list] : cascades[list].map((entry) =>
+        list === input.list ? cascades[list] : resolveCascadeEntries(cascades[list], knownCatalogIds).map((entry) =>
           entry.enabled && ineligibleReason(list, entry.modelId) !== null ? { ...entry, enabled: false } : entry),
       ])));
       const saved = await store.setTeam({ ...team, cascades: resulting });

@@ -5794,3 +5794,23 @@ describe("BBP-118 autofill limit and discovery projects CRUD", () => {
     expect(reset.projects.every(({ enabled, stored }: { enabled: boolean; stored: boolean }) => !enabled && !stored)).toBe(true);
   });
 });
+
+it("keeps a promoted legacy Astra reviewer ON when another cascade list is saved (legacy-reviewer-disabled-on-other-list-save)", async () => {
+  const { kv, service } = cliFixture([]);
+  const sol = cascadeModelIds.sol;
+  const seeded = (await service.team_get(null)).cascades;
+  // Stored state predating the successor: only the legacy Astra id, ON, in the reviewer list.
+  await kv.set("harness:team", {
+    activeTemplateId: (await service.team_get(null)).activeTemplateId,
+    roleOverrides: {},
+    cascadeRevision: 1,
+    cascades: {
+      workerCascade: seeded.workerCascade,
+      reserveCascade: seeded.reserveCascade,
+      reviewerCascade: [{ modelId: "codex/gpt-6.2-astra", enabled: true }],
+    },
+  });
+  const saved = await service.team_set_cascade({ list: "workerCascade", entries: [{ modelId: sol, enabled: true }] });
+  const astra = saved.cascades.reviewerCascade.filter(({ modelId }) => /astra/.test(modelId));
+  expect(astra).toEqual([{ modelId: "codex/gpt-6.3-astra", enabled: true }]);
+});
