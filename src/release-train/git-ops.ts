@@ -730,16 +730,25 @@ function validateProof(
     }
   }
 
-  const expectedDigest = anchorExpectedDigest ?? proofExpectedDigest;
-  if (expectedDigest !== undefined) {
+  // Only an independently supplied anchor counts as trust. A digest declared inside the proof
+  // is checked for consistency but never counts as an anchor (the proof must not vouch for itself).
+  if (anchorExpectedDigest !== undefined) {
     anchorsChecked += 1;
     if (
-      typeof expectedDigest !== "string" ||
-      !HEX64_RE.test(expectedDigest) ||
-      !timingSafeHexEqual(effectiveContentDigest, expectedDigest)
+      typeof anchorExpectedDigest !== "string" ||
+      !HEX64_RE.test(anchorExpectedDigest) ||
+      !timingSafeHexEqual(effectiveContentDigest, anchorExpectedDigest)
     ) {
       reasons.push("attestation-trust-anchor-digest-mismatch");
     }
+  }
+  if (
+    proofExpectedDigest !== undefined &&
+    (typeof proofExpectedDigest !== "string" ||
+      !HEX64_RE.test(proofExpectedDigest) ||
+      !timingSafeHexEqual(effectiveContentDigest, proofExpectedDigest))
+  ) {
+    reasons.push("attestation-trust-anchor-digest-mismatch");
   }
 
   if (trustAnchor?.hmacKey !== undefined) {

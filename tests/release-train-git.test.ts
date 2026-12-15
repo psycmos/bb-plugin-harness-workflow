@@ -942,4 +942,47 @@ describe("syncLocalCheckoutFfOnly", () => {
     expect(git(repo, ["rev-parse", "HEAD"])).toBe(localSha);
     expect(readFileSync(join(repo, "src/local-only.ts"), "utf8")).toContain("export const l = 1;");
   });
+  it("does not count a proof-supplied expectedIntegritySha256 as an independent trust anchor", () => {
+    const manifestDigest = "a".repeat(64);
+    const compositeTree = "b".repeat(40);
+    const payload = JSON.stringify({
+      lotId: "lot-self",
+      taskKey: "TASK-SELF",
+      manifestDigest,
+      compositeTree,
+      exitCode: 0,
+      passedCount: 4,
+    });
+    const digest = createHash("sha256").update(payload, "utf8").digest("hex");
+    const lot = {
+      id: "lot-self",
+      taskKey: "TASK-SELF",
+      manifestDigest,
+      compositeTree,
+      passedCount: 4,
+      c1Count: 0,
+      securityActive: [] as string[],
+      ownedPaths: ["src/self.ts"],
+      pesado: { integritySha256: digest, expectedIntegritySha256: digest, payload, exitCode: 0, passedCount: 4 },
+    };
+    const selfAnchored = verifyLotAttestationChain({ lot, existingLots: [] });
+    expect(selfAnchored.trusted).toBe(false);
+    expect(selfAnchored.reasons).toContain("missing-trust-anchor");
+
+    const independent = verifyLotAttestationChain({
+      lot,
+      existingLots: [],
+      trustAnchor: { expectedIntegritySha256: digest },
+    });
+    expect(independent.reasons).not.toContain("missing-trust-anchor");
+    expect(independent.trusted).toBe(true);
+
+    const conflicting = verifyLotAttestationChain({
+      lot,
+      existingLots: [],
+      trustAnchor: { expectedIntegritySha256: "1".repeat(64) },
+    });
+    expect(conflicting.trusted).toBe(false);
+    expect(conflicting.reasons).toContain("attestation-trust-anchor-conflict");
+  });
 });
