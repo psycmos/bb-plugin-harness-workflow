@@ -4,6 +4,7 @@ import { join } from "node:path";
 import { describe, expect, it } from "vitest";
 import { parse } from "yaml";
 import { scanRepositoryForLeaks } from "../scripts/check-zero-leaks.mjs";
+import { harnessCliCommands } from "../src/cli";
 import { parsePlanContract, validatePlanContract } from "../src/engine/wave-selector";
 
 const root = process.cwd();
@@ -23,6 +24,11 @@ const skillNames = [
 describe("zero-leak gate", () => {
   it("finds zero forbidden references in the repository", async () => {
     expect(await scanRepositoryForLeaks(root)).toEqual([]);
+  });
+
+  it("exposes release-train CLI command group and keeps src/release-train leak-free", async () => {
+    expect(harnessCliCommands.map((cmd) => cmd.name)).toContain("release-train");
+    expect(await scanRepositoryForLeaks(join(root, "src/release-train"))).toEqual([]);
   });
 
   it("detects every forbidden pattern and reports locations with redaction", async () => {
