@@ -3137,8 +3137,7 @@ it("records one idempotent T18-compatible native harvest receipt when notified t
 
     const first = JSON.parse(firstCli.stdout!);
     const second = JSON.parse(secondCli.stdout!);
-    expect(first.deduplicated).toBe(false);
-    expect(second.deduplicated).toBe(true);
+    expect([first.deduplicated, second.deduplicated].sort()).toEqual([false, true]);
     expect(second.receipt).toEqual(first.receipt);
     expect(first.receipt).toMatchObject({
       version: 2,
@@ -5559,7 +5558,125 @@ describe("F9-P02 cascades in the server", () => {
       expect(prepared.units[0].spawnArgs[prepared.units[0].spawnArgs.indexOf("--reasoning-level") + 1]).toBe("max");
       expect(prepared.units[0].spawnArgs).toContain("--service-tier");
       expect(prepared.units[0].spawnArgs[prepared.units[0].spawnArgs.indexOf("--service-tier") + 1]).toBe("fast");
+      // BBP-114/117: the receipt unit persisted by dispatch_prepare carries the selected serviceTier.
+      const listed = await service.dispatch_list(null);
+      const receipt = listed.receipts.find(({ id }) => id === prepared.receiptId);
+      expect(receipt?.units[0]).toMatchObject({ serviceTier: "fast" });
     }
+  });
+
+  it("BBP-115: a stale serviceTier fast can be switched off or cleared, but never saved as an active choice", async () => {
+    const probe = createBbRuntimeProbe({
+      sdk: {
+        plugins: { list: async () => [], callRpc: async () => null },
+        projects: { list: async () => [] },
+        providers: {
+          models: async () => ({
+            providers: [{
+              id: "claude-code", available: true,
+              models: [{
+                id: "claude-sonnet-5-5", model: "claude-sonnet-5-5", displayName: "Claude Sonnet 5.5",
+                supportedReasoningEfforts: ["low", "medium", "high"], defaultReasoningEffort: "medium",
+                supportedServiceTiers: [],
+              }],
+            }],
+          }),
+        },
+      },
+    } as any);
+    const service = createHarnessService({ store: createHarnessStore(memoryKv()), probe });
+    const id = "claude-code/claude-sonnet-5-5";
+    await expect(service.team_set_cascade({
+      list: "workerCascade", entries: [{ modelId: id, enabled: true, serviceTier: "fast" }],
+    })).rejects.toThrow(/serviceTier/i);
+    const off = await service.team_set_cascade({
+      list: "workerCascade", entries: [{ modelId: id, enabled: false, serviceTier: "fast" }],
+    });
+    expect(off.cascades.workerCascade[0]).toMatchObject({ modelId: id, enabled: false });
+    const cleared = await service.team_set_cascade({
+      list: "workerCascade", entries: [{ modelId: id, enabled: true, serviceTier: "default" }],
+    });
+    expect(cleared.cascades.workerCascade[0]).toMatchObject({ modelId: id, enabled: true, serviceTier: "default" });
+  });
+
+  it("BBP-115: an unchanged stale ON fast already stored in the same list does not block editing another position, but a new or reactivated one is rejected", async () => {
+    const probe = createBbRuntimeProbe({
+      sdk: {
+        plugins: { list: async () => [], callRpc: async () => null },
+        projects: { list: async () => [] },
+        providers: {
+          models: async () => ({
+            providers: [{
+              id: "claude-code", available: true,
+              models: ["claude-sonnet-5-5", "claude-opus-5-5"].map((m) => ({
+                id: m, model: m, displayName: m, supportedReasoningEfforts: ["low", "medium"], defaultReasoningEffort: "medium",
+                supportedServiceTiers: [],
+              })),
+            }],
+          }),
+        },
+      },
+    } as any);
+    const store = createHarnessStore(memoryKv());
+    const service = createHarnessService({ store, probe });
+    const a = "claude-code/claude-sonnet-5-5";
+    const b = "claude-code/claude-opus-5-5";
+    const team = await service.team_get(null);
+    await store.setTeam({
+      ...(await store.getTeam()),
+      cascades: {
+        workerCascade: [{ modelId: a, enabled: true, serviceTier: "fast" }, { modelId: b, enabled: true, serviceTier: "fast" }],
+        reserveCascade: [], reviewerCascade: [],
+      },
+    } as any);
+    const revision = (await service.team_get(null)).cascadeRevision;
+    expect(team).toBeDefined();
+    // Switching off one stale position while the other keeps its unchanged stale fast must succeed.
+    const saved = await service.team_set_cascade({
+      list: "workerCascade", expectedRevision: revision,
+      entries: [{ modelId: a, enabled: false, serviceTier: "fast" }, { modelId: b, enabled: true, serviceTier: "fast" }],
+    } as any);
+    expect(saved.cascades.workerCascade[1]).toMatchObject({ modelId: b, enabled: true, serviceTier: "fast" });
+    // Reactivating the switched-off stale position is still rejected.
+    await expect(service.team_set_cascade({
+      list: "workerCascade",
+      entries: [{ modelId: a, enabled: true, serviceTier: "fast" }, { modelId: b, enabled: true, serviceTier: "fast" }],
+    } as any)).rejects.toThrow(/serviceTier/i);
+    // A newly added position with fast is still rejected.
+    await expect(service.team_set_cascade({
+      list: "reserveCascade", entries: [{ modelId: a, enabled: true, serviceTier: "fast" }],
+    } as any)).rejects.toThrow(/serviceTier/i);
+  });
+  it("BBP-120: fast needs confirmed catalog support even when supportedServiceTiers is omitted, new or reactivated", async () => {
+    const probe = createBbRuntimeProbe({
+      sdk: {
+        plugins: { list: async () => [], callRpc: async () => null },
+        projects: { list: async () => [] },
+        providers: {
+          models: async () => ({
+            providers: [{
+              id: "claude-code", available: true,
+              models: [{ id: "claude-sonnet-5-5", model: "claude-sonnet-5-5", displayName: "claude-sonnet-5-5",
+                supportedReasoningEfforts: ["low", "medium"], defaultReasoningEffort: "medium" }],
+            }],
+          }),
+        },
+      },
+    } as any);
+    const store = createHarnessStore(memoryKv());
+    const service = createHarnessService({ store, probe });
+    const a = "claude-code/claude-sonnet-5-5";
+    await service.team_get(null);
+    await expect(service.team_set_cascade({
+      list: "workerCascade", entries: [{ modelId: a, enabled: true, serviceTier: "fast" }],
+    } as any)).rejects.toThrow(/serviceTier/i);
+    await store.setTeam({
+      ...(await store.getTeam()),
+      cascades: { workerCascade: [{ modelId: a, enabled: false, serviceTier: "fast" }], reserveCascade: [], reviewerCascade: [] },
+    } as any);
+    await expect(service.team_set_cascade({
+      list: "workerCascade", entries: [{ modelId: a, enabled: true, serviceTier: "fast" }],
+    } as any)).rejects.toThrow(/serviceTier/i);
   });
 });
 

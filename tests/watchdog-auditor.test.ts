@@ -230,6 +230,14 @@ describe("rework budget", () => {
 });
 
 describe("blind review audit", () => {
+  it("BBP-117: preserves optional serviceTier on receipt units and rejects unknown tiers", () => {
+    const unit = receiptInput.units[0];
+    const parsed = DispatchReceiptSchema.parse({ ...receiptInput, units: [{ ...unit, serviceTier: "fast" }] });
+    expect(parsed.units[0]).toMatchObject({ serviceTier: "fast" });
+    expect(DispatchReceiptSchema.parse(receiptInput).units[0]).not.toHaveProperty("serviceTier");
+    expect(DispatchReceiptSchema.safeParse({ ...receiptInput, units: [{ ...unit, serviceTier: "turbo" }] }).success).toBe(false);
+  });
+
   it("validates receipts and supplies defaults for review state", () => {
     expect(DispatchReceiptSchema.parse(receiptInput).units[0]).toMatchObject({
       reviewCompleted: false, reviewVerdict: null, reviewerLab: null,

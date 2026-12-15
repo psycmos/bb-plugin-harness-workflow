@@ -1061,6 +1061,59 @@ describe("Team & Templates", () => {
       });
     });
 
+    it("BBP-116: offers only medium and auto when the model has no confirmed reasoning capabilities", async () => {
+      const { supportedReasoningEfforts: _drop, ...unconfirmed } = {
+        ...models.find((m) => m.id === "claude-code/claude-sonnet-5-5")!,
+      } as Record<string, unknown>;
+      const backend = createBackend({
+        storedCascades: {
+          workerCascade: [{ modelId: unconfirmed.id as string, enabled: true }],
+          reserveCascade: [],
+          reviewerCascade: [],
+        },
+      });
+      const defaultTeamGet = backend.rpc.team_get.getMockImplementation()!;
+      backend.rpc.team_get.mockImplementation(() => ({
+        ...defaultTeamGet(), models: [unconfirmed], cascadeSelectableModels: [unconfirmed],
+      }));
+      const view = await mount(backend);
+      openTab(view, "team");
+      const executors = await waitFor(() => panel(view, "Executors"));
+      const effort = executors.getByRole<HTMLSelectElement>("combobox", { name: `Effort: ${unconfirmed.label as string}` });
+      expect(within(effort).queryAllByRole<HTMLOptionElement>("option").map((o) => o.value)).toEqual(["medium", "auto"]);
+    });
+
+    it("BBP-115: a stale fast speed stays visible, is not selectable and can be reset to default", async () => {
+      const staleModel = {
+        ...models.find((m) => m.id === "claude-code/claude-sonnet-5-5")!,
+        supportedReasoningEfforts: ["low", "medium", "high"],
+        supportedServiceTiers: [] as string[],
+      };
+      const backend = createBackend({
+        storedCascades: {
+          workerCascade: [{ modelId: staleModel.id, enabled: true, serviceTier: "fast" }],
+          reserveCascade: [],
+          reviewerCascade: [],
+        },
+      });
+      const defaultTeamGet = backend.rpc.team_get.getMockImplementation()!;
+      backend.rpc.team_get.mockImplementation(() => ({
+        ...defaultTeamGet(), models: [staleModel], cascadeSelectableModels: [staleModel],
+      }));
+      const view = await mount(backend);
+      openTab(view, "team");
+      const executors = await waitFor(() => panel(view, "Executors"));
+      const speed = executors.getByRole<HTMLSelectElement>("combobox", { name: `Speed: ${staleModel.label}` });
+      const options = within(speed).queryAllByRole<HTMLOptionElement>("option");
+      expect(options.map((o) => o.value)).toEqual(["fast", "default", "auto"]);
+      expect(options[0].disabled).toBe(true);
+      fireEvent.change(speed, { target: { value: "default" } });
+      await waitFor(() => expect(setCalls(backend)).toHaveLength(1));
+      expect((setCalls(backend)[0].input as { entries: Array<Record<string, unknown>> }).entries[0]).toMatchObject({
+        modelId: staleModel.id, serviceTier: "default",
+      });
+    });
+
     it("usa cascadeSelectableModels para o dropdown mantendo team.models para labels de entradas gravadas", async () => {
       const selectableOnly = models.filter((m) => m.id === "acp-antigravity/gemini-4-neon");
       const backend = createBackend({

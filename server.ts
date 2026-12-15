@@ -2625,10 +2625,16 @@ export function createHarnessService({
             );
           }
         }
-        if (entry.serviceTier === "fast" && model.supportedServiceTiers !== undefined) {
-          if (!model.supportedServiceTiers.includes("fast")) {
+        // A disabled position may still carry a stale "fast" so the owner can switch it off; it is never accepted as an active choice.
+        // An unchanged stale ON fast already stored for the same position (same list, same model) is kept as-is,
+        // so two stale positions never deadlock each other's correction; new or reactivated ones are still rejected.
+        const unchangedStale = base[input.list].some((prev) =>
+          prev.modelId === entry.modelId && prev.enabled && prev.serviceTier === "fast");
+        if (entry.enabled && entry.serviceTier === "fast" && !unchangedStale) {
+          // BBP-120: absent capabilities are not confirmation; new or reactivated fast needs explicit catalog support.
+          if (!model.supportedServiceTiers?.includes("fast")) {
             throw new Error(
-              `Unsupported serviceTier "fast" for ${entry.modelId}; supported: ${model.supportedServiceTiers.join(", ") || "none"}`,
+              `Unsupported serviceTier "fast" for ${entry.modelId}; supported: ${model.supportedServiceTiers?.join(", ") || "none"}`,
             );
           }
         }
@@ -3340,6 +3346,7 @@ export function createHarnessService({
           return {
             id: unit.id, kind: unit.kind, title: unit.title, tier: unit.tier, domain: unit.domain,
             authorModelId: unit.author.modelId, authorLab: unit.author.lab,
+            ...(unit.serviceTier !== undefined && unit.serviceTier !== null ? { serviceTier: unit.serviceTier } : {}),
             reviewerModelIds: unit.reviewers.map(({ modelId }) => modelId),
             workspaceMode: unit.workspace.mode, workspaceTarget: unit.workspace.target,
             injectedSkills: unit.skills.skillNames, requiresBlindReview: unit.requiresBlindReview,
