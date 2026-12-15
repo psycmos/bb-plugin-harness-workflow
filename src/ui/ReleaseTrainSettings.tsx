@@ -4,14 +4,32 @@ import { Badge, Panel, inputClass, selectClass } from "./shared";
 import type { TrainMode } from "./ReleaseTrainCard";
 
 export type DeliveryExecutorId = "deterministic-git" | "ephemeral-integrator-thread" | "crew-member" | "graph-studio-flow" | "external-command";
-export type IntegrationStrategy = "local-merge-push" | "streaming-train-pr" | "pr-per-train" | "direct-main";
-export type PresetId = "conservative" | "balanced" | "fast" | "tests-only-fast";
+// IDs mirror src/release-train/schema.ts (IntegrationStrategySchema, ReleaseTrainPresetIdSchema, DeliveryExecutorSchema).
+export type IntegrationStrategy = "streaming-train-pr" | "streaming-train-burst-prs" | "local-merge-push" | "direct-main";
+export type PresetId = "off" | "direct" | "streaming-train" | "propose-manual";
+export const INTEGRATION_STRATEGIES: readonly IntegrationStrategy[] = ["streaming-train-pr", "streaming-train-burst-prs", "local-merge-push", "direct-main"];
+export const DELIVERY_EXECUTOR_IDS: readonly DeliveryExecutorId[] = ["deterministic-git", "ephemeral-integrator-thread", "crew-member", "graph-studio-flow", "external-command"];
+// Bounds of WindowPolicySchema.
+export const WINDOW_BOUNDS = {
+  minLots: { min: 1, max: 12 },
+  maxLots: { min: 1, max: 12 },
+  maxWaitMinutes: { min: 1, max: 60 },
+  quiescenceSeconds: { min: 0, max: 600 },
+} as const;
 
 export interface TrainProjectConfig {
   mode: TrainMode;
   executor: DeliveryExecutorId;
-  crewMember: string;
+  /** crew-member: crew name + member address (both required by the policy). */
+  crew: string;
+  memberAddress: string;
   graphId: string;
+  /** ephemeral-integrator-thread: optional model override. */
+  modelOverride: string;
+  /** external-command: program, one argument per line, timeout. */
+  externalProgram: string;
+  externalArgs: string;
+  externalTimeoutMs: number;
   strategy: IntegrationStrategy;
   minLots: number;
   maxLots: number;
@@ -37,10 +55,10 @@ export interface TrainCapabilities {
 }
 
 export const RELEASE_TRAIN_PRESETS: Record<PresetId, Partial<TrainProjectConfig>> = {
-  conservative: { mode: "propose", minLots: 3, maxLots: 6, maxWaitMinutes: 30, attestation: true, bisect: true },
-  balanced: { mode: "propose", minLots: 2, maxLots: 8, maxWaitMinutes: 15, attestation: true, bisect: true },
-  fast: { mode: "auto", minLots: 1, maxLots: 4, maxWaitMinutes: 5, attestation: true, bisect: true },
-  "tests-only-fast": { mode: "auto", minLots: 1, maxLots: 12, maxWaitMinutes: 2, attestation: false, bisect: false },
+  off: { mode: "off", strategy: "streaming-train-pr" },
+  direct: { mode: "auto", strategy: "local-merge-push", minLots: 1, maxLots: 1, maxWaitMinutes: 1, quiescenceSeconds: 0 },
+  "streaming-train": { mode: "auto", strategy: "streaming-train-pr", minLots: 2, maxLots: 6, maxWaitMinutes: 10, quiescenceSeconds: 90, bisect: true },
+  "propose-manual": { mode: "propose", strategy: "streaming-train-pr", minLots: 2, maxLots: 6, maxWaitMinutes: 10, quiescenceSeconds: 90 },
 };
 
 export interface ReleaseTrainSettingsLabels {
@@ -48,11 +66,18 @@ export interface ReleaseTrainSettingsLabels {
   empty: string;
   preset: string;
   presets: Record<PresetId, string>;
+  modelOverride: string;
+  memberAddress: string;
+  externalProgram: string;
+  externalArgs: string;
+  externalTimeout: string;
+  invalid: string;
   presetPlaceholder: string;
   mode: string;
   modes: Record<TrainMode, string>;
   executor: string;
   executors: Record<DeliveryExecutorId, string>;
+  crew: string;
   crewMember: string;
   graph: string;
   strategy: string;
@@ -81,7 +106,13 @@ export const DEFAULT_RELEASE_TRAIN_SETTINGS_LABELS: ReleaseTrainSettingsLabels =
   title: "Release train settings",
   empty: "No projects discovered.",
   preset: "Quick preset",
-  presets: { conservative: "Conservative", balanced: "Balanced", fast: "Fast", "tests-only-fast": "Tests-only fast-track" },
+  presets: { off: "Off", direct: "Direct", "streaming-train": "Streaming train", "propose-manual": "Propose manually" },
+  modelOverride: "Model override (optional)",
+  memberAddress: "Member address",
+  externalProgram: "Program",
+  externalArgs: "Arguments (one per line)",
+  externalTimeout: "Timeout (ms)",
+  invalid: "Fix before saving:",
   presetPlaceholder: "Choose a preset",
   mode: "Mode",
   modes: { off: "Off", propose: "Propose", auto: "Auto" },
@@ -93,13 +124,14 @@ export const DEFAULT_RELEASE_TRAIN_SETTINGS_LABELS: ReleaseTrainSettingsLabels =
     "graph-studio-flow": "Graph",
     "external-command": "External command",
   },
+  crew: "Crew",
   crewMember: "Crew integrator",
   graph: "Graph",
   strategy: "Git strategy",
   strategies: {
     "local-merge-push": "Local merge and push",
     "streaming-train-pr": "Streaming train PR",
-    "pr-per-train": "PR per train",
+    "streaming-train-burst-prs": "Streaming train, burst PRs",
     "direct-main": "Direct to main",
   },
   directMainWarning: "Direct to main skips review: every verified train lands without a pull request.",
@@ -144,14 +176,26 @@ function ProjectForm({
   const [cfg, setCfg] = useState<TrainProjectConfig>(project.config);
   const set = <K extends keyof TrainProjectConfig>(key: K, value: TrainProjectConfig[K]) => setCfg((c) => ({ ...c, [key]: value }));
   const id = (name: string) => `rt-${project.id}-${name}`;
-  const executors: DeliveryExecutorId[] = ["deterministic-git", "ephemeral-integrator-thread"];
-  if (capabilities.availableCrewIntegrators.length > 0) executors.push("crew-member");
-  if (capabilities.availableGraphs.length > 0) executors.push("graph-studio-flow");
-  executors.push("external-command");
+  const executors: DeliveryExecutorId[] = DELIVERY_EXECUTOR_IDS.filter(
+    (x) =>
+      (x !== "crew-member" || capabilities.availableCrewIntegrators.length > 0) &&
+      (x !== "graph-studio-flow" || capabilities.availableGraphs.length > 0),
+  );
+  const problems: string[] = [];
+  for (const key of ["minLots", "maxLots", "maxWaitMinutes", "quiescenceSeconds"] as const) {
+    const { min, max } = WINDOW_BOUNDS[key];
+    const v = cfg[key];
+    if (!Number.isInteger(v) || v < min || v > max) problems.push(`${labels[key === "maxWaitMinutes" ? "maxWait" : key === "quiescenceSeconds" ? "quiescence" : key]} (${min}–${max})`);
+  }
+  if (cfg.maxLots < cfg.minLots) problems.push(labels.maxLots);
+  if (cfg.executor === "crew-member" && (cfg.crew.trim() === "" || cfg.memberAddress.trim() === "")) problems.push(`${labels.crew} / ${labels.memberAddress}`);
+  if (cfg.executor === "graph-studio-flow" && cfg.graphId.trim() === "") problems.push(labels.graph);
+  if (cfg.executor === "external-command" && (cfg.externalProgram.trim() === "" || !Number.isInteger(cfg.externalTimeoutMs) || cfg.externalTimeoutMs < 1000 || cfg.externalTimeoutMs > 3_600_000)) problems.push(`${labels.externalProgram} / ${labels.externalTimeout}`);
+  const invalid = problems.length > 0;
   const num = (key: "minLots" | "maxLots" | "maxWaitMinutes" | "quiescenceSeconds", label: string) => (
     <div className="min-w-0">
       <label htmlFor={id(key)} className="mb-1 block text-xs font-medium">{label}</label>
-      <input id={id(key)} type="number" min={0} className={inputClass} value={cfg[key]} onChange={(e) => set(key, Number(e.target.value))} />
+      <input id={id(key)} type="number" min={WINDOW_BOUNDS[key].min} max={WINDOW_BOUNDS[key].max} step={1} className={inputClass} value={cfg[key]} onChange={(e) => set(key, Number(e.target.value))} />
     </div>
   );
   const check = (key: "attestation" | "bisect" | "syncFfOnly", label: string) => (
@@ -165,7 +209,7 @@ function ProjectForm({
       className="flex min-w-0 flex-col gap-3 rounded-md border border-border p-3"
       onSubmit={(e) => {
         e.preventDefault();
-        onSaveProject(project.id, cfg);
+        if (!invalid) onSaveProject(project.id, cfg);
       }}
     >
       <div className="text-sm font-medium">{project.name}</div>
@@ -203,7 +247,7 @@ function ProjectForm({
         <div className="min-w-0">
           <label htmlFor={id("strategy")} className="mb-1 block text-xs font-medium">{labels.strategy}</label>
           <select id={id("strategy")} className={selectClass} value={cfg.strategy} onChange={(e) => set("strategy", e.target.value as IntegrationStrategy)}>
-            {(Object.keys(labels.strategies) as IntegrationStrategy[]).map((s) => <option key={s} value={s}>{labels.strategies[s]}</option>)}
+            {INTEGRATION_STRATEGIES.map((s) => <option key={s} value={s}>{labels.strategies[s]}</option>)}
           </select>
           {cfg.strategy === "direct-main" ? (
             <div role="alert" className="mt-1 rounded-md bg-destructive/10 px-2 py-1 text-xs text-destructive">{labels.directMainWarning}</div>
@@ -212,10 +256,39 @@ function ProjectForm({
         {cfg.executor === "crew-member" ? (
           <div className="min-w-0">
             <label htmlFor={id("crew")} className="mb-1 block text-xs font-medium">{labels.crewMember}</label>
-            <select id={id("crew")} className={selectClass} value={cfg.crewMember} onChange={(e) => set("crewMember", e.target.value)}>
+            <select id={id("crew")} className={selectClass} value={cfg.memberAddress} onChange={(e) => set("memberAddress", e.target.value)}>
+              <option value="">—</option>
               {capabilities.availableCrewIntegrators.map((c) => <option key={c} value={c}>{c}</option>)}
             </select>
           </div>
+        ) : null}
+        {cfg.executor === "crew-member" ? (
+          <div className="min-w-0">
+            <label htmlFor={id("crewName")} className="mb-1 block text-xs font-medium">{labels.crew}</label>
+            <input id={id("crewName")} className={inputClass} value={cfg.crew} onChange={(e) => set("crew", e.target.value)} />
+          </div>
+        ) : null}
+        {cfg.executor === "ephemeral-integrator-thread" ? (
+          <div className="min-w-0">
+            <label htmlFor={id("model")} className="mb-1 block text-xs font-medium">{labels.modelOverride}</label>
+            <input id={id("model")} className={inputClass} value={cfg.modelOverride} onChange={(e) => set("modelOverride", e.target.value)} />
+          </div>
+        ) : null}
+        {cfg.executor === "external-command" ? (
+          <>
+            <div className="min-w-0">
+              <label htmlFor={id("extProgram")} className="mb-1 block text-xs font-medium">{labels.externalProgram}</label>
+              <input id={id("extProgram")} className={inputClass} value={cfg.externalProgram} onChange={(e) => set("externalProgram", e.target.value)} />
+            </div>
+            <div className="min-w-0">
+              <label htmlFor={id("extTimeout")} className="mb-1 block text-xs font-medium">{labels.externalTimeout}</label>
+              <input id={id("extTimeout")} type="number" min={1000} max={3600000} step={1} className={inputClass} value={cfg.externalTimeoutMs} onChange={(e) => set("externalTimeoutMs", Number(e.target.value))} />
+            </div>
+            <div className="min-w-0 @xl:col-span-2">
+              <label htmlFor={id("extArgs")} className="mb-1 block text-xs font-medium">{labels.externalArgs}</label>
+              <textarea id={id("extArgs")} className={inputClass} rows={2} value={cfg.externalArgs} onChange={(e) => set("externalArgs", e.target.value)} />
+            </div>
+          </>
         ) : null}
         {cfg.executor === "graph-studio-flow" ? (
           <div className="min-w-0">
@@ -261,8 +334,11 @@ function ProjectForm({
           </div>
         </div>
       </details>
+      {invalid ? (
+        <div role="alert" className="rounded-md bg-destructive/10 px-2 py-1 text-xs text-destructive">{labels.invalid} {problems.join(", ")}</div>
+      ) : null}
       <div className="flex flex-wrap gap-2">
-        <Button type="submit" size="sm" disabled={busy}>{labels.save}</Button>
+        <Button type="submit" size="sm" disabled={busy || invalid}>{labels.save}</Button>
         <Button type="button" size="sm" variant="outline" disabled={busy} onClick={() => { onResetProject(project.id); setCfg(project.config); }}>
           {labels.reset}
         </Button>

@@ -2,7 +2,7 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { cleanup, fireEvent, render, screen } from "@testing-library/react";
 import { ReleaseTrainCard, type TrainView } from "../src/ui/ReleaseTrainCard";
-import { ReleaseTrainSettings, type TrainProjectConfig, type TrainSettingsProject } from "../src/ui/ReleaseTrainSettings";
+import { INTEGRATION_STRATEGIES, RELEASE_TRAIN_PRESETS, ReleaseTrainSettings, type TrainProjectConfig, type TrainSettingsProject } from "../src/ui/ReleaseTrainSettings";
 
 afterEach(cleanup);
 
@@ -48,7 +48,7 @@ describe("ReleaseTrainCard", () => {
 });
 
 const cfg: TrainProjectConfig = {
-  mode: "off", executor: "deterministic-git", crewMember: "", graphId: "", strategy: "streaming-train-pr",
+  mode: "off", executor: "deterministic-git", crew: "", memberAddress: "", graphId: "", modelOverride: "", externalProgram: "", externalArgs: "", externalTimeoutMs: 300000, strategy: "streaming-train-pr",
   minLots: 2, maxLots: 8, maxWaitMinutes: 15, quiescenceSeconds: 60, riskGlobs: "", attestation: true,
   bisect: true, syncFfOnly: true, blackouts: "", guards: "", verifyCommand: "",
 };
@@ -68,11 +68,13 @@ describe("ReleaseTrainSettings", () => {
     render(<ReleaseTrainSettings projects={projects} capabilities={{ mode: "enhanced", availableCrewIntegrators: ["crew-a"], availableGraphs: ["g1"] }} onSaveProject={save} onResetProject={vi.fn()} />);
     fireEvent.change(screen.getByLabelText("Delivery executor"), { target: { value: "crew-member" } });
     expect(screen.getByRole("option", { name: "crew-a" })).toBeTruthy();
-    fireEvent.change(screen.getByLabelText("Quick preset"), { target: { value: "fast" } });
+    fireEvent.change(screen.getByLabelText("Quick preset"), { target: { value: "streaming-train" } });
     expect((screen.getByLabelText("Mode") as HTMLSelectElement).value).toBe("auto");
-    expect((screen.getByLabelText("Maximum lots") as HTMLInputElement).value).toBe("4");
+    expect((screen.getByLabelText("Maximum lots") as HTMLInputElement).value).toBe("6");
+    fireEvent.change(screen.getByLabelText("Crew"), { target: { value: "core" } });
+    fireEvent.change(screen.getByLabelText("Crew integrator"), { target: { value: "crew-a" } });
     fireEvent.click(screen.getByRole("button", { name: "Save" }));
-    expect(save).toHaveBeenCalledWith("p1", expect.objectContaining({ mode: "auto", maxLots: 4, executor: "crew-member" }));
+    expect(save).toHaveBeenCalledWith("p1", expect.objectContaining({ mode: "auto", maxLots: 6, executor: "crew-member", crew: "core", memberAddress: "crew-a" }));
   });
 
   it("warns on direct-main and supports reset", () => {
@@ -83,5 +85,35 @@ describe("ReleaseTrainSettings", () => {
     expect(screen.getByRole("alert").textContent).toContain("skips review");
     fireEvent.click(screen.getByRole("button", { name: "Reset" }));
     expect(reset).toHaveBeenCalledWith("p1");
+  });
+
+  it("uses the validated policy ids for presets and strategies", () => {
+    expect(Object.keys(RELEASE_TRAIN_PRESETS).sort()).toEqual(["direct", "off", "propose-manual", "streaming-train"]);
+    expect(INTEGRATION_STRATEGIES).toEqual(["streaming-train-pr", "streaming-train-burst-prs", "local-merge-push", "direct-main"]);
+    render(<ReleaseTrainSettings projects={projects} capabilities={{ mode: "standalone", availableCrewIntegrators: [], availableGraphs: [] }} onSaveProject={vi.fn()} onResetProject={vi.fn()} />);
+    const strategies = Array.from(screen.getByLabelText("Git strategy").querySelectorAll("option")).map((o) => (o as HTMLOptionElement).value);
+    expect(strategies).toEqual([...INTEGRATION_STRATEGIES]);
+  });
+
+  it("applies the direct preset with the policy window", () => {
+    render(<ReleaseTrainSettings projects={projects} capabilities={{ mode: "standalone", availableCrewIntegrators: [], availableGraphs: [] }} onSaveProject={vi.fn()} onResetProject={vi.fn()} />);
+    fireEvent.change(screen.getByLabelText("Quick preset"), { target: { value: "direct" } });
+    expect((screen.getByLabelText("Git strategy") as HTMLSelectElement).value).toBe("local-merge-push");
+    expect((screen.getByLabelText("Quiescence (s)") as HTMLInputElement).value).toBe("0");
+  });
+
+  it("requires the fields each executor needs and blocks invalid saves", () => {
+    const save = vi.fn();
+    render(<ReleaseTrainSettings projects={projects} capabilities={{ mode: "enhanced", availableCrewIntegrators: ["crew-a"], availableGraphs: ["g1"] }} onSaveProject={save} onResetProject={vi.fn()} />);
+    fireEvent.change(screen.getByLabelText("Delivery executor"), { target: { value: "crew-member" } });
+    expect((screen.getByRole("button", { name: "Save" }) as HTMLButtonElement).disabled).toBe(true);
+    expect(screen.getByRole("alert").textContent).toContain("Crew");
+    fireEvent.change(screen.getByLabelText("Delivery executor"), { target: { value: "external-command" } });
+    fireEvent.change(screen.getByLabelText("Program"), { target: { value: "ship" } });
+    fireEvent.change(screen.getByLabelText("Arguments (one per line)"), { target: { value: "--x" } });
+    fireEvent.click(screen.getByRole("button", { name: "Save" }));
+    expect(save).toHaveBeenCalledWith("p1", expect.objectContaining({ executor: "external-command", externalProgram: "ship", externalArgs: "--x" }));
+    fireEvent.change(screen.getByLabelText("Maximum lots"), { target: { value: "13" } });
+    expect((screen.getByRole("button", { name: "Save" }) as HTMLButtonElement).disabled).toBe(true);
   });
 });
