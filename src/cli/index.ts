@@ -13,6 +13,14 @@ import { DispatchManifestSchema } from "../dispatch/types";
 import { NativeHarvestStatusSchema } from "../server/storage";
 import { ContextOperationKindSchema, ContextPolicySchema } from "../watchdog/types";
 import { GuardModeSchema } from "../guard";
+import {
+  applyReleaseTrainPreset,
+  createDefaultRepoConfig,
+  IntegrationStrategySchema,
+  ReleaseTrainModeSchema,
+  ReleaseTrainPresetIdSchema,
+  type DeliveryExecutor,
+} from "../release-train/schema";
 import type { createHarnessService } from "../../server";
 
 type Service = ReturnType<typeof createHarnessService>;
@@ -26,7 +34,11 @@ export interface HarnessCliDeps {
     "guard_get" | "guard_update_config" | "checkGuard" | "diagnostics" |
     "attention_list" | "attention_add" | "attention_resolve" | "attention_clear_resolved" |
     "watchdog_get" | "watchdog_update_config" | "watchdog_check" |
-    "dispatch_prepare" | "dispatch_execute" | "dispatch_harvest" | "compliance_status" | "compliance_record_review" | "compliance_archive_receipt" | "compliance_close_receipt">;
+    "dispatch_prepare" | "dispatch_execute" | "dispatch_harvest" | "compliance_status" | "compliance_record_review" | "compliance_archive_receipt" | "compliance_close_receipt" |
+    "release_train_config_get" | "release_train_config_upsert" | "release_train_config_reset" |
+    "release_train_status" | "release_train_metrics" | "release_train_action" |
+    "release_train_ingest" | "release_train_evaluate" | "release_train_compose" |
+    "release_train_bisect" | "release_train_sync_local">;
   fs?: {
     readFile?(path: string, encoding: "utf8"): Promise<string>;
     readdir?(path: string): Promise<string[]>;
@@ -70,6 +82,21 @@ const commands = [
   { name: "attention resolve", summary: "Resolve, dismiss or reopen an attention item", usage: 'bb harness attention resolve <id> [--option "<key>"] [--note "<text>"] [--dismiss] [--reopen] [--json]' },
   { name: "attention clear", summary: "Clear resolved and dismissed attention items", usage: "bb harness attention clear [--json]" },
   { name: "skills list", summary: "List packaged skills", usage: "bb harness skills list [--json]" },
+  { name: "release-train config", summary: "Show release train configuration and discovered capabilities", usage: "bb harness release-train config [--json]" },
+  { name: "release-train set", summary: "Configure release train settings for a project", usage: "bb harness release-train set <projectId> [--preset off|direct|streaming-train|propose-manual] [--mode off|propose|auto] [--strategy streaming-train-pr|streaming-train-burst-prs|local-merge-push|direct-main] [--executor deterministic-git|ephemeral-integrator-thread|crew-member|graph-studio-flow|external-command] [--repo <path>] [--branch <name>] [--min-lots N] [--max-lots N] [--max-wait N] [--quiescence N] [--sync-ff-only true|false] [--json]" },
+  { name: "release-train reset", summary: "Reset release train configuration for a project", usage: "bb harness release-train reset <projectId> [--json]" },
+  { name: "release-train status", summary: "Show release train queue and runtime status", usage: "bb harness release-train status [--project <id>] [--json]" },
+  { name: "release-train metrics", summary: "Show release train savings metrics", usage: "bb harness release-train metrics [--project <id>] [--json]" },
+  { name: "release-train ingest", summary: "Ingest a sealed lot manifest into the release train queue", usage: "bb harness release-train ingest --manifest <path> [--wave-root <dir>] [--project <id>] [--repo <path>] [--json]" },
+  { name: "release-train evaluate", summary: "Evaluate adaptive window rules for one or all active release trains", usage: "bb harness release-train evaluate [--project <id>] [--repo <path>] [--active-runs N] [--json]" },
+  { name: "release-train compose", summary: "Dry-compose queued lots in the Git object store", usage: "bb harness release-train compose --train <id> [--project <id>] [--repo <path>] [--base-sha <sha>] [--json]" },
+  { name: "release-train bisect", summary: "Compute the next deterministic bisection step for a failing train", usage: "bb harness release-train bisect --train <id> --failure-kind <internal|external> [--failing-files <a,b>] [--json]" },
+  { name: "release-train flush", summary: "Flush queued lots for a project immediately", usage: "bb harness release-train flush <projectId> [--json]" },
+  { name: "release-train pause", summary: "Pause release train dispatching for a project", usage: "bb harness release-train pause <projectId> [--json]" },
+  { name: "release-train resume", summary: "Resume release train dispatching for a project", usage: "bb harness release-train resume <projectId> [--json]" },
+  { name: "release-train exclude", summary: "Exclude a queued lot from a project release train", usage: "bb harness release-train exclude <projectId> --lot <lotId> [--json]" },
+  { name: "release-train promote", summary: "Promote a queued lot as urgent in a project release train", usage: "bb harness release-train promote <projectId> --lot <lotId> [--json]" },
+  { name: "release-train sync-local", summary: "Fast-forward sync a local checkout after release (--ff-only)", usage: "bb harness release-train sync-local --repo <path> --branch <branch> [--remote <name>] [--json]" },
   { name: "doctor", summary: "Diagnose plugin and integration health", usage: "bb harness doctor [--json]" },
 ];
 
@@ -148,6 +175,26 @@ const optionDefinitions = {
   "verify-cmd": { type: "string" },
   dismiss: { type: "boolean" },
   reopen: { type: "boolean" },
+  preset: { type: "string" },
+  mode: { type: "string" },
+  strategy: { type: "string" },
+  executor: { type: "string" },
+  branch: { type: "string" },
+  "min-lots": { type: "string" },
+  "max-lots": { type: "string" },
+  "max-wait": { type: "string" },
+  quiescence: { type: "string" },
+  "sync-ff-only": { type: "string" },
+  project: { type: "string" },
+  manifest: { type: "string" },
+  "wave-root": { type: "string" },
+  "active-runs": { type: "string" },
+  train: { type: "string" },
+  "base-sha": { type: "string" },
+  "failure-kind": { type: "string" },
+  "failing-files": { type: "string" },
+  lot: { type: "string" },
+  remote: { type: "string" },
 } as const;
 
 async function listSkills(io: Required<Pick<NonNullable<HarnessCliDeps["fs"]>, "readFile" | "readdir">>, pluginDir: string) {
@@ -279,7 +326,7 @@ export async function runHarnessCli(
     const { values, positionals } = parseArgs({ args: argv, options: optionDefinitions, allowPositionals: true });
     const [command, ...args] = positionals;
     if (values.help || command === undefined || command === "help") return reply({ help }, help);
-    const group = ["plan", "guard", "skills", "attention", "watchdog", "compliance"].includes(command)
+    const group = ["plan", "guard", "skills", "attention", "watchdog", "compliance", "release-train"].includes(command)
       || (command === "templates" && args.length > 0)
       || (command === "dispatch" && args[0] === "harvest");
     const rawVerb = group ? `${command} ${args.shift() ?? ""}` : command;
@@ -291,7 +338,13 @@ export async function runHarnessCli(
     for (const flag of Object.keys(values)) {
       if (!new Set(spec.usage.match(/--[a-z-]+/g)).has(`--${flag}`)) return fail(`Unexpected option --${flag}. Usage: ${spec.usage}`);
     }
-    const takesArgument = ["triage", "plan validate", "plan assign", "guard mode", "guard check", "attention resolve", "dispatch", "compliance review", "compliance archive", "compliance close", "templates dual-review", "templates cascade"].includes(verb);
+    const takesArgument = [
+      "triage", "plan validate", "plan assign", "guard mode", "guard check",
+      "attention resolve", "dispatch", "compliance review", "compliance archive",
+      "compliance close", "templates dual-review", "templates cascade",
+      "release-train set", "release-train reset", "release-train flush",
+      "release-train pause", "release-train resume", "release-train exclude", "release-train promote",
+    ].includes(verb);
     if (verb === "templates projects") {
       const action = projectsAction ?? "list";
       const expected = action === "set" || action === "delete" ? 1 : 0;
@@ -707,6 +760,185 @@ export async function runHarnessCli(
       case "skills list": {
         const skills = await listSkills(io, pluginDir);
         return reply({ skills }, skills.map(({ name, description }) => `${name}: ${description}`).join("\n") || "No packaged skills.");
+      }
+      case "release-train config": {
+        const result = await service.release_train_config_get(null);
+        return reply(result, [
+          `Release Train config (revision ${result.configRevision}, ${result.capabilities.mode})`,
+          ...result.projects.map(({ id, name, config }) => `  ${id} (${name}): mode=${config.mode}, strategy=${config.strategy}, window=${config.minLots}..${config.maxLots}`),
+        ].join("\n"));
+      }
+      case "release-train set": {
+        const targetProject = args[0];
+        const current = await service.release_train_config_get(null);
+        let next = current.rawProjects[targetProject] ?? createDefaultRepoConfig();
+        if (values.preset !== undefined) {
+          next = applyReleaseTrainPreset(ReleaseTrainPresetIdSchema.parse(values.preset), next);
+        }
+        if (values.mode !== undefined) {
+          next = { ...next, mode: ReleaseTrainModeSchema.parse(values.mode) };
+        }
+        if (values.strategy !== undefined) {
+          next = { ...next, integrationStrategy: IntegrationStrategySchema.parse(values.strategy) };
+        }
+        if (values.executor !== undefined) {
+          const rawExec = values.executor.trim();
+          let deliveryExecutor: DeliveryExecutor;
+          if (rawExec === "deterministic-git") {
+            deliveryExecutor = { kind: "deterministic-git" };
+          } else if (rawExec === "ephemeral-integrator-thread") {
+            deliveryExecutor = { kind: "ephemeral-integrator-thread" };
+          } else if (rawExec.startsWith("crew-member:")) {
+            const rest = rawExec.slice("crew-member:".length);
+            const slash = rest.indexOf("/");
+            if (slash <= 0 || slash === rest.length - 1) {
+              return fail("Executor crew-member requires format crew-member:<crew>/<memberAddress>.");
+            }
+            deliveryExecutor = { kind: "crew-member", crew: rest.slice(0, slash), memberAddress: rest.slice(slash + 1) };
+          } else if (rawExec.startsWith("graph-studio-flow:")) {
+            const graphId = rawExec.slice("graph-studio-flow:".length).trim();
+            if (!graphId) return fail("Executor graph-studio-flow requires format graph-studio-flow:<graphId>.");
+            deliveryExecutor = { kind: "graph-studio-flow", graphId };
+          } else {
+            return fail(`Unsupported --executor value: ${rawExec}`);
+          }
+          next = { ...next, deliveryExecutor };
+        }
+        if (values.branch !== undefined) {
+          next = { ...next, targetBranch: values.branch };
+        }
+        const minLots = numericOption.parse(values["min-lots"]);
+        const maxLots = numericOption.parse(values["max-lots"]);
+        const maxWaitMinutes = numericOption.parse(values["max-wait"]);
+        const quiescenceSeconds = numericOption.parse(values.quiescence);
+        if (minLots !== undefined || maxLots !== undefined || maxWaitMinutes !== undefined || quiescenceSeconds !== undefined) {
+          next = {
+            ...next,
+            window: {
+              ...next.window,
+              ...(minLots !== undefined ? { minLots } : {}),
+              ...(maxLots !== undefined ? { maxLots } : {}),
+              ...(maxWaitMinutes !== undefined ? { maxWaitMinutes } : {}),
+              ...(quiescenceSeconds !== undefined ? { quiescenceSeconds } : {}),
+            },
+          };
+        }
+        if (values["sync-ff-only"] !== undefined) {
+          const enabled = z.enum(["true", "false"]).parse(values["sync-ff-only"]) === "true";
+          next = { ...next, postReleaseLocalSync: { ...next.postReleaseLocalSync, enabled } };
+        }
+        const result = await service.release_train_config_upsert({
+          projectId: targetProject,
+          config: next,
+          expectedRevision: current.configRevision,
+          ...(values.repo ? { repo: resolve(cwd ?? process.cwd(), values.repo) } : {}),
+        });
+        return reply(result, `Updated release train config for ${targetProject} (revision ${result.configRevision}).`);
+      }
+      case "release-train reset": {
+        const targetProject = args[0];
+        const current = await service.release_train_config_get(null);
+        const result = await service.release_train_config_reset({
+          projectId: targetProject,
+          expectedRevision: current.configRevision,
+        });
+        return reply(result, `Reset release train config for ${targetProject} (revision ${result.configRevision}).`);
+      }
+      case "release-train status": {
+        const result = await service.release_train_status(values.project ? { projectId: values.project } : null);
+        return reply(result, [
+          `Release trains: ${result.trains.length}`,
+          ...result.trains.map((t) => `  ${t.projectId}: ${t.mode} [${t.state}] ${t.collected}/${t.maxLots}${t.paused ? " (paused)" : ""}`),
+        ].join("\n"));
+      }
+      case "release-train metrics": {
+        const result = await service.release_train_metrics(values.project ? { projectId: values.project } : null);
+        return reply(result, [
+          `Trains completed: ${result.trainsCompleted} | Lots delivered: ${result.lotsDelivered}`,
+          `Saved: ${result.prsSaved} PRs, ${result.deploysSaved} deploys, ${result.verifyRunsSaved} verify runs`,
+          `Avg lead time: ${result.avgLeadTimeMs} ms | Evicted by bisect: ${result.lotsEvictedByBisect}`,
+        ].join("\n"));
+      }
+      case "release-train ingest": {
+        if (!values.manifest?.trim()) return fail("Release train ingest requires --manifest <path>.");
+        const manifestPath = resolve(cwd ?? process.cwd(), values.manifest);
+        const result = await service.release_train_ingest({
+          manifestPath,
+          ...(values["wave-root"] ? { waveRoot: resolve(cwd ?? process.cwd(), values["wave-root"]) } : {}),
+          ...(values.project ? { projectId: values.project } : {}),
+          ...(values.repo ? { repo: resolve(cwd ?? process.cwd(), values.repo) } : {}),
+        });
+        return reply(result, `${result.deduplicated ? "Deduplicated" : "Ingested"} lot ${result.lot.id} (${result.lot.taskKey}) for ${result.projectId}; pending=${result.pendingCount}.`);
+      }
+      case "release-train evaluate": {
+        const activeRepoRuns = numericOption.parse(values["active-runs"]);
+        const result = await service.release_train_evaluate({
+          ...(values.project ? { projectId: values.project } : {}),
+          ...(values.repo ? { repo: resolve(cwd ?? process.cwd(), values.repo) } : {}),
+          ...(activeRepoRuns !== undefined ? { activeRepoRuns } : {}),
+        });
+        return reply(result, [
+          `Evaluated ${result.evaluated.length} project(s).`,
+          ...result.evaluated.map((e) => `  ${e.projectId}: ${e.action} (${e.reason})${e.trainId ? ` [${e.trainId}]` : ""}`),
+        ].join("\n"));
+      }
+      case "release-train compose": {
+        if (!values.train?.trim()) return fail("Release train compose requires --train <id>.");
+        const result = await service.release_train_compose({
+          trainId: values.train,
+          ...(values.project ? { projectId: values.project } : {}),
+          ...(values.repo ? { repo: resolve(cwd ?? process.cwd(), values.repo) } : {}),
+          ...(values["base-sha"] ? { baseSha: values["base-sha"] } : {}),
+        });
+        return reply(result, `Composed ${result.trainId} (${result.trainBranch}): sha=${result.compositeSha.slice(0, 12)}, included=${result.includedLots.length}, deferred=${result.deferredConflicts.length}, mainConflicts=${result.mainConflicts.length}.`);
+      }
+      case "release-train bisect": {
+        if (!values.train?.trim()) return fail("Release train bisect requires --train <id>.");
+        if (!values["failure-kind"]?.trim()) return fail("Release train bisect requires --failure-kind <internal|external>.");
+        const failureKind = z.enum(["internal", "external"]).parse(values["failure-kind"]);
+        const failingFiles = values["failing-files"]
+          ? values["failing-files"].split(",").map((s) => s.trim()).filter(Boolean)
+          : [];
+        const result = await service.release_train_bisect({
+          trainId: values.train,
+          failureKind,
+          failingFiles,
+        });
+        const suspect = "suspectedCulprit" in result && result.suspectedCulprit ? ` (suspect=${result.suspectedCulprit})` : "";
+        const culprit = "culpritLotId" in result && result.culpritLotId ? ` (culprit=${result.culpritLotId})` : "";
+        return reply(result, `Bisect ${result.trainId}: ${result.action}${suspect}${culprit}.`);
+      }
+      case "release-train flush": {
+        const result = await service.release_train_action({ action: "flush", projectId: args[0] });
+        return reply(result, `Flushed release train for ${args[0]}.`);
+      }
+      case "release-train pause": {
+        const result = await service.release_train_action({ action: "pause", projectId: args[0] });
+        return reply(result, `Paused release train for ${args[0]}.`);
+      }
+      case "release-train resume": {
+        const result = await service.release_train_action({ action: "resume", projectId: args[0] });
+        return reply(result, `Resumed release train for ${args[0]}.`);
+      }
+      case "release-train exclude": {
+        if (!values.lot?.trim()) return fail("Release train exclude requires --lot <lotId>.");
+        const result = await service.release_train_action({ action: "exclude", projectId: args[0], lotId: values.lot });
+        return reply(result, `Excluded lot ${values.lot} from ${args[0]}.`);
+      }
+      case "release-train promote": {
+        if (!values.lot?.trim()) return fail("Release train promote requires --lot <lotId>.");
+        const result = await service.release_train_action({ action: "promote", projectId: args[0], lotId: values.lot });
+        return reply(result, `Promoted lot ${values.lot} as urgent in ${args[0]}.`);
+      }
+      case "release-train sync-local": {
+        if (!values.repo?.trim()) return fail("Release train sync-local requires --repo <path>.");
+        if (!values.branch?.trim()) return fail("Release train sync-local requires --branch <branch>.");
+        const result = await service.release_train_sync_local({
+          repo: resolve(cwd ?? process.cwd(), values.repo),
+          branch: values.branch,
+          ...(values.remote ? { remote: values.remote } : {}),
+        });
+        return reply(result, `Sync local (${values.branch}): ${result.status}${result.reason ? ` (${result.reason})` : ""}.`);
       }
       case "doctor": {
         const [health, skills, manifest] = await Promise.all([

@@ -872,7 +872,7 @@ it("returns an empty Crew mirror when the SDK is unbound, listing fails or Crew 
   }
 });
 
-it("registers 42 RPCs and one CLI with the SDK, honors defaults and broadcasts mutations", async () => {
+it("registers 53 RPCs and one CLI with the SDK, honors defaults and broadcasts mutations", async () => {
   const { bb, harness } = createFakePluginHost({ settings: { defaultLocale: "pt", defaultGuardMode: "enforce" } });
   const registerCli = vi.spyOn(bb.cli, "register");
   const onDispose = vi.spyOn(bb, "onDispose");
@@ -880,10 +880,13 @@ it("registers 42 RPCs and one CLI with the SDK, honors defaults and broadcasts m
   try {
     expect(registerCli).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({
       name: "harness",
-      commands: expect.arrayContaining([expect.objectContaining({ name: "attention", usage: expect.stringContaining("bb harness attention clear") })]),
+      commands: expect.arrayContaining([
+        expect.objectContaining({ name: "attention", usage: expect.stringContaining("bb harness attention clear") }),
+        expect.objectContaining({ name: "release-train", usage: expect.stringContaining("bb harness release-train sync-local") }),
+      ]),
     }));
     expect(harness.registrations.rpcMethods).toEqual(Object.keys(rpcContract));
-    expect(harness.registrations.rpcMethods).toHaveLength(42);
+    expect(harness.registrations.rpcMethods).toHaveLength(53);
     expect(harness.registrations.settingsDescriptors).toEqual({
       defaultLocale: { type: "string", label: "Default language (en or pt)", default: "en" },
     });
@@ -5814,4 +5817,401 @@ it("keeps a promoted legacy Astra reviewer ON when another cascade list is saved
   const saved = await service.team_set_cascade({ list: "workerCascade", entries: [{ modelId: sol, enabled: true }] });
   const astra = saved.cascades.reviewerCascade.filter(({ modelId }) => /astra/.test(modelId));
   expect(astra).toEqual([{ modelId: "codex/gpt-6.3-astra", enabled: true }]);
+});
+
+describe("release train RPCs, auto-discovery and CLI", () => {
+  async function initTempGitRepo(): Promise<{
+    rootDir: string;
+    remoteDir: string;
+    localDir: string;
+    baseSha: string;
+    lotASha: string;
+    lotBSha: string;
+  }> {
+    const { execFileSync } = await import("node:child_process");
+    const rootDir = await mkdtemp(join(tmpdir(), "bb-rt-server-cli-"));
+    const remoteDir = join(rootDir, "remote.git");
+    const localDir = join(rootDir, "local");
+    const git = (cwd: string, args: string[]) =>
+      execFileSync("git", args, { cwd, encoding: "utf8", stdio: ["ignore", "pipe", "pipe"] }).trim();
+
+    await mkdir(remoteDir, { recursive: true });
+    await mkdir(localDir, { recursive: true });
+    git(remoteDir, ["init", "--bare", "--initial-branch=main"]);
+    git(localDir, ["init", "--initial-branch=main"]);
+    git(localDir, ["config", "user.name", "Test User"]);
+    git(localDir, ["config", "user.email", "test@example.com"]);
+    git(localDir, ["remote", "add", "origin", remoteDir]);
+    await writeFile(join(localDir, "README.md"), "base\n", "utf8");
+    git(localDir, ["add", "README.md"]);
+    git(localDir, ["commit", "-m", "base"]);
+    git(localDir, ["push", "-u", "origin", "main"]);
+    const baseSha = git(localDir, ["rev-parse", "HEAD"]);
+
+    git(localDir, ["checkout", "-b", "lot-a", baseSha]);
+    await mkdir(join(localDir, "src"), { recursive: true });
+    await writeFile(join(localDir, "src/a.ts"), "export const a = 1;\n", "utf8");
+    git(localDir, ["add", "src/a.ts"]);
+    git(localDir, ["commit", "-m", "lot-a"]);
+    const lotASha = git(localDir, ["rev-parse", "HEAD"]);
+
+    git(localDir, ["checkout", "-b", "lot-b", baseSha]);
+    await mkdir(join(localDir, "src"), { recursive: true });
+    await writeFile(join(localDir, "src/b.ts"), "export const b = 2;\n", "utf8");
+    git(localDir, ["add", "src/b.ts"]);
+    git(localDir, ["commit", "-m", "lot-b"]);
+    const lotBSha = git(localDir, ["rev-parse", "HEAD"]);
+
+    git(localDir, ["checkout", "main"]);
+    return { rootDir, remoteDir, localDir, baseSha, lotASha, lotBSha };
+  }
+
+  it("exposes standalone config, optimistic revision conflict, upsert (UI & repo) and reset", async () => {
+    const storageDir = await mkdtemp(join(tmpdir(), "bb-rt-store-"));
+    try {
+      const { service } = setup(undefined, { storageDir });
+      const initial = rpcContract.release_train_config_get.output.parse(
+        await service.release_train_config_get(null),
+      );
+      expect(initial.configRevision).toBe(0);
+      expect(initial.capabilities).toEqual({
+        mode: "standalone",
+        availableCrewIntegrators: [],
+        availableGraphs: [],
+      });
+
+      const uiSaved = rpcContract.release_train_config_upsert.output.parse(
+        await service.release_train_config_upsert({
+          projectId: "demo-app",
+          expectedRevision: 0,
+          config: {
+            mode: "propose",
+            executor: "deterministic-git",
+            crew: "",
+            memberAddress: "",
+            graphId: "",
+            modelOverride: "",
+            externalProgram: "",
+            externalArgs: "",
+            externalTimeoutMs: 300_000,
+            strategy: "streaming-train-pr",
+            minLots: 2,
+            maxLots: 5,
+            maxWaitMinutes: 8,
+            quiescenceSeconds: 60,
+            riskGlobs: "(?:^|/)billing/",
+            attestation: true,
+            bisect: true,
+            syncFfOnly: true,
+            blackouts: "",
+            guards: "",
+            verifyCommand: "",
+          },
+        }),
+      );
+      expect(uiSaved.configRevision).toBe(1);
+      expect(uiSaved.projects.find((p) => p.id === "demo-app")?.config).toMatchObject({
+        mode: "propose",
+        maxLots: 5,
+        maxWaitMinutes: 8,
+      });
+
+      await expect(
+        service.release_train_config_upsert({
+          projectId: "demo-app",
+          expectedRevision: 0,
+          config: uiSaved.rawProjects["demo-app"],
+        }),
+      ).rejects.toThrow(/revision conflict/i);
+
+      const reset = rpcContract.release_train_config_reset.output.parse(
+        await service.release_train_config_reset({ projectId: "demo-app", expectedRevision: 1 }),
+      );
+      expect(reset.configRevision).toBe(2);
+      expect(reset.rawProjects["demo-app"]).toBeUndefined();
+    } finally {
+      await rm(storageDir, { recursive: true, force: true });
+    }
+  });
+
+  it("auto-discovers enhanced capabilities when crew integrators and graph-studio flows exist", async () => {
+    const storageDir = await mkdtemp(join(tmpdir(), "bb-rt-cap-"));
+    try {
+      const { service } = setup(
+        {
+          listPlugins: async () => [
+            { id: "crew", enabled: true, status: "running", version: "1.0.0" },
+            { id: "graph-studio", enabled: true, status: "running", version: "1.0.0" },
+          ],
+          callPluginRpc: async <T>(pluginId: string, method: string) => {
+            if (pluginId === "crew" && method === "projectOverview") {
+              return {
+                crews: [
+                  {
+                    name: "delivery-crew",
+                    status: "running",
+                    members: [
+                      { key: "integrator-main", role: "integrator" },
+                      { key: "worker-1", role: "worker" },
+                    ],
+                  },
+                ],
+              } as T;
+            }
+            return {} as T;
+          },
+        },
+        {
+          storageDir,
+          listDiscoveredProjects: async () => ({
+            projects: [{ prefix: "APP", name: "App", bbProjectId: "app-1", repo: "/work/app" }],
+            warnings: [],
+          }),
+          listGraphStudioGraphs: async () => [
+            { id: "release-pipeline", name: "Release Pipeline" },
+            { id: "nightly-audit", name: "Nightly Audit" },
+          ] as unknown as Awaited<ReturnType<NonNullable<Parameters<typeof rawCreateHarnessService>[0]["listGraphStudioGraphs"]>>>,
+        },
+      );
+      const cfg = await service.release_train_config_get(null);
+      expect(cfg.capabilities.mode).toBe("enhanced");
+      expect(cfg.capabilities.availableCrewIntegrators).toContain("delivery-crew/integrator-main");
+      expect(cfg.capabilities.availableGraphs).toEqual(expect.arrayContaining(["release-pipeline", "nightly-audit"]));
+    } finally {
+      await rm(storageDir, { recursive: true, force: true });
+    }
+  });
+
+  it("supports ingest, evaluate, compose, bisect, actions, metrics, sync-local and lightweight overview runtime", async () => {
+    const gitFixture = await initTempGitRepo();
+    const storageDir = await mkdtemp(join(tmpdir(), "bb-rt-flow-"));
+    try {
+      const { service } = setup(undefined, { storageDir });
+      const cli = (argv: string[]) => runHarnessCli([...argv, "--json"], { service, cwd: gitFixture.rootDir });
+
+      // 1. CLI config & set
+      const cfgRes = await cli(["release-train", "config"]);
+      expect(cfgRes.exitCode, cfgRes.stderr).toBe(0);
+      expect(JSON.parse(cfgRes.stdout!).capabilities.mode).toBe("standalone");
+
+      const setRes = await cli([
+        "release-train", "set", "demo-repo",
+        "--preset", "propose-manual",
+        "--min-lots", "2",
+        "--max-lots", "4",
+        "--max-wait", "10",
+        "--quiescence", "0",
+        "--branch", "main",
+        "--sync-ff-only", "true",
+      ]);
+      expect(setRes.exitCode, setRes.stderr).toBe(0);
+      expect(JSON.parse(setRes.stdout!).rawProjects["demo-repo"]).toMatchObject({
+        mode: "propose",
+        targetBranch: "main",
+        window: { minLots: 2, maxLots: 4, maxWaitMinutes: 10, quiescenceSeconds: 0 },
+      });
+
+      // 2. Ingest two lots via manifest files
+      const manifestA = join(gitFixture.rootDir, "lot-a.json");
+      const manifestB = join(gitFixture.rootDir, "lot-b.json");
+      await writeFile(manifestA, JSON.stringify({
+        id: "lot-a",
+        taskKey: "EX-10",
+        baseSha: gitFixture.baseSha,
+        headSha: gitFixture.lotASha,
+        bundleDigest: "a".repeat(64),
+        compositeTree: "1".repeat(40),
+        ownedPaths: ["src/a.ts"],
+        c1Count: 0,
+        securityActive: [],
+      }), "utf8");
+      await writeFile(manifestB, JSON.stringify({
+        id: "lot-b",
+        taskKey: "EX-11",
+        baseSha: gitFixture.baseSha,
+        headSha: gitFixture.lotBSha,
+        bundleDigest: "b".repeat(64),
+        compositeTree: "2".repeat(40),
+        ownedPaths: ["src/b.ts"],
+        c1Count: 0,
+        securityActive: [],
+      }), "utf8");
+
+      const ingestA = await cli([
+        "release-train", "ingest", "--manifest", manifestA, "--project", "demo-repo", "--repo", gitFixture.localDir,
+      ]);
+      expect(ingestA.exitCode, ingestA.stderr).toBe(0);
+      expect(JSON.parse(ingestA.stdout!)).toMatchObject({ ok: true, ingested: true, pendingCount: 1 });
+
+      const ingestB = await cli([
+        "release-train", "ingest", "--manifest", manifestB, "--project", "demo-repo", "--repo", gitFixture.localDir,
+      ]);
+      expect(ingestB.exitCode, ingestB.stderr).toBe(0);
+      expect(JSON.parse(ingestB.stdout!)).toMatchObject({ ok: true, ingested: true, pendingCount: 2 });
+
+      // 3. Evaluate (mode=propose -> opens deduplicated attention item)
+      const evalRes = await cli(["release-train", "evaluate", "--project", "demo-repo", "--active-runs", "0"]);
+      expect(evalRes.exitCode, evalRes.stderr).toBe(0);
+      const evalBody = JSON.parse(evalRes.stdout!);
+      expect(evalBody.ok).toBe(true);
+      expect(evalBody.evaluated[0].action).toBe("proposed");
+      const trainId: string = evalBody.evaluated[0].trainId;
+      expect(trainId).toMatch(/^tr-/);
+
+      const attention = await service.attention_list({ status: "open" });
+      expect(attention.items.some((item) => item.dedupeKey === `release-train:${trainId}`)).toBe(true);
+
+      // 4. Overview runtime includes lightweight releaseTrains (< 4 KiB)
+      const runtimeRes = rpcContract.get_overview_runtime.output.parse(
+        await service.get_overview_runtime({ refresh: true }),
+      );
+      expect(runtimeRes.releaseTrains).toBeDefined();
+      expect(runtimeRes.releaseTrains?.length).toBeGreaterThanOrEqual(1);
+      expect(Buffer.byteLength(JSON.stringify(runtimeRes.releaseTrains), "utf8")).toBeLessThan(4096);
+
+      // 5. Compose dry-run in object store
+      const composeRes = await cli([
+        "release-train", "compose", "--train", trainId, "--project", "demo-repo", "--repo", gitFixture.localDir, "--base-sha", gitFixture.baseSha,
+      ]);
+      expect(composeRes.exitCode, composeRes.stderr).toBe(0);
+      const composed = JSON.parse(composeRes.stdout!);
+      expect(composed.includedLots).toHaveLength(2);
+      expect(composed.compositeSha).toMatch(/^[0-9a-f]{40}$/);
+      expect(composed.trainBranch).toBe(`refs/heads/train/${trainId}`);
+
+      // 6. Bisect: external failure NEVER bisects; internal with failing-files identifies culprit
+      const bisectExt = await cli([
+        "release-train", "bisect", "--train", trainId, "--failure-kind", "external", "--failing-files", "src/a.ts",
+      ]);
+      expect(bisectExt.exitCode, bisectExt.stderr).toBe(0);
+      expect(JSON.parse(bisectExt.stdout!)).toMatchObject({ action: "park-external", culpritLotIds: [] });
+
+      const bisectInt = await cli([
+        "release-train", "bisect", "--train", trainId, "--failure-kind", "internal", "--failing-files", "src/b.ts",
+      ]);
+      expect(bisectInt.exitCode, bisectInt.stderr).toBe(0);
+      expect(JSON.parse(bisectInt.stdout!)).toMatchObject({
+        action: "test-subset",
+        suspectedCulprit: "lot-b",
+        strategy: "speculative-o1",
+      });
+
+      // 7. Pause, resume, promote, exclude, status, metrics
+      expect((await cli(["release-train", "pause", "demo-repo"])).exitCode).toBe(0);
+      const statusPaused = JSON.parse((await cli(["release-train", "status", "--project", "demo-repo"])).stdout!);
+      expect(statusPaused.trains[0].paused).toBe(true);
+
+      expect((await cli(["release-train", "resume", "demo-repo"])).exitCode).toBe(0);
+      expect((await cli(["release-train", "promote", "demo-repo", "--lot", "lot-a"])).exitCode).toBe(0);
+      expect((await cli(["release-train", "exclude", "demo-repo", "--lot", "lot-b"])).exitCode).toBe(0);
+
+      const statusAfterExclude = JSON.parse((await cli(["release-train", "status", "--project", "demo-repo"])).stdout!);
+      expect(statusAfterExclude.trains[0].lots.map((l: { id: string }) => l.id)).toEqual(["lot-a"]);
+
+      const metricsRes = await cli(["release-train", "metrics", "--project", "demo-repo"]);
+      expect(metricsRes.exitCode, metricsRes.stderr).toBe(0);
+      expect(JSON.parse(metricsRes.stdout!)).toMatchObject({
+        trainsCompleted: 0,
+        lotsDelivered: 0,
+        prsSaved: 0,
+      });
+
+      // 8. Sync-local (--ff-only on real temp git repo)
+      const syncRes = await cli([
+        "release-train", "sync-local", "--repo", gitFixture.localDir, "--branch", "main", "--remote", "origin",
+      ]);
+      expect(syncRes.exitCode, syncRes.stderr).toBe(0);
+      expect(JSON.parse(syncRes.stdout!)).toMatchObject({ status: "already-up-to-date", reason: null });
+
+      // Dirty tree -> skipped (never --force)
+      await writeFile(join(gitFixture.localDir, "dirty.txt"), "dirty\n", "utf8");
+      const syncDirty = await cli([
+        "release-train", "sync-local", "--repo", gitFixture.localDir, "--branch", "main",
+      ]);
+      expect(syncDirty.exitCode, syncDirty.stderr).toBe(0);
+      expect(JSON.parse(syncDirty.stdout!)).toMatchObject({ status: "skipped", reason: "dirty" });
+
+      // 9. Reset via CLI
+      const resetCli = await cli(["release-train", "reset", "demo-repo"]);
+      expect(resetCli.exitCode, resetCli.stderr).toBe(0);
+      expect(JSON.parse(resetCli.stdout!).rawProjects["demo-repo"]).toBeUndefined();
+    } finally {
+      await rm(gitFixture.rootDir, { recursive: true, force: true });
+      await rm(storageDir, { recursive: true, force: true });
+    }
+  });
+
+  it("evaluates all active projects when --project is omitted, flushes via CLI, rejects unsafe paths, and persists bisect scopes across restart", async () => {
+    const gitFixture = await initTempGitRepo();
+    const storageDir = await mkdtemp(join(tmpdir(), "bb-rt-restart-"));
+    try {
+      const kv = memoryKv();
+      const store = createHarnessStore(kv);
+      const service1 = createHarnessService({
+        store,
+        storageDir,
+        releaseTrainDeps: {
+          ensurePullRequest: async ({ headBranch }) => ({
+            ok: true,
+            prNumber: 42,
+            prUrl: `https://example.test/pr/${headBranch}`,
+            merged: false,
+          }),
+        },
+      });
+      const cli1 = (argv: string[]) => runHarnessCli([...argv, "--json"], { service: service1, cwd: gitFixture.rootDir });
+
+      // Configure two projects: one active (propose), one off
+      expect((await cli1(["release-train", "set", "active-proj", "--preset", "propose-manual", "--quiescence", "0", "--min-lots", "1"])).exitCode).toBe(0);
+      expect((await cli1(["release-train", "set", "off-proj", "--preset", "off"])).exitCode).toBe(0);
+
+      // Reject sensitive manifest path
+      const badIngest = await cli1(["release-train", "ingest", "--manifest", ".env", "--project", "active-proj", "--repo", gitFixture.localDir]);
+      expect(badIngest.exitCode).toBe(1);
+
+      const manifestA = join(gitFixture.rootDir, "restart-a.json");
+      const manifestB = join(gitFixture.rootDir, "restart-b.json");
+      await writeFile(manifestA, JSON.stringify({
+        id: "r-a", taskKey: "EX-20", baseSha: gitFixture.baseSha, headSha: gitFixture.lotASha,
+        bundleDigest: "c".repeat(64), compositeTree: "3".repeat(40), ownedPaths: ["src/a.ts"], c1Count: 0, securityActive: [],
+      }), "utf8");
+      await writeFile(manifestB, JSON.stringify({
+        id: "r-b", taskKey: "EX-21", baseSha: gitFixture.baseSha, headSha: gitFixture.lotBSha,
+        bundleDigest: "d".repeat(64), compositeTree: "4".repeat(40), ownedPaths: ["src/b.ts"], c1Count: 0, securityActive: [],
+      }), "utf8");
+
+      expect((await cli1(["release-train", "ingest", "--manifest", manifestA, "--project", "active-proj", "--repo", gitFixture.localDir])).exitCode).toBe(0);
+      expect((await cli1(["release-train", "ingest", "--manifest", manifestB, "--project", "active-proj", "--repo", gitFixture.localDir])).exitCode).toBe(0);
+
+      // Evaluate ALL projects (no --project): only active-proj is evaluated, off-proj skipped
+      const evalAll = await cli1(["release-train", "evaluate"]);
+      expect(evalAll.exitCode, evalAll.stderr).toBe(0);
+      const evalAllBody = JSON.parse(evalAll.stdout!);
+      expect(evalAllBody.evaluated.map((e: { projectId: string }) => e.projectId)).toEqual(["active-proj"]);
+      const trainId: string = evalAllBody.evaluated[0].trainId;
+
+      // Fresh service instance pointing to the same KV & storageDir (simulates restart)
+      const service2 = createHarnessService({ store, storageDir });
+      const cli2 = (argv: string[]) => runHarnessCli([...argv, "--json"], { service: service2, cwd: gitFixture.rootDir });
+
+      // Bisect recovers ownedPaths from persisted state.json on disk
+      const bisectRestart = await cli2([
+        "release-train", "bisect", "--train", trainId, "--failure-kind", "internal", "--failing-files", "src/a.ts",
+      ]);
+      expect(bisectRestart.exitCode, bisectRestart.stderr).toBe(0);
+      expect(JSON.parse(bisectRestart.stdout!)).toMatchObject({
+        action: "test-subset",
+        suspectedCulprit: "r-a",
+        strategy: "speculative-o1",
+      });
+
+      // Flush via CLI succeeds
+      const flushRes = await cli1(["release-train", "flush", "active-proj"]);
+      expect(flushRes.exitCode, flushRes.stderr).toBe(0);
+      expect(JSON.parse(flushRes.stdout!).trains).toHaveLength(2);
+    } finally {
+      await rm(gitFixture.rootDir, { recursive: true, force: true });
+      await rm(storageDir, { recursive: true, force: true });
+    }
+  });
 });

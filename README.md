@@ -63,6 +63,18 @@ Items that need you in an installed `crew` (`needsYou`) appear in the same inbox
 
 Manifests, receipts, the review and archive commands, and the rework rules are described in the guides: [How it works (EN)](docs/HOW-IT-WORKS.md#dispatch-and-review) and [Como funciona (PT)](docs/HOW-IT-WORKS.pt.md#despacho-e-revisão).
 
+## Release Train
+
+Batch verified lots into one delivery with `bb harness release-train ...` (modes `off`/`propose`/`auto`, 4 presets, 5 pluggable delivery executors). Details: [How it works](docs/HOW-IT-WORKS.md#release-train-output-batcher--merge-queue) and [Como funciona](docs/HOW-IT-WORKS.pt.md).
+
+| Command | Result |
+| --- | --- |
+| `bb harness release-train status` | Mode, queue and open window |
+| `bb harness release-train set <projectId> --preset <preset>` | Apply a preset (`off`, `direct`, `streaming-train`, `propose-manual`) |
+| `bb harness release-train metrics --json` | Deterministic savings |
+
+The Overview tab shows the `ReleaseTrainCard`; the Parameters tab holds `ReleaseTrainSettings`.
+
 ## Installation
 
 Once the release appears in BB Community, install it and inspect its settings.

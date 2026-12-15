@@ -64,6 +64,28 @@ import {
   resolveUnitWorkspace,
   type DispatchManifest, type DispatchReceiptPayload, type PrepareDispatchReady,
 } from "./src/dispatch";
+import {
+  BlackoutWindowSchema,
+  CommandSpecSchema,
+  composeTrainInObjectStore,
+  computeRepoTargetHash,
+  createDefaultRepoConfig,
+  createReleaseTrainEngine,
+  defaultGitRunner,
+  DeliveryExecutorSchema,
+  IntegrationStrategySchema,
+  LotRiskClassSchema,
+  planNextBisectionStep,
+  PreMergeGuardSchema,
+  ReleaseTrainModeSchema,
+  ReleaseTrainRepoConfigSchema,
+  type BisectLot,
+  type DeliveryExecutor,
+  type ExecutorDeps,
+  type ReleaseTrainRepoConfig,
+  type ReleaseTrainStatusEntry,
+  type ReleaseTrainTimerScheduler,
+} from "./src/release-train";
 
 const integrationSchema = z.object({
   id: z.enum(["crew", "firstmate-crew", "account-pool-balanced", "graph-studio"]),
@@ -102,6 +124,128 @@ const activeGraphRunSchema = z.object({
   startedAt: z.string().nullable(),
 });
 const MAX_ACTIVE_GRAPH_RUNS = 6;
+const MAX_OVERVIEW_RELEASE_TRAINS_BYTES = 4096;
+const MAX_RELEASE_TRAIN_MANIFEST_BYTES = 512 * 1024;
+const trainStateSchema = z.enum(["idle", "collecting", "verifying", "bisecting", "paused", "guard-blocked"]);
+const trainLotSchema = z.object({
+  id: z.string(),
+  taskKey: z.string(),
+  headSha: z.string(),
+  risk: LotRiskClassSchema,
+  ageMinutes: z.number(),
+  mergeTreeOk: z.boolean().nullable(),
+});
+const trainGuardSchema = z.object({
+  id: z.string(),
+  label: z.string(),
+  ok: z.boolean(),
+});
+const trainViewSchema = z.object({
+  projectId: z.string(),
+  projectName: z.string(),
+  mode: ReleaseTrainModeSchema,
+  state: trainStateSchema,
+  collected: z.number(),
+  maxLots: z.number(),
+  paused: z.boolean(),
+  guards: z.array(trainGuardSchema),
+  localTruthMinutes: z.number().nullable(),
+  lots: z.array(trainLotSchema),
+});
+const releaseTrainMetricsSchema = z.object({
+  trainsCompleted: z.number(),
+  trainsFailed: z.number(),
+  lotsDelivered: z.number(),
+  lotsEvictedByBisect: z.number(),
+  lotsDeferredConflict: z.number(),
+  prsSaved: z.number(),
+  deploysSaved: z.number(),
+  verifyRunsSaved: z.number(),
+  totalLeadTimeMs: z.number(),
+  avgLeadTimeMs: z.number(),
+  totalComposeMs: z.number(),
+  lastDeliveredAt: z.string().nullable(),
+  lastLocalSyncStatus: z.enum(["synced", "already-up-to-date", "skipped"]).nullable(),
+});
+const deliveryExecutorIdSchema = z.enum([
+  "deterministic-git",
+  "ephemeral-integrator-thread",
+  "crew-member",
+  "graph-studio-flow",
+  "external-command",
+]);
+const trainProjectConfigSchema = z.strictObject({
+  mode: ReleaseTrainModeSchema,
+  executor: deliveryExecutorIdSchema,
+  crew: z.string(),
+  memberAddress: z.string(),
+  graphId: z.string(),
+  modelOverride: z.string(),
+  externalProgram: z.string(),
+  externalArgs: z.string(),
+  externalTimeoutMs: z.number().int().min(1000).max(3_600_000),
+  strategy: IntegrationStrategySchema,
+  minLots: z.number().int().min(1).max(12),
+  maxLots: z.number().int().min(1).max(12),
+  maxWaitMinutes: z.number().int().min(1).max(60),
+  quiescenceSeconds: z.number().int().min(0).max(600),
+  riskGlobs: z.string(),
+  attestation: z.boolean(),
+  bisect: z.boolean(),
+  syncFfOnly: z.boolean(),
+  blackouts: z.string(),
+  guards: z.string(),
+  verifyCommand: z.string(),
+});
+type TrainProjectConfigShape = z.infer<typeof trainProjectConfigSchema>;
+const trainSettingsProjectSchema = z.object({
+  id: z.string(),
+  name: z.string(),
+  config: trainProjectConfigSchema,
+});
+const trainCapabilitiesSchema = z.object({
+  mode: z.enum(["standalone", "enhanced"]),
+  availableCrewIntegrators: z.array(z.string()),
+  availableGraphs: z.array(z.string()),
+});
+const releaseTrainConfigResultSchema = z.object({
+  configRevision: z.number().int().nonnegative(),
+  projects: z.array(trainSettingsProjectSchema),
+  capabilities: trainCapabilitiesSchema,
+  rawProjects: z.record(z.string(), ReleaseTrainRepoConfigSchema),
+});
+const releaseTrainStatusResultSchema = z.object({
+  trains: z.array(trainViewSchema),
+  metrics: releaseTrainMetricsSchema,
+  nextWakeAtMs: z.number().nullable().optional(),
+});
+const releaseTrainActionSchema = z.enum(["flush", "pause", "resume", "exclude", "promote"]);
+const releaseTrainSyncResultSchema = z.object({
+  status: z.enum(["synced", "already-up-to-date", "skipped"]),
+  reason: z.enum(["wrong-branch", "dirty", "diverged", "fetch-failed"]).nullable(),
+  headBefore: z.string().nullable(),
+  headAfter: z.string().nullable(),
+  originSha: z.string().nullable(),
+});
+const releaseTrainLotInputSchema = z.object({
+  id: z.string().trim().min(1),
+  taskKey: z.string().trim().min(1),
+  baseSha: z.string().regex(/^[0-9a-f]{40}$/i),
+  headSha: z.string().regex(/^[0-9a-f]{40}$/i),
+  bundleDigest: z.string().default(""),
+  ownedPaths: z.array(z.string().trim().min(1)).min(1),
+  manifestDigest: z.string().trim().min(1).optional(),
+  compositeTree: z.string().regex(/^[0-9a-f]{40}$/i).optional(),
+  sealedAtMs: z.number().int().nonnegative().optional(),
+  files: z.number().int().nonnegative().optional(),
+  lines: z.number().int().nonnegative().optional(),
+  urgent: z.boolean().optional(),
+  passedCount: z.number().int().nonnegative().optional(),
+  c1Count: z.number().int().nonnegative().default(0),
+  securityActive: z.array(z.string()).default([]),
+  pesado: z.record(z.string(), z.unknown()).optional(),
+  attestation: z.record(z.string(), z.unknown()).optional(),
+});
 const telemetrySchema = z.object({
   total: z.number(),
   byVariant: z.record(triageVariantSchema, z.number()),
@@ -296,6 +440,7 @@ export const rpcContract = defineRpcContract({
       poolCapacity: poolCapacitySchema,
       /** `null` when Graph Studio cannot be read; the card is hidden then. */
       activeGraphRuns: z.array(activeGraphRunSchema).max(MAX_ACTIVE_GRAPH_RUNS).nullable(),
+      releaseTrains: z.array(trainViewSchema).nullable().optional(),
       integrationsState: z.enum(["ready", "error"]),
       detail: z.string().optional(),
     }),
@@ -547,6 +692,171 @@ export const rpcContract = defineRpcContract({
   attention_clear_resolved: {
     input: z.null(),
     output: z.object({ removed: z.number().int().nonnegative(), summary: AttentionSummarySchema }),
+  },
+  release_train_config_get: {
+    input: z.union([z.null(), z.object({ projectId: z.string().trim().min(1).optional() })]),
+    output: releaseTrainConfigResultSchema,
+  },
+  release_train_config_upsert: {
+    input: z.object({
+      projectId: z.string().trim().min(1).max(128),
+      config: z.union([ReleaseTrainRepoConfigSchema, trainProjectConfigSchema]),
+      expectedRevision: z.number().int().nonnegative().optional(),
+      repo: z.string().trim().min(1).optional(),
+    }),
+    output: releaseTrainConfigResultSchema,
+  },
+  release_train_config_reset: {
+    input: z.object({
+      projectId: z.string().trim().min(1).max(128),
+      expectedRevision: z.number().int().nonnegative().optional(),
+    }),
+    output: releaseTrainConfigResultSchema,
+  },
+  release_train_status: {
+    input: z.union([z.null(), z.object({ projectId: z.string().trim().min(1).optional() })]),
+    output: releaseTrainStatusResultSchema,
+  },
+  release_train_metrics: {
+    input: z.union([z.null(), z.object({ projectId: z.string().trim().min(1).optional() })]),
+    output: releaseTrainMetricsSchema.extend({
+      byProject: z.record(z.string(), releaseTrainMetricsSchema),
+    }),
+  },
+  release_train_action: {
+    input: z.object({
+      action: releaseTrainActionSchema,
+      projectId: z.string().trim().min(1).max(128),
+      lotId: z.string().trim().min(1).optional(),
+      repo: z.string().trim().min(1).optional(),
+      baseSha: z.string().regex(/^[0-9a-f]{40}$/i).optional(),
+    }),
+    output: releaseTrainStatusResultSchema,
+  },
+  release_train_ingest: {
+    input: z.object({
+      manifestPath: z.string().trim().min(1).optional(),
+      waveRoot: z.string().trim().min(1).optional(),
+      projectId: z.string().trim().min(1).max(128).optional(),
+      projectName: z.string().trim().min(1).max(128).optional(),
+      repo: z.string().trim().min(1).optional(),
+      targetBranch: z.string().trim().min(1).max(128).optional(),
+      lot: releaseTrainLotInputSchema.optional(),
+    }),
+    output: z.object({
+      ok: z.literal(true),
+      projectId: z.string(),
+      repo: z.string(),
+      ingested: z.boolean(),
+      deduplicated: z.boolean(),
+      pendingCount: z.number().int().nonnegative(),
+      lot: z.object({
+        id: z.string(),
+        taskKey: z.string(),
+        headSha: z.string(),
+        manifestDigest: z.string(),
+      }),
+    }),
+  },
+  release_train_evaluate: {
+    input: z.union([
+      z.null(),
+      z.object({
+        projectId: z.string().trim().min(1).max(128).optional(),
+        repo: z.string().trim().min(1).optional(),
+        activeRepoRuns: z.number().int().nonnegative().optional(),
+        baseSha: z.string().regex(/^[0-9a-f]{40}$/i).optional(),
+      }),
+    ]),
+    output: z.object({
+      ok: z.literal(true),
+      evaluated: z.array(z.object({
+        projectId: z.string(),
+        repo: z.string(),
+        action: z.enum(["noop", "wait", "proposed", "executed"]),
+        reason: z.string(),
+        trainId: z.string().optional(),
+        dedupeKey: z.string().optional(),
+        nextWakeAtMs: z.number().nullable(),
+        refusedOverrides: z.array(z.string()),
+      })),
+    }),
+  },
+  release_train_compose: {
+    input: z.object({
+      trainId: z.string().trim().min(1).max(128).optional(),
+      projectId: z.string().trim().min(1).max(128).optional(),
+      repo: z.string().trim().min(1).optional(),
+      baseSha: z.string().regex(/^[0-9a-f]{40}$/i).optional(),
+    }),
+    output: z.object({
+      trainId: z.string(),
+      trainBranch: z.string(),
+      compositeSha: z.string(),
+      compositeTree: z.string(),
+      includedLots: z.array(z.object({
+        id: z.string(),
+        taskKey: z.string(),
+        headSha: z.string(),
+        mergeCommitSha: z.string(),
+        changedPaths: z.array(z.string()),
+      })),
+      deferredConflicts: z.array(z.object({
+        lotId: z.string(),
+        kind: z.enum(["conflict-with-main", "conflict-with-batch-sibling"]),
+        conflictedPaths: z.array(z.string()),
+      })),
+      mainConflicts: z.array(z.object({
+        lotId: z.string(),
+        kind: z.enum(["conflict-with-main", "conflict-with-batch-sibling"]),
+        conflictedPaths: z.array(z.string()),
+      })),
+    }),
+  },
+  release_train_bisect: {
+    input: z.object({
+      trainId: z.string().trim().min(1).max(128),
+      projectId: z.string().trim().min(1).max(128).optional(),
+      failureKind: z.enum(["internal", "external"]),
+      failingFiles: z.array(z.string()).default([]),
+      activeLots: z.array(z.object({
+        id: z.string().trim().min(1),
+        ownedPaths: z.array(z.string()),
+      })).optional(),
+      history: z.object({
+        attempts: z.number().int().nonnegative().default(0),
+        depth: z.number().int().nonnegative().default(0),
+        triedSuspects: z.array(z.string()).default([]),
+        leftPassed: z.boolean().optional(),
+        bothHalvesPassed: z.boolean().optional(),
+      }).optional(),
+    }),
+    output: z.object({
+      trainId: z.string(),
+      action: z.enum([
+        "park-external",
+        "evict-culprit",
+        "test-subset",
+        "promote-and-recompose-remainder",
+        "park-flaky-or-budget",
+      ]),
+      culpritLotIds: z.array(z.string()).optional(),
+      culpritLotId: z.string().optional(),
+      subset: z.array(z.object({ id: z.string(), ownedPaths: z.array(z.string()) })).optional(),
+      suspectedCulprit: z.string().nullable().optional(),
+      strategy: z.enum(["speculative-o1", "binary-split"]).optional(),
+      promote: z.array(z.object({ id: z.string(), ownedPaths: z.array(z.string()) })).optional(),
+      recompose: z.array(z.object({ id: z.string(), ownedPaths: z.array(z.string()) })).optional(),
+      reason: z.string().optional(),
+    }),
+  },
+  release_train_sync_local: {
+    input: z.object({
+      repo: z.string().trim().min(1),
+      branch: z.string().trim().min(1).max(128),
+      remote: z.string().trim().min(1).max(64).optional(),
+    }),
+    output: releaseTrainSyncResultSchema,
   },
 });
 
@@ -2212,6 +2522,9 @@ export function createHarnessService({
   runtimeTtlMs = RUNTIME_TTL_MS,
   runtimeTimeoutMs = RUNTIME_TIMEOUT_MS,
   monitorThreadAlive,
+  storageDir = null,
+  releaseTrainDeps,
+  releaseTrainTimerScheduler,
 }: {
   store: ReturnType<typeof createHarnessStore>;
   probe?: BbRuntimeProbe;
@@ -2233,7 +2546,364 @@ export function createHarnessService({
   runtimeTimeoutMs?: number;
   /** Liveness reader for the Context Monitor filter (`false` = archived/deleted). Without it the filter is off (fail-open). */
   monitorThreadAlive?: (threadId: string) => Promise<boolean | null>;
+  /** Optional directory for durable Release Train queue/lock state. Defaults to an isolated temp dir when omitted. */
+  storageDir?: string | null;
+  /** Optional executor dependencies for Release Train delivery (git/PR/crew/graph/exec). */
+  releaseTrainDeps?: ExecutorDeps;
+  /** Optional one-shot timer scheduler for Release Train window wake-ups. */
+  releaseTrainTimerScheduler?: ReleaseTrainTimerScheduler;
 }) {
+  const releaseTrainStorageDir = storageDir?.trim() || join(tmpdir(), "bb-harness-release-train", randomUUID());
+  const releaseTrainRepos = new Map<string, { repo: string; projectName?: string }>();
+  const releaseTrainLotScopes = new Map<string, Map<string, string[]>>();
+  const releaseTrainEngine = createReleaseTrainEngine({
+    storageDir: releaseTrainStorageDir,
+    getConfig: () => store.getReleaseTrainConfig(),
+    nowMs: now,
+    deps: releaseTrainDeps,
+    timerScheduler: releaseTrainTimerScheduler,
+    attentionSink: {
+      async publish(event) {
+        await handlers.attention_add({
+          kind: "decision",
+          severity: "high",
+          title: event.title,
+          detail: event.summary,
+          options: event.options,
+          dedupeKey: event.dedupeKey,
+          source: "wave",
+        });
+      },
+    },
+  });
+
+  function repoConfigToUiConfig(cfg: ReleaseTrainRepoConfig): TrainProjectConfigShape {
+    return {
+      mode: cfg.mode,
+      executor: cfg.deliveryExecutor.kind,
+      crew: cfg.deliveryExecutor.kind === "crew-member" ? cfg.deliveryExecutor.crew : "",
+      memberAddress: cfg.deliveryExecutor.kind === "crew-member" ? cfg.deliveryExecutor.memberAddress : "",
+      graphId: cfg.deliveryExecutor.kind === "graph-studio-flow" ? cfg.deliveryExecutor.graphId : "",
+      modelOverride: cfg.deliveryExecutor.kind === "ephemeral-integrator-thread" ? (cfg.deliveryExecutor.modelOverride ?? "") : "",
+      externalProgram: cfg.deliveryExecutor.kind === "external-command" ? cfg.deliveryExecutor.program : "",
+      externalArgs: cfg.deliveryExecutor.kind === "external-command" ? cfg.deliveryExecutor.args.join("\n") : "",
+      externalTimeoutMs: cfg.deliveryExecutor.kind === "external-command" ? cfg.deliveryExecutor.timeoutMs : 300_000,
+      strategy: cfg.integrationStrategy,
+      minLots: cfg.window.minLots,
+      maxLots: cfg.window.maxLots,
+      maxWaitMinutes: cfg.window.maxWaitMinutes,
+      quiescenceSeconds: cfg.window.quiescenceSeconds,
+      riskGlobs: cfg.risk.pathClassifiers.criticalPaths.join("\n"),
+      attestation: cfg.risk.trustAttestedDisjoint,
+      bisect: cfg.bisection.enabled,
+      syncFfOnly: cfg.postReleaseLocalSync.enabled,
+      blackouts: cfg.blackoutWindows
+        .map((b) => `${b.id}:${b.appliesToClasses.join(",")}:${b.minutesUtc.map(([s, e]) => `${s}-${e}`).join(",")}`)
+        .join("\n"),
+      guards: cfg.preMergeGuards.map((g) => [g.id, g.program, ...g.args].join(" ")).join("\n"),
+      verifyCommand: cfg.verifyCommand ? [cfg.verifyCommand.program, ...cfg.verifyCommand.args].join(" ") : "",
+    };
+  }
+
+  function uiConfigToRepoConfig(ui: TrainProjectConfigShape, existing?: ReleaseTrainRepoConfig): ReleaseTrainRepoConfig {
+    const base = existing ?? createDefaultRepoConfig();
+    let deliveryExecutor: DeliveryExecutor;
+    if (ui.executor === "crew-member") {
+      deliveryExecutor = DeliveryExecutorSchema.parse({
+        kind: "crew-member",
+        crew: ui.crew.trim(),
+        memberAddress: ui.memberAddress.trim(),
+      });
+    } else if (ui.executor === "graph-studio-flow") {
+      deliveryExecutor = DeliveryExecutorSchema.parse({
+        kind: "graph-studio-flow",
+        graphId: ui.graphId.trim(),
+      });
+    } else if (ui.executor === "ephemeral-integrator-thread") {
+      deliveryExecutor = DeliveryExecutorSchema.parse({
+        kind: "ephemeral-integrator-thread",
+        modelOverride: ui.modelOverride.trim() || null,
+      });
+    } else if (ui.executor === "external-command") {
+      deliveryExecutor = DeliveryExecutorSchema.parse({
+        kind: "external-command",
+        program: ui.externalProgram.trim(),
+        args: ui.externalArgs.split(/\r?\n/).map((line) => line.trim()).filter(Boolean),
+        timeoutMs: ui.externalTimeoutMs,
+      });
+    } else {
+      deliveryExecutor = { kind: "deterministic-git" };
+    }
+
+    const criticalPaths = ui.riskGlobs.split(/\r?\n/).map((line) => line.trim()).filter(Boolean);
+    const verifyTokens = ui.verifyCommand.trim() ? ui.verifyCommand.trim().split(/\s+/) : [];
+    const verifyCommand = verifyTokens.length > 0
+      ? CommandSpecSchema.parse({ program: verifyTokens[0], args: verifyTokens.slice(1) })
+      : null;
+
+    const existingGuards = new Map(base.preMergeGuards.map((g) => [g.id, g]));
+    const preMergeGuards = ui.guards.split(/\r?\n/).map((line) => line.trim()).filter(Boolean).map((line, idx) => {
+      const tokens = line.split(/\s+/);
+      const id = tokens.length >= 2 ? tokens[0] : `guard-${idx + 1}`;
+      const program = tokens.length >= 2 ? tokens[1] : tokens[0];
+      const args = tokens.length >= 2 ? tokens.slice(2) : [];
+      const prev = existingGuards.get(id);
+      return PreMergeGuardSchema.parse({
+        id,
+        program,
+        args,
+        retryExitCodes: prev?.retryExitCodes ?? [],
+        nonOverridableExitCodes: prev?.nonOverridableExitCodes ?? [],
+        timeoutMs: prev?.timeoutMs ?? 60_000,
+      });
+    });
+
+    const blackoutWindows = ui.blackouts.split(/\r?\n/).map((line) => line.trim()).filter(Boolean).map((line) => {
+      const [id, classesRaw, rangesRaw] = line.split(":");
+      const appliesToClasses = (classesRaw ?? "").split(",").map((s) => s.trim()).filter(Boolean);
+      const minutesUtc = (rangesRaw ?? "").split(",").map((s) => s.trim()).filter(Boolean).map((pair) => {
+        const [start, end] = pair.split("-").map((n) => Number(n.trim()));
+        return [start, end] as [number, number];
+      });
+      return BlackoutWindowSchema.parse({ id: (id ?? "").trim(), appliesToClasses, minutesUtc });
+    });
+
+    return ReleaseTrainRepoConfigSchema.parse({
+      ...base,
+      mode: ui.mode,
+      deliveryExecutor,
+      integrationStrategy: ui.strategy,
+      postReleaseLocalSync: {
+        ...base.postReleaseLocalSync,
+        enabled: ui.syncFfOnly,
+      },
+      window: {
+        ...base.window,
+        minLots: ui.minLots,
+        maxLots: ui.maxLots,
+        maxWaitMinutes: ui.maxWaitMinutes,
+        quiescenceSeconds: ui.quiescenceSeconds,
+      },
+      risk: {
+        ...base.risk,
+        trustAttestedDisjoint: ui.attestation,
+        pathClassifiers: {
+          ...base.risk.pathClassifiers,
+          criticalPaths,
+        },
+      },
+      bisection: {
+        ...base.bisection,
+        enabled: ui.bisect,
+      },
+      preMergeGuards,
+      blackoutWindows,
+      verifyCommand,
+    });
+  }
+
+  function toTrainView(entry: ReleaseTrainStatusEntry): z.output<typeof trainViewSchema> {
+    return {
+      projectId: entry.projectId,
+      projectName: entry.projectName,
+      mode: entry.mode,
+      state: entry.state,
+      collected: entry.collected,
+      maxLots: entry.maxLots,
+      paused: entry.paused,
+      guards: entry.guards,
+      localTruthMinutes: entry.localTruthMinutes,
+      lots: entry.lots,
+    };
+  }
+
+  function compactOverviewReleaseTrains(entries: readonly ReleaseTrainStatusEntry[]): z.output<typeof trainViewSchema>[] {
+    let views = entries.filter((entry) => entry.mode !== "off").slice(0, 12).map((entry) => ({
+      ...toTrainView(entry),
+      lots: entry.lots.slice(0, 8),
+    }));
+    while (views.length > 0 && Buffer.byteLength(JSON.stringify(views), "utf8") >= MAX_OVERVIEW_RELEASE_TRAINS_BYTES) {
+      const hasLots = views.some((v) => v.lots.length > 0);
+      if (hasLots) {
+        views = views.map((v) => ({ ...v, lots: v.lots.slice(0, Math.max(0, v.lots.length - 2)) }));
+      } else {
+        views = views.slice(0, views.length - 1);
+      }
+    }
+    return views;
+  }
+
+  async function discoverReleaseTrainCapabilities(): Promise<z.output<typeof trainCapabilitiesSchema>> {
+    const crewIntegrators = new Set<string>();
+    const graphs = new Set<string>();
+    try {
+      const plugins = await probe.listPlugins().catch(() => []);
+      const hasPlugin = (target: string) => plugins.some((p) => {
+        const short = p.id.split("/").at(-1) ?? p.id;
+        return short === target && p.enabled !== false && p.status !== "disabled" && p.status !== "not_installed";
+      });
+
+      const callPluginRpc = typeof probe.callPluginRpc === "function" ? probe.callPluginRpc.bind(probe) : null;
+      if (hasPlugin("crew") && callPluginRpc) {
+        const team = await store.getTeam().catch(() => null);
+        const discovered = team ? (await discoveryList(team).catch(() => ({ projects: [] }))).projects : [];
+        const projectIds = new Set<string>();
+        for (const proj of discovered) {
+          if (proj.bbProjectId) projectIds.add(proj.bbProjectId);
+        }
+        const cfg = await store.getReleaseTrainConfig().catch(() => null);
+        if (cfg) {
+          for (const pid of Object.keys(cfg.projects)) projectIds.add(pid);
+        }
+        await Promise.all([...projectIds].slice(0, 20).map(async (pid) => {
+          try {
+            const overview = await callPluginRpc<unknown>("crew", "projectOverview", { projectId: pid });
+            for (const row of rows(overview, "crews")) {
+              if (!row || typeof row !== "object") continue;
+              const rec = row as Record<string, unknown>;
+              const crewName = typeof rec.name === "string" ? rec.name.trim() : "";
+              if (!crewName || rec.status === "stopped") continue;
+              const members = Array.isArray(rec.members) ? rec.members : [];
+              for (const m of members) {
+                if (!m || typeof m !== "object") continue;
+                const member = m as Record<string, unknown>;
+                const key = typeof member.key === "string" ? member.key.trim() : "";
+                const role = typeof member.role === "string" ? member.role.trim().toLowerCase() : "";
+                if (key && (role === "integrator" || role === "integrador" || /integrat/i.test(key))) {
+                  crewIntegrators.add(`${crewName}/${key}`);
+                }
+              }
+            }
+          } catch {
+            // Fail-open per project
+          }
+        }));
+      }
+
+      if (hasPlugin("graph-studio")) {
+        const listed = await listGraphStudioGraphs().catch(() => null);
+        if (Array.isArray(listed)) {
+          for (const entry of listed) {
+            if (typeof entry === "string" && entry.trim()) {
+              graphs.add(entry.trim());
+            } else if (entry && typeof entry === "object") {
+              const rec = entry as Record<string, unknown>;
+              const id = typeof rec.id === "string" ? rec.id.trim()
+                : typeof rec.graphId === "string" ? rec.graphId.trim()
+                  : typeof rec.name === "string" ? rec.name.trim() : "";
+              if (id) graphs.add(id);
+            }
+          }
+        }
+      }
+    } catch {
+      // Fail-open: standalone mode
+    }
+    const availableCrewIntegrators = [...crewIntegrators].sort();
+    const availableGraphs = [...graphs].sort();
+    return {
+      mode: availableCrewIntegrators.length > 0 || availableGraphs.length > 0 ? "enhanced" : "standalone",
+      availableCrewIntegrators,
+      availableGraphs,
+    };
+  }
+
+  async function buildReleaseTrainConfigResult(filterProjectId?: string): Promise<z.output<typeof releaseTrainConfigResultSchema>> {
+    const [rtStore, capabilities, team, statusSummary] = await Promise.all([
+      store.getReleaseTrainConfig(),
+      discoverReleaseTrainCapabilities(),
+      store.getTeam().catch(() => null),
+      releaseTrainEngine.getStatus().catch(() => ({ trains: [] as ReleaseTrainStatusEntry[] })),
+    ]);
+    const discovered = team ? (await discoveryList(team).catch(() => ({ projects: [] }))).projects : [];
+    const projectMap = new Map<string, { id: string; name: string; config: ReleaseTrainRepoConfig }>();
+
+    for (const disc of discovered) {
+      const id = disc.bbProjectId ?? disc.prefix;
+      if (!id) continue;
+      if (disc.repo && !releaseTrainRepos.has(id)) {
+        releaseTrainRepos.set(id, { repo: disc.repo, projectName: disc.name ?? id });
+      }
+      projectMap.set(id, {
+        id,
+        name: disc.name ?? id,
+        config: rtStore.projects[id] ?? createDefaultRepoConfig(),
+      });
+    }
+    for (const train of statusSummary.trains) {
+      if (train.repo && !releaseTrainRepos.has(train.projectId)) {
+        releaseTrainRepos.set(train.projectId, { repo: train.repo, projectName: train.projectName });
+      }
+      if (!projectMap.has(train.projectId)) {
+        projectMap.set(train.projectId, {
+          id: train.projectId,
+          name: train.projectName || train.projectId,
+          config: rtStore.projects[train.projectId] ?? createDefaultRepoConfig(),
+        });
+      }
+    }
+    for (const [id, cfg] of Object.entries(rtStore.projects)) {
+      const existing = projectMap.get(id);
+      projectMap.set(id, {
+        id,
+        name: existing?.name ?? releaseTrainRepos.get(id)?.projectName ?? id,
+        config: cfg,
+      });
+    }
+
+    const projects = [...projectMap.values()]
+      .filter((entry) => !filterProjectId || entry.id === filterProjectId)
+      .sort((a, b) => a.id.localeCompare(b.id))
+      .map((entry) => ({
+        id: entry.id,
+        name: entry.name,
+        config: repoConfigToUiConfig(entry.config),
+      }));
+
+    return {
+      configRevision: rtStore.configRevision,
+      projects,
+      capabilities,
+      rawProjects: rtStore.projects,
+    };
+  }
+
+  async function resolveKnownRepoForProject(projectId: string, explicitRepo?: string): Promise<string | null> {
+    if (explicitRepo?.trim()) return explicitRepo.trim();
+    const cached = releaseTrainRepos.get(projectId)?.repo;
+    if (cached) return cached;
+    const status = await releaseTrainEngine.getStatus(projectId).catch(() => null);
+    const fromStatus = status?.trains.find((t) => t.projectId === projectId && t.repo)?.repo;
+    if (fromStatus) return fromStatus;
+    const team = await store.getTeam().catch(() => null);
+    if (team) {
+      const discovered = (await discoveryList(team).catch(() => ({ projects: [] }))).projects;
+      const match = discovered.find((p) => p.bbProjectId === projectId || p.prefix === projectId);
+      if (match?.repo) return match.repo;
+    }
+    return null;
+  }
+
+  async function readManifestFileSafe(manifestPath: string): Promise<{ rawBytes: Buffer; parsed: Record<string, unknown> }> {
+    const portable = manifestPath.replaceAll("\\", "/");
+    if (/^(?:\.env(?:\.|$)|(?:id_rsa|id_ed25519)$)/i.test(basename(portable))
+      || /\.(?:pem|key)$/i.test(portable)
+      || portable === "/etc/shadow" || /^\/proc\/(?:[^/]+\/)+environ$/.test(portable)) {
+      throw new Error("Refusing to read a sensitive manifest path.");
+    }
+    const target = await realpath(manifestPath);
+    const info = await stat(target);
+    if (!info.isFile()) throw new Error("Manifest path must be a regular file.");
+    if (info.size > MAX_RELEASE_TRAIN_MANIFEST_BYTES) {
+      throw new Error(`Manifest file exceeds maximum size (${MAX_RELEASE_TRAIN_MANIFEST_BYTES} bytes).`);
+    }
+    const rawBytes = await readFile(target);
+    const decoded = JSON.parse(rawBytes.toString("utf8"));
+    if (!decoded || typeof decoded !== "object" || Array.isArray(decoded)) {
+      throw new Error("Manifest JSON must be an object.");
+    }
+    return { rawBytes, parsed: decoded as Record<string, unknown> };
+  }
   let purgedMappedOverrides = 0;
   let initialPurgeDone = false;
   let initialPurgePromise: Promise<number> | null = null;
@@ -3837,11 +4507,15 @@ export function createHarnessService({
         graphRunsCache.invalidate();
       }
       const locale = await store.getLocale(defaultLocale);
-      const work = Promise.all([runtime(), readGraphRuns().catch(() => null)]);
+      const work = Promise.all([
+        runtime(),
+        readGraphRuns().catch(() => null),
+        releaseTrainEngine.getStatus().then((summary) => compactOverviewReleaseTrains(summary.trains)).catch(() => null),
+      ]);
       work.catch(() => undefined);
       let timer: ReturnType<typeof setTimeout> | undefined;
       const outcome = await Promise.race([
-        work.then(([state, graphRuns]) => ({ state, graphRuns }), () => "failed" as const),
+        work.then(([state, graphRuns, releaseTrains]) => ({ state, graphRuns, releaseTrains }), () => "failed" as const),
         new Promise<"timeout">((done) => { timer = setTimeout(() => done("timeout"), runtimeTimeoutMs); }),
       ]);
       clearTimeout(timer);
@@ -3850,19 +4524,20 @@ export function createHarnessService({
         return {
           integrations: [], mode: "standalone" as const, modelsCount: DEFAULT_MODELS.length,
           poolCapacity: { source: "standalone" as const, available: false, pools: [], usageMap: {} },
-          activeGraphRuns: null, integrationsState: "error" as const,
+          activeGraphRuns: null, releaseTrains: null, integrationsState: "error" as const,
           detail: outcome === "timeout"
             ? (pt ? `As integrações não responderam em ${Math.round(runtimeTimeoutMs / 1000)} s.` : `Integrations did not answer within ${Math.round(runtimeTimeoutMs / 1000)} s.`)
             : (pt ? "Não foi possível ler as integrações." : "Could not read integrations."),
         };
       }
-      const { state, graphRuns } = outcome;
+      const { state, graphRuns, releaseTrains } = outcome;
       return {
         integrations: state.integrations.map((integration) => ({
           ...integration, detail: localizeIntegrationDetail(integration.detail, locale),
         })),
         mode: state.mode, modelsCount: state.catalog.length, poolCapacity: state.capacity,
         activeGraphRuns: graphRuns === null ? null : graphRuns.runs.slice(0, MAX_ACTIVE_GRAPH_RUNS),
+        releaseTrains,
         integrationsState: "ready" as const,
       };
     },
@@ -4727,6 +5402,298 @@ export function createHarnessService({
       });
       return { removed, summary: summarizeAttention(items, await readCrewItems()) };
     },
+    async release_train_config_get(input: RpcInput<"release_train_config_get">) {
+      const parsed = rpcContract.release_train_config_get.input.parse(input);
+      return buildReleaseTrainConfigResult(parsed?.projectId);
+    },
+    async release_train_config_upsert(input: RpcInput<"release_train_config_upsert">) {
+      const parsed = rpcContract.release_train_config_upsert.input.parse(input);
+      const current = await store.getReleaseTrainConfig();
+      const repoConfig: ReleaseTrainRepoConfig = "deliveryExecutor" in parsed.config
+        ? ReleaseTrainRepoConfigSchema.parse(parsed.config)
+        : uiConfigToRepoConfig(parsed.config, current.projects[parsed.projectId]);
+      await store.upsertReleaseTrainProjectConfig(parsed.projectId, repoConfig, parsed.expectedRevision);
+      if (parsed.repo) {
+        releaseTrainRepos.set(parsed.projectId, {
+          repo: parsed.repo,
+          projectName: releaseTrainRepos.get(parsed.projectId)?.projectName ?? parsed.projectId,
+        });
+      }
+      return buildReleaseTrainConfigResult();
+    },
+    async release_train_config_reset(input: RpcInput<"release_train_config_reset">) {
+      const parsed = rpcContract.release_train_config_reset.input.parse(input);
+      await store.resetReleaseTrainProjectConfig(parsed.projectId, parsed.expectedRevision);
+      return buildReleaseTrainConfigResult();
+    },
+    async release_train_status(input: RpcInput<"release_train_status">) {
+      const parsed = rpcContract.release_train_status.input.parse(input);
+      const summary = await releaseTrainEngine.getStatus(parsed?.projectId);
+      return {
+        trains: summary.trains.map(toTrainView),
+        metrics: summary.metrics,
+        nextWakeAtMs: summary.nextWakeAtMs,
+      };
+    },
+    async release_train_metrics(input: RpcInput<"release_train_metrics">) {
+      const parsed = rpcContract.release_train_metrics.input.parse(input);
+      const summary = await releaseTrainEngine.getStatus(parsed?.projectId);
+      const byProject: Record<string, z.output<typeof releaseTrainMetricsSchema>> = {};
+      for (const train of summary.trains) {
+        byProject[train.projectId] = train.metrics;
+      }
+      return {
+        ...summary.metrics,
+        byProject,
+      };
+    },
+    async release_train_action(input: RpcInput<"release_train_action">) {
+      const parsed = rpcContract.release_train_action.input.parse(input);
+      const knownRepo = await resolveKnownRepoForProject(parsed.projectId, parsed.repo);
+      if (parsed.action === "flush") {
+        await releaseTrainEngine.flushNow({
+          projectId: parsed.projectId,
+          repo: knownRepo ?? undefined,
+          baseSha: parsed.baseSha,
+          forceApproveProposal: true,
+        });
+      } else if (parsed.action === "pause") {
+        if (knownRepo) {
+          await releaseTrainEngine.pauseRepo(parsed.projectId, knownRepo);
+        } else {
+          const cfg = await store.getReleaseTrainConfig();
+          const current = cfg.projects[parsed.projectId] ?? createDefaultRepoConfig();
+          await store.upsertReleaseTrainProjectConfig(parsed.projectId, { ...current, paused: true });
+        }
+      } else if (parsed.action === "resume") {
+        if (knownRepo) {
+          await releaseTrainEngine.resumeRepo(parsed.projectId, knownRepo);
+        } else {
+          const cfg = await store.getReleaseTrainConfig();
+          const current = cfg.projects[parsed.projectId] ?? createDefaultRepoConfig();
+          await store.upsertReleaseTrainProjectConfig(parsed.projectId, { ...current, paused: false });
+        }
+      } else if (parsed.action === "exclude") {
+        if (!parsed.lotId) throw new Error("Action 'exclude' requires lotId.");
+        await releaseTrainEngine.excludeLot(parsed.projectId, parsed.lotId, knownRepo ?? undefined);
+      } else if (parsed.action === "promote") {
+        if (!parsed.lotId) throw new Error("Action 'promote' requires lotId.");
+        await releaseTrainEngine.promoteLot(parsed.projectId, parsed.lotId, knownRepo ?? undefined);
+      }
+      const summary = await releaseTrainEngine.getStatus();
+      return {
+        trains: summary.trains.map(toTrainView),
+        metrics: summary.metrics,
+        nextWakeAtMs: summary.nextWakeAtMs,
+      };
+    },
+    async release_train_ingest(input: RpcInput<"release_train_ingest">) {
+      const parsed = rpcContract.release_train_ingest.input.parse(input);
+      let fileObj: Record<string, unknown> | null = null;
+      let fileDigest: string | null = null;
+      if (parsed.manifestPath) {
+        const { rawBytes, parsed: decoded } = await readManifestFileSafe(parsed.manifestPath);
+        fileObj = decoded;
+        fileDigest = createHash("sha256").update(rawBytes).digest("hex");
+      }
+      const rawLot = parsed.lot ?? (fileObj?.lot && typeof fileObj.lot === "object" ? fileObj.lot : fileObj);
+      if (!rawLot) {
+        throw new Error("release_train_ingest requires either 'manifestPath' or 'lot'.");
+      }
+      const validatedLot = releaseTrainLotInputSchema.parse(rawLot);
+      const projectId = parsed.projectId
+        ?? (typeof fileObj?.projectId === "string" ? fileObj.projectId.trim() : "")
+        ?? "";
+      if (!projectId) throw new Error("release_train_ingest requires 'projectId'.");
+      const repo = parsed.repo
+        ?? (typeof fileObj?.repo === "string" ? fileObj.repo.trim() : "")
+        ?? (await resolveKnownRepoForProject(projectId))
+        ?? "";
+      if (!repo) throw new Error(`release_train_ingest requires 'repo' for project "${projectId}".`);
+      const manifestDigest = validatedLot.manifestDigest
+        ?? fileDigest
+        ?? createHash("sha256").update(JSON.stringify(validatedLot), "utf8").digest("hex");
+      const compositeTree = validatedLot.compositeTree ?? "0".repeat(40);
+      const result = await releaseTrainEngine.ingestLot({
+        projectId,
+        projectName: parsed.projectName ?? projectId,
+        repo,
+        targetBranch: parsed.targetBranch,
+        lot: {
+          ...validatedLot,
+          manifestDigest,
+          compositeTree,
+        },
+      });
+      releaseTrainRepos.set(projectId, { repo, projectName: parsed.projectName ?? projectId });
+      const scopes = releaseTrainLotScopes.get(projectId) ?? new Map<string, string[]>();
+      scopes.set(validatedLot.id, [...validatedLot.ownedPaths]);
+      releaseTrainLotScopes.set(projectId, scopes);
+      return {
+        ok: true as const,
+        projectId,
+        repo,
+        ingested: result.ingested,
+        deduplicated: result.deduplicated,
+        pendingCount: result.pendingCount,
+        lot: {
+          id: result.lot.id,
+          taskKey: result.lot.taskKey,
+          headSha: result.lot.headSha,
+          manifestDigest: result.lot.manifestDigest,
+        },
+      };
+    },
+    async release_train_evaluate(input: RpcInput<"release_train_evaluate">) {
+      const parsed = rpcContract.release_train_evaluate.input.parse(input) ?? {};
+      const activeRepoRuns = parsed.activeRepoRuns ?? 0;
+      const targets: Array<{ projectId: string; repo: string }> = [];
+      if (parsed.projectId) {
+        const repo = await resolveKnownRepoForProject(parsed.projectId, parsed.repo);
+        if (!repo) throw new Error(`No repository known for project "${parsed.projectId}".`);
+        targets.push({ projectId: parsed.projectId, repo });
+      } else {
+        const cfg = await store.getReleaseTrainConfig();
+        for (const [pid, projectCfg] of Object.entries(cfg.projects)) {
+          if (projectCfg.mode === "off") continue;
+          const repo = await resolveKnownRepoForProject(pid);
+          if (repo) targets.push({ projectId: pid, repo });
+        }
+      }
+      const evaluated = [];
+      for (const target of targets) {
+        const res = await releaseTrainEngine.evaluateRepo({
+          projectId: target.projectId,
+          repo: target.repo,
+          activeRepoRuns,
+          baseSha: parsed.baseSha,
+        });
+        evaluated.push({
+          projectId: target.projectId,
+          repo: target.repo,
+          action: res.action,
+          reason: res.reason,
+          ...(res.trainId ? { trainId: res.trainId } : {}),
+          ...(res.dedupeKey ? { dedupeKey: res.dedupeKey } : {}),
+          nextWakeAtMs: res.nextWakeAtMs,
+          refusedOverrides: res.refusedOverrides,
+        });
+      }
+      return { ok: true as const, evaluated };
+    },
+    async release_train_compose(input: RpcInput<"release_train_compose">) {
+      const parsed = rpcContract.release_train_compose.input.parse(input);
+      const status = await releaseTrainEngine.getStatus();
+      let projectId = parsed.projectId;
+      if (!projectId && parsed.trainId) {
+        projectId = status.trains.find((t) => t.pendingProposal?.trainId === parsed.trainId)?.projectId
+          ?? status.trains.find((t) => t.lots.length > 0)?.projectId;
+      }
+      if (!projectId) throw new Error("release_train_compose requires 'projectId' or a known 'trainId'.");
+      const repo = await resolveKnownRepoForProject(projectId, parsed.repo);
+      if (!repo) throw new Error(`No repository known for project "${projectId}".`);
+      const gitRunner = releaseTrainDeps?.gitRunner ?? defaultGitRunner;
+      let baseSha = parsed.baseSha;
+      if (!baseSha) {
+        const cfg = (await store.getReleaseTrainConfig()).projects[projectId] ?? createDefaultRepoConfig();
+        for (const ref of [`refs/remotes/${cfg.remote}/${cfg.targetBranch}`, `refs/heads/${cfg.targetBranch}`, "HEAD"]) {
+          const rev = gitRunner(repo, ["rev-parse", "--verify", "--quiet", ref]);
+          if (rev.status === 0 && /^[0-9a-f]{40}$/i.test(rev.stdout.trim())) {
+            baseSha = rev.stdout.trim().toLowerCase();
+            break;
+          }
+        }
+      }
+      if (!baseSha) throw new Error(`Unable to resolve baseSha for ${repo}.`);
+      const composed = await releaseTrainEngine.composeDryRun({ projectId, repo, baseSha });
+      const effectiveTrainId = parsed.trainId
+        ?? status.trains.find((t) => t.projectId === projectId)?.pendingProposal?.trainId
+        ?? `tr-${composed.compositeSha.slice(0, 12)}`;
+      return {
+        trainId: effectiveTrainId,
+        trainBranch: `refs/heads/train/${effectiveTrainId}`,
+        compositeSha: composed.compositeSha,
+        compositeTree: composed.compositeTree,
+        includedLots: composed.includedLots.map((lot) => ({
+          id: lot.id,
+          taskKey: lot.taskKey,
+          headSha: lot.headSha,
+          mergeCommitSha: lot.mergeCommitSha,
+          changedPaths: lot.changedPaths,
+        })),
+        deferredConflicts: composed.deferredConflicts.map((c) => ({
+          lotId: c.lot.id,
+          kind: c.kind,
+          conflictedPaths: c.conflictedPaths,
+        })),
+        mainConflicts: composed.mainConflicts.map((c) => ({
+          lotId: c.lot.id,
+          kind: c.kind,
+          conflictedPaths: c.conflictedPaths,
+        })),
+      };
+    },
+    async release_train_bisect(input: RpcInput<"release_train_bisect">) {
+      const parsed = rpcContract.release_train_bisect.input.parse(input);
+      const status = await releaseTrainEngine.getStatus(parsed.projectId);
+      const trainEntry = parsed.projectId
+        ? status.trains.find((t) => t.projectId === parsed.projectId)
+        : status.trains.find((t) => t.pendingProposal?.trainId === parsed.trainId)
+          ?? status.trains.find((t) => t.lots.length > 0);
+      const cfg = (await store.getReleaseTrainConfig()).projects[trainEntry?.projectId ?? parsed.projectId ?? ""]
+        ?? createDefaultRepoConfig();
+      let persistedScopes: Map<string, string[]> | null = null;
+      if (!parsed.activeLots && trainEntry && trainEntry.repo) {
+        const statePath = join(
+          releaseTrainStorageDir,
+          "release-train",
+          computeRepoTargetHash(trainEntry.repo, trainEntry.targetBranch),
+          "state.json",
+        );
+        try {
+          const rawState = JSON.parse(await readFile(statePath, "utf8")) as {
+            pendingLots?: Array<{ id?: string; ownedPaths?: string[] }>;
+          };
+          if (Array.isArray(rawState.pendingLots)) {
+            persistedScopes = new Map(
+              rawState.pendingLots
+                .filter((l): l is { id: string; ownedPaths: string[] } => typeof l.id === "string" && Array.isArray(l.ownedPaths))
+                .map((l) => [l.id, l.ownedPaths]),
+            );
+          }
+        } catch {
+          persistedScopes = null;
+        }
+      }
+      const activeLots: BisectLot[] = parsed.activeLots ?? (trainEntry
+        ? trainEntry.lots.map((lot) => ({
+            id: lot.id,
+            ownedPaths: releaseTrainLotScopes.get(trainEntry.projectId)?.get(lot.id)
+              ?? persistedScopes?.get(lot.id)
+              ?? [],
+          }))
+        : []);
+      const step = planNextBisectionStep({
+        activeLots,
+        failureKind: parsed.failureKind,
+        failingFiles: parsed.failingFiles,
+        history: parsed.history ?? { attempts: 0, depth: 0, triedSuspects: [] },
+        policy: {
+          speculativeCulpritEviction: cfg.bisection.speculativeCulpritEviction,
+          maxDepth: cfg.bisection.maxDepth,
+          maxVerifyAttemptsPerTrain: cfg.bisection.maxVerifyAttemptsPerTrain,
+        },
+      });
+      return { trainId: parsed.trainId, ...step };
+    },
+    async release_train_sync_local(input: RpcInput<"release_train_sync_local">) {
+      const parsed = rpcContract.release_train_sync_local.input.parse(input);
+      return releaseTrainEngine.runPostReleaseSync({
+        repo: parsed.repo,
+        targetBranch: parsed.branch,
+        remote: parsed.remote,
+      });
+    },
   };
 
   async function diagnostics() {
@@ -4781,6 +5748,7 @@ export default async function plugin(bb: BbPluginApi) {
     listGraphStudioGraphs: cacheGraphStudioReader(readBbGraphStudioGraphs),
     listDiscoveredProjects: readBbDiscoveredProjects,
     roleCatalogPath,
+    storageDir: process.env.BB_HARNESS_STORAGE_DIR ?? undefined,
   });
   await purgeMappedRoleOverrides();
   bb.rpc.register(rpcContract, handlers);

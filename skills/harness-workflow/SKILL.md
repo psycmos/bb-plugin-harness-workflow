@@ -19,6 +19,12 @@ The Elefante coordinates, reviews or integrates. The Peixe implements one bounde
 
 Before launching a wave, check context with `bb harness watchdog check` and inspect the policy with `bb harness watchdog status`. Use `bb harness dispatch dispatch.json` for a safe preview, then `--execute` from the parent thread. Both dispatch and plan assignment accept repeated `--exclude-provider a,b` flags. Use `bb harness compliance status` to inspect tracked dispatches and pending blind reviews, and `bb harness compliance review` to record verdicts. The `dispatch-wave` skill describes the dispatch and handover steps.
 
+## Release Train
+
+When several verified lots are ready, `bb harness release-train status` shows the mode and queue, `bb harness release-train set <projectId> --preset <preset>` applies a preset and `bb harness release-train metrics --json` reports deterministic savings. Modes are `off`, `propose` and `auto`; the UI setting wins and a repository file can only lower it. Never bisect external failures and never use `--force`.
+
+Closing contract `programAcceptance`: a program closes only after its acceptance checks pass on the integrated result, with the revision recorded in the receipt.
+
 ## Side findings and the Attention inbox
 
 Anything you notice outside the current focus follows the `side-findings` skill: fix in-scope blockers now, note cosmetic issues, record real out-of-scope bugs as durable BB Tasks, and escalate structural or product decisions without stopping independent work. Applying it never changes a wave's `ownedPaths`.
