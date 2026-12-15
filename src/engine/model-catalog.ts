@@ -40,6 +40,7 @@ export const executionPolicyFields = z.strictObject({
   loopMaxDepth: z.int().min(1).max(3),
   loopMaxActiveItems: z.int().min(1).max(4),
   autofillMaxDispatchesPerTurn: z.int().min(1).max(6),
+  blockOnCoupledTestPin: z.boolean(),
 });
 
 export const executionPolicySchema = executionPolicyFields.refine(
@@ -87,6 +88,7 @@ export const DEFAULT_EXECUTION_POLICY: Readonly<ExecutionPolicy> = {
   loopMaxDepth: 3,
   loopMaxActiveItems: 2,
   autofillMaxDispatchesPerTurn: 3,
+  blockOnCoupledTestPin: true,
 };
 
 const discoveryProjectFields = z.strictObject({

@@ -201,6 +201,8 @@ type TrainProjectConfigShape = z.infer<typeof trainProjectConfigSchema>;
 const trainSettingsProjectSchema = z.object({
   id: z.string(),
   name: z.string(),
+  prefix: z.string().optional(),
+  repo: z.string().optional(),
   config: trainProjectConfigSchema,
 });
 const trainCapabilitiesSchema = z.object({
@@ -240,6 +242,7 @@ const releaseTrainLotInputSchema = z.object({
   files: z.number().int().nonnegative().optional(),
   lines: z.number().int().nonnegative().optional(),
   urgent: z.boolean().optional(),
+  tier: z.enum(["T1", "T2", "T3"]).optional(),
   passedCount: z.number().int().nonnegative().optional(),
   c1Count: z.number().int().nonnegative().default(0),
   securityActive: z.array(z.string()).default([]),
@@ -2816,7 +2819,7 @@ export function createHarnessService({
       releaseTrainEngine.getStatus().catch(() => ({ trains: [] as ReleaseTrainStatusEntry[] })),
     ]);
     const discovered = team ? (await discoveryList(team).catch(() => ({ projects: [] }))).projects : [];
-    const projectMap = new Map<string, { id: string; name: string; config: ReleaseTrainRepoConfig }>();
+    const projectMap = new Map<string, { id: string; name: string; prefix?: string; repo?: string; config: ReleaseTrainRepoConfig }>();
 
     for (const disc of discovered) {
       const id = disc.bbProjectId ?? disc.prefix;
@@ -2827,6 +2830,8 @@ export function createHarnessService({
       projectMap.set(id, {
         id,
         name: disc.name ?? id,
+        prefix: disc.prefix || undefined,
+        repo: disc.repo || releaseTrainRepos.get(id)?.repo || undefined,
         config: rtStore.projects[id] ?? createDefaultRepoConfig(),
       });
     }
@@ -2834,12 +2839,16 @@ export function createHarnessService({
       if (train.repo && !releaseTrainRepos.has(train.projectId)) {
         releaseTrainRepos.set(train.projectId, { repo: train.repo, projectName: train.projectName });
       }
-      if (!projectMap.has(train.projectId)) {
+      const existing = projectMap.get(train.projectId);
+      if (!existing) {
         projectMap.set(train.projectId, {
           id: train.projectId,
           name: train.projectName || train.projectId,
+          repo: train.repo || releaseTrainRepos.get(train.projectId)?.repo || undefined,
           config: rtStore.projects[train.projectId] ?? createDefaultRepoConfig(),
         });
+      } else if (!existing.repo && train.repo) {
+        existing.repo = train.repo;
       }
     }
     for (const [id, cfg] of Object.entries(rtStore.projects)) {
@@ -2847,6 +2856,8 @@ export function createHarnessService({
       projectMap.set(id, {
         id,
         name: existing?.name ?? releaseTrainRepos.get(id)?.projectName ?? id,
+        prefix: existing?.prefix,
+        repo: existing?.repo ?? releaseTrainRepos.get(id)?.repo,
         config: cfg,
       });
     }
@@ -2857,6 +2868,8 @@ export function createHarnessService({
       .map((entry) => ({
         id: entry.id,
         name: entry.name,
+        ...(entry.prefix ? { prefix: entry.prefix } : {}),
+        ...(entry.repo ? { repo: entry.repo } : {}),
         config: repoConfigToUiConfig(entry.config),
       }));
 
@@ -5489,6 +5502,11 @@ export function createHarnessService({
     },
     async release_train_ingest(input: RpcInput<"release_train_ingest">) {
       const parsed = rpcContract.release_train_ingest.input.parse(input);
+      const nonEmpty = (value: unknown): string | undefined => {
+        if (typeof value !== "string") return undefined;
+        const trimmed = value.trim();
+        return trimmed.length > 0 ? trimmed : undefined;
+      };
       let fileObj: Record<string, unknown> | null = null;
       let fileDigest: string | null = null;
       if (parsed.manifestPath) {
@@ -5500,13 +5518,137 @@ export function createHarnessService({
       if (!rawLot) {
         throw new Error("release_train_ingest requires either 'manifestPath' or 'lot'.");
       }
-      const validatedLot = releaseTrainLotInputSchema.parse(rawLot);
-      const projectId = parsed.projectId
-        ?? (typeof fileObj?.projectId === "string" ? fileObj.projectId.trim() : "")
-        ?? "";
+
+      let candidateLot: unknown = rawLot;
+      let manifestTargetBranch: string | undefined;
+      if (!parsed.lot && rawLot && typeof rawLot === "object" && !Array.isArray(rawLot)) {
+        const rec = rawLot as Record<string, unknown>;
+        const isAlreadyFlatLot = Boolean(nonEmpty(rec.id) && nonEmpty(rec.headSha) && Array.isArray(rec.ownedPaths));
+        if (!isAlreadyFlatLot && Array.isArray(rec.items)) {
+          if (rec.items.length === 0) {
+            throw new Error("release_train_ingest multi-item manifest requires a non-empty 'items' array.");
+          }
+          const items = rec.items.filter((it): it is Record<string, unknown> => Boolean(it && typeof it === "object" && !Array.isArray(it)));
+          if (items.length !== rec.items.length) {
+            throw new Error("release_train_ingest multi-item manifest 'items' must contain objects.");
+          }
+          const firstTaskId = nonEmpty(items[0]?.taskId);
+          const manifestDigestStr = nonEmpty(rec.manifestDigest);
+          const bundleDigestStr = nonEmpty(rec.bundleDigest);
+          const id = manifestDigestStr?.slice(0, 16) || bundleDigestStr?.slice(0, 16) || firstTaskId || "";
+          const taskKey = firstTaskId || nonEmpty(rec.sourceId) || id;
+          const baseSha = nonEmpty(rec.baseSha) || nonEmpty(rec.base) || "";
+          let headSha = nonEmpty(rec.compositeSha) || nonEmpty(rec.integratedSha);
+
+          if (!headSha && parsed.waveRoot) {
+            const realWaveRoot = await realpath(parsed.waveRoot);
+            const stateCandidate = join(realWaveRoot, "state.json");
+            let realStatePath: string | null = null;
+            try {
+              realStatePath = await realpath(stateCandidate);
+            } catch {
+              realStatePath = null;
+            }
+            if (realStatePath) {
+              if (!insidePromptRoot(realStatePath, realWaveRoot)) {
+                throw new Error("Refusing to read waveRoot state.json outside waveRoot.");
+              }
+              const { parsed: stateObj } = await readManifestFileSafe(realStatePath);
+              const compositeGate = stateObj.compositeGate && typeof stateObj.compositeGate === "object" && !Array.isArray(stateObj.compositeGate)
+                ? stateObj.compositeGate as Record<string, unknown>
+                : null;
+              const gateBundle = nonEmpty(compositeGate?.bundleDigest);
+              const gateSha = nonEmpty(compositeGate?.compositeSha);
+              if (gateSha && (!bundleDigestStr || !gateBundle || gateBundle === bundleDigestStr)) {
+                headSha = gateSha;
+              } else {
+                headSha = nonEmpty(stateObj.integratedSha);
+              }
+            }
+          }
+          if (!headSha) {
+            if (items.length === 1) {
+              headSha = nonEmpty(items[0]?.commit);
+            } else {
+              throw new Error(
+                "Multi-item LOTE-MANIFEST requires 'compositeSha' or 'integratedSha' (or a waveRoot state.json with compositeGate.compositeSha).",
+              );
+            }
+          }
+
+          const pathSet = new Set<string>();
+          let tierRank = 0;
+          let passedSum = 0;
+          let hasPassedCount = false;
+          for (const item of items) {
+            for (const list of [item.ownedPaths, item.changedFiles]) {
+              if (!Array.isArray(list)) continue;
+              for (const entry of list) {
+                const p = nonEmpty(entry);
+                if (p) pathSet.add(p);
+              }
+            }
+            const t = nonEmpty(item.tier);
+            if (t === "T3") tierRank = Math.max(tierRank, 3);
+            else if (t === "T2") tierRank = Math.max(tierRank, 2);
+            else if (t === "T1") tierRank = Math.max(tierRank, 1);
+            const count = typeof item.verifyPassedCount === "number"
+              ? item.verifyPassedCount
+              : (typeof item.passedCount === "number" ? item.passedCount : undefined);
+            if (typeof count === "number" && Number.isInteger(count) && count >= 0) {
+              passedSum += count;
+              hasPassedCount = true;
+            }
+          }
+          const tier: "T1" | "T2" | "T3" = tierRank === 3 ? "T3" : tierRank === 1 ? "T1" : "T2";
+
+          const securityActive: string[] = [];
+          if (Array.isArray(rec.securityActive)) {
+            for (const entry of rec.securityActive) {
+              if (typeof entry === "string") {
+                const s = nonEmpty(entry);
+                if (s) securityActive.push(s);
+              } else if (entry && typeof entry === "object" && !Array.isArray(entry)) {
+                const e = entry as Record<string, unknown>;
+                const s = nonEmpty(e.fingerprint) ?? nonEmpty(e.taskKey);
+                if (s) securityActive.push(s);
+              }
+            }
+          }
+
+          const targetRef = nonEmpty(rec.targetRef);
+          if (targetRef?.startsWith("refs/heads/")) {
+            manifestTargetBranch = targetRef.slice("refs/heads/".length);
+          }
+
+          candidateLot = {
+            id,
+            taskKey,
+            baseSha,
+            headSha,
+            bundleDigest: bundleDigestStr ?? "",
+            ownedPaths: [...pathSet].sort(),
+            ...(manifestDigestStr ? { manifestDigest: manifestDigestStr } : {}),
+            ...(nonEmpty(rec.compositeTree) ? { compositeTree: nonEmpty(rec.compositeTree) } : {}),
+            ...(typeof rec.sealedAtMs === "number" ? { sealedAtMs: rec.sealedAtMs } : {}),
+            ...(typeof rec.files === "number" ? { files: rec.files } : {}),
+            ...(typeof rec.lines === "number" ? { lines: rec.lines } : {}),
+            ...(typeof rec.urgent === "boolean" ? { urgent: rec.urgent } : {}),
+            tier,
+            ...(hasPassedCount ? { passedCount: passedSum } : {}),
+            c1Count: 0,
+            securityActive,
+            ...(rec.pesado && typeof rec.pesado === "object" && !Array.isArray(rec.pesado) ? { pesado: rec.pesado } : {}),
+            ...(rec.attestation && typeof rec.attestation === "object" && !Array.isArray(rec.attestation) ? { attestation: rec.attestation } : {}),
+          };
+        }
+      }
+
+      const validatedLot = releaseTrainLotInputSchema.parse(candidateLot);
+      const projectId = nonEmpty(parsed.projectId) ?? nonEmpty(fileObj?.projectId) ?? "";
       if (!projectId) throw new Error("release_train_ingest requires 'projectId'.");
-      const repo = parsed.repo
-        ?? (typeof fileObj?.repo === "string" ? fileObj.repo.trim() : "")
+      const repo = nonEmpty(parsed.repo)
+        ?? nonEmpty(fileObj?.repo)
         ?? (await resolveKnownRepoForProject(projectId))
         ?? "";
       if (!repo) throw new Error(`release_train_ingest requires 'repo' for project "${projectId}".`);
@@ -5518,7 +5660,7 @@ export function createHarnessService({
         projectId,
         projectName: parsed.projectName ?? projectId,
         repo,
-        targetBranch: parsed.targetBranch,
+        targetBranch: parsed.targetBranch ?? manifestTargetBranch,
         lot: {
           ...validatedLot,
           manifestDigest,
@@ -5721,6 +5863,13 @@ export function createHarnessService({
   return { ...handlers, checkGuard, diagnostics, purgeMappedRoleOverrides, isWaveChildThread, setInteractionEventsState };
 }
 
+export function resolveDefaultReleaseTrainStorageDir(env: NodeJS.ProcessEnv = process.env): string | undefined {
+  const explicit = env.BB_HARNESS_STORAGE_DIR?.trim();
+  if (explicit) return explicit;
+  if (env.VITEST) return undefined;
+  return join(homedir(), ".bb", "plugin-data", "harness-workflow", "release-train");
+}
+
 export default async function plugin(bb: BbPluginApi) {
   const settings = bb.settings.define({
     defaultLocale: { type: "string", label: "Default language (en or pt)", default: "en" },
@@ -5748,7 +5897,7 @@ export default async function plugin(bb: BbPluginApi) {
     listGraphStudioGraphs: cacheGraphStudioReader(readBbGraphStudioGraphs),
     listDiscoveredProjects: readBbDiscoveredProjects,
     roleCatalogPath,
-    storageDir: process.env.BB_HARNESS_STORAGE_DIR ?? undefined,
+    storageDir: resolveDefaultReleaseTrainStorageDir(process.env),
   });
   await purgeMappedRoleOverrides();
   bb.rpc.register(rpcContract, handlers);

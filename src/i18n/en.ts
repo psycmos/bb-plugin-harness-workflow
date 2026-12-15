@@ -130,6 +130,15 @@ export const en = {
           alerts: "Does not relax cross-lab quorum. Watch blocked review routes.",
         },
       },
+      blockOnCoupledTestPin: {
+        section: "findingsQuality", label: "Block on coupled test pin", unit: "on/off",
+        help: {
+          contract: "Blocks plans that touch files pinned by coupled tests outside ownedPaths unless explicitly acknowledged.",
+          raise: "Enforces strict coupled-test pinning before dispatch.",
+          lower: "Allows dispatch without blocking on unacknowledged coupled tests.",
+          alerts: "Watch coupled test regressions when this guard is turned off.",
+        },
+      },
       defaultChunkMax: {
         section: "parallelGraphs", label: "Default chunk size", unit: "units",
         help: {

@@ -422,6 +422,23 @@ describe("disk hygiene executionPolicy fields", () => {
   });
 });
 
+describe("coupled-test pinning executionPolicy field (HAR-526)", () => {
+  it("defaults blockOnCoupledTestPin to true and enforces boolean validation", () => {
+    expect((DEFAULT_EXECUTION_POLICY as Record<string, unknown>).blockOnCoupledTestPin).toBe(true);
+    expect(executionPolicySchema.safeParse({ ...DEFAULT_EXECUTION_POLICY, blockOnCoupledTestPin: false }).success).toBe(true);
+    expect(executionPolicySchema.safeParse({ ...DEFAULT_EXECUTION_POLICY, blockOnCoupledTestPin: "yes" }).success).toBe(false);
+  });
+
+  it.each([["en", en], ["pt", pt]] as const)("documents blockOnCoupledTestPin in %s under findingsQuality", (_locale, messages) => {
+    const entry = (messages.parametersAndContracts.parameters as Record<string, { section: string; label: string; unit: string; help: Record<string, string> }>).blockOnCoupledTestPin;
+    expect(entry).toBeDefined();
+    expect(entry.section).toBe("findingsQuality");
+    expect(entry.label).toBeTruthy();
+    expect(entry.unit).toBeTruthy();
+    expect(Object.values(entry.help).every(Boolean)).toBe(true);
+  });
+});
+
 describe("releaseTrain i18n namespace", () => {
   const rt = (messages: typeof en | typeof pt) => (messages as unknown as { releaseTrain: Record<string, any> }).releaseTrain;
 

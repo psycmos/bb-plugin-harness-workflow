@@ -8,7 +8,8 @@ import { afterAll, beforeAll, describe, expect, it, vi } from "vitest";
 import plugin, {
   archiveBbThread, cacheGraphStudioReader, createBbRuntimeProbe, createBbTaskRoundStore,
   createHarnessService as rawCreateHarnessService,
-  parseGraphStudioGraphs, readBbGraphStudioGraphs, readBbThreadContext, resolveDefaultRoleCatalogPath,
+  parseGraphStudioGraphs, readBbGraphStudioGraphs, readBbThreadContext,
+  resolveDefaultReleaseTrainStorageDir, resolveDefaultRoleCatalogPath,
   ROUND_MARKER, rpcContract, writeSafeHarvestFile,
 } from "../server";
 import { runHarnessCli } from "../src/cli";
@@ -184,7 +185,7 @@ const executionPolicyDefaults = {
   diskPreemptiveCleanGb: 75, cleanExternalWorktreesOnIdle: true,
   intakeConfidenceMin: 0.6, intakeAutoLaunch: false,
   loopDescobertas: false, loopMaxAttempts: 2, loopCooldownMinutes: 360, loopMaxDepth: 3, loopMaxActiveItems: 2,
-  autofillMaxDispatchesPerTurn: 3,
+  autofillMaxDispatchesPerTurn: 3, blockOnCoupledTestPin: true,
 };
 
 function setup(
@@ -6209,6 +6210,152 @@ describe("release train RPCs, auto-discovery and CLI", () => {
       const flushRes = await cli1(["release-train", "flush", "active-proj"]);
       expect(flushRes.exitCode, flushRes.stderr).toBe(0);
       expect(JSON.parse(flushRes.stdout!).trains).toHaveLength(2);
+    } finally {
+      await rm(gitFixture.rootDir, { recursive: true, force: true });
+      await rm(storageDir, { recursive: true, force: true });
+    }
+  });
+
+  it("exposes prefix and repo in release-train config, adapts multi-item LOTE-MANIFEST, resolves known repo fallback (HAR-548), durable storageDir (HAR-547), and toggles blockOnCoupledTestPin (HAR-526)", async () => {
+    const gitFixture = await initTempGitRepo();
+    const storageDir = await mkdtemp(join(tmpdir(), "bb-rt-live-"));
+    try {
+      const kv = memoryKv();
+      const store = createHarnessStore(kv);
+      const service = createHarnessService({
+        store,
+        storageDir,
+        listDiscoveredProjects: async () => ({
+          projects: [
+            {
+              prefix: "DEM",
+              name: "Demo Repo",
+              bbProjectId: "demo-live",
+              repo: gitFixture.localDir,
+              enabled: true,
+              verifyCmdDefault: null,
+            },
+          ],
+          warnings: [],
+        }),
+      });
+      const cli = (argv: string[]) => runHarnessCli([...argv, "--json"], { service, cwd: gitFixture.rootDir });
+
+      // 1. config --json includes optional prefix and repo
+      const cfgRes = await cli(["release-train", "config"]);
+      expect(cfgRes.exitCode, cfgRes.stderr).toBe(0);
+      const cfgBody = JSON.parse(cfgRes.stdout!);
+      expect(cfgBody.projects).toContainEqual(expect.objectContaining({
+        id: "demo-live",
+        name: "Demo Repo",
+        prefix: "DEM",
+        repo: gitFixture.localDir,
+      }));
+
+      // 2. Multi-item LOTE-MANIFEST with compositeSha + securityActive object + HAR-548 fallback (no --repo, no fileObj.repo)
+      const multiManifest = join(gitFixture.rootDir, "LOTE-MANIFEST-multi.json");
+      const bundleDigest = "e".repeat(64);
+      const manifestDigest = "f".repeat(64);
+      await writeFile(multiManifest, JSON.stringify({
+        projectId: "demo-live",
+        sourceId: "SRC-1",
+        base: gitFixture.baseSha,
+        compositeSha: gitFixture.lotASha,
+        bundleDigest,
+        manifestDigest,
+        securityActive: ["sec-1", { fingerprint: "fp-2" }, { taskKey: "SEC-3" }],
+        items: [
+          { taskId: "DEM-10", commit: gitFixture.lotASha, tier: "T2", ownedPaths: ["src/b.ts", "src/a.ts"], verifyPassedCount: 4 },
+          { taskId: "DEM-11", commit: gitFixture.lotBSha, tier: "T3", changedFiles: ["src/a.ts", "src/c.ts"], passedCount: 6 },
+        ],
+      }), "utf8");
+
+      const ingestMulti = await cli([
+        "release-train", "ingest", "--manifest", multiManifest, "--project", "demo-live",
+      ]);
+      expect(ingestMulti.exitCode, ingestMulti.stderr).toBe(0);
+      expect(JSON.parse(ingestMulti.stdout!)).toMatchObject({
+        ok: true,
+        projectId: "demo-live",
+        repo: gitFixture.localDir,
+        ingested: true,
+        pendingCount: 1,
+        lot: {
+          id: manifestDigest.slice(0, 16),
+          taskKey: "DEM-10",
+          headSha: gitFixture.lotASha,
+          manifestDigest,
+        },
+      });
+
+      // 3. Multi-item LOTE-MANIFEST resolving headSha from waveRoot/state.json compositeGate.compositeSha
+      const waveRoot = join(gitFixture.rootDir, "wave-1");
+      await mkdir(waveRoot, { recursive: true });
+      await writeFile(join(waveRoot, "state.json"), JSON.stringify({
+        compositeGate: {
+          bundleDigest: "9".repeat(64),
+          compositeSha: gitFixture.lotBSha,
+        },
+      }), "utf8");
+      const waveManifest = join(gitFixture.rootDir, "LOTE-MANIFEST-wave.json");
+      await writeFile(waveManifest, JSON.stringify({
+        projectId: "demo-live",
+        baseSha: gitFixture.baseSha,
+        bundleDigest: "9".repeat(64),
+        items: [
+          { taskId: "DEM-20", commit: gitFixture.lotASha, ownedPaths: ["src/x.ts"] },
+          { taskId: "DEM-21", commit: gitFixture.lotBSha, ownedPaths: ["src/y.ts"] },
+        ],
+      }), "utf8");
+      const ingestWave = await cli([
+        "release-train", "ingest", "--manifest", waveManifest, "--wave-root", waveRoot,
+      ]);
+      expect(ingestWave.exitCode, ingestWave.stderr).toBe(0);
+      expect(JSON.parse(ingestWave.stdout!)).toMatchObject({
+        ok: true,
+        pendingCount: 2,
+        lot: { headSha: gitFixture.lotBSha, taskKey: "DEM-20" },
+      });
+
+      // 4. Multi-item LOTE-MANIFEST without compositeSha and without waveRoot fails explicitly
+      const badMultiManifest = join(gitFixture.rootDir, "LOTE-MANIFEST-bad.json");
+      await writeFile(badMultiManifest, JSON.stringify({
+        projectId: "demo-live",
+        baseSha: gitFixture.baseSha,
+        items: [
+          { taskId: "DEM-30", commit: gitFixture.lotASha, ownedPaths: ["src/x.ts"] },
+          { taskId: "DEM-31", commit: gitFixture.lotBSha, ownedPaths: ["src/y.ts"] },
+        ],
+      }), "utf8");
+      const ingestBad = await cli(["release-train", "ingest", "--manifest", badMultiManifest]);
+      expect(ingestBad.exitCode).toBe(1);
+
+      // 5. Single-item LOTE-MANIFEST falls back to items[0].commit
+      const singleManifest = join(gitFixture.rootDir, "LOTE-MANIFEST-single.json");
+      await writeFile(singleManifest, JSON.stringify({
+        projectId: "demo-live",
+        baseSha: gitFixture.baseSha,
+        items: [{ taskId: "DEM-40", commit: gitFixture.lotASha, ownedPaths: ["src/single.ts"], verifyPassedCount: 3 }],
+      }), "utf8");
+      const ingestSingle = await cli(["release-train", "ingest", "--manifest", singleManifest]);
+      expect(ingestSingle.exitCode, ingestSingle.stderr).toBe(0);
+      expect(JSON.parse(ingestSingle.stdout!)).toMatchObject({
+        ok: true,
+        pendingCount: 3,
+        lot: { id: "DEM-40", taskKey: "DEM-40", headSha: gitFixture.lotASha },
+      });
+
+      // 6. HAR-547: durable storageDir outside tmpdir() in production, undefined in VITEST, explicit env honoured
+      const prodDir = resolveDefaultReleaseTrainStorageDir({});
+      expect(prodDir).toBe(join(homedir(), ".bb", "plugin-data", "harness-workflow", "release-train"));
+      expect(prodDir!.startsWith(tmpdir())).toBe(false);
+      expect(resolveDefaultReleaseTrainStorageDir({ VITEST: "true" })).toBeUndefined();
+      expect(resolveDefaultReleaseTrainStorageDir({ VITEST: "true", BB_HARNESS_STORAGE_DIR: "/custom/rt" })).toBe("/custom/rt");
+
+      // 7. HAR-526: templates set blockOnCoupledTestPin false --json
+      const setPolicy = await cli(["templates", "set", "blockOnCoupledTestPin", "false"]);
+      expect(setPolicy.exitCode, setPolicy.stderr).toBe(0);
+      expect(JSON.parse(setPolicy.stdout!).executionPolicy.blockOnCoupledTestPin).toBe(false);
     } finally {
       await rm(gitFixture.rootDir, { recursive: true, force: true });
       await rm(storageDir, { recursive: true, force: true });
