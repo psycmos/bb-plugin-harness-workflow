@@ -2,7 +2,7 @@ import { describe, expect, it, vi } from "vitest";
 import { probeOptionalIntegrations } from "../src/adapters/index";
 import { en, getMessages, pt, resolveLocale } from "../src/i18n/index";
 import { localizeIntegrationDetail } from "../src/i18n/pt";
-import { DEFAULT_EXECUTION_POLICY } from "../src/engine/model-catalog";
+import { DEFAULT_EXECUTION_POLICY, executionPolicySchema } from "../src/engine/model-catalog";
 
 describe("optional integrations", () => {
   it("runs standalone with no optional plugins", async () => {
@@ -375,5 +375,59 @@ describe("dynamic provider model capabilities discovery", () => {
         supportedServiceTiers: [],
       },
     ]);
+  });
+});
+
+describe("disk hygiene executionPolicy fields", () => {
+  it("defaults to a 75 GB preventive clean and external worktree cleanup on idle", () => {
+    expect(DEFAULT_EXECUTION_POLICY.diskPreemptiveCleanGb).toBe(75);
+    expect(DEFAULT_EXECUTION_POLICY.cleanExternalWorktreesOnIdle).toBe(true);
+  });
+
+  it("enforces the 55..150 GB bounds and rejects non-boolean idle cleanup", () => {
+    const accepts = (patch: Record<string, unknown>) => executionPolicySchema.safeParse({ ...DEFAULT_EXECUTION_POLICY, ...patch }).success;
+    expect(accepts({ diskPreemptiveCleanGb: 55 })).toBe(true);
+    expect(accepts({ diskPreemptiveCleanGb: 150 })).toBe(true);
+    expect(accepts({ diskPreemptiveCleanGb: 54 })).toBe(false);
+    expect(accepts({ diskPreemptiveCleanGb: 151 })).toBe(false);
+    expect(accepts({ diskPreemptiveCleanGb: 75.5 })).toBe(false);
+    expect(accepts({ cleanExternalWorktreesOnIdle: "yes" })).toBe(false);
+  });
+
+  it.each([["en", en], ["pt", pt]] as const)("documents both fields in %s under diskWorktreeGc and never suggests --force", (_locale, messages) => {
+    for (const key of ["diskPreemptiveCleanGb", "cleanExternalWorktreesOnIdle"] as const) {
+      const entry = messages.parametersAndContracts.parameters[key];
+      expect(entry.section).toBe("diskWorktreeGc");
+      expect(entry.help.contract).toContain("--force");
+    }
+  });
+});
+
+describe("releaseTrain i18n namespace", () => {
+  const rt = (messages: typeof en | typeof pt) => (messages as unknown as { releaseTrain: Record<string, any> }).releaseTrain;
+
+  it("exists in both languages with the 4 presets, 3 modes, 5 executors and 4 git strategies", () => {
+    for (const messages of [en, pt]) {
+      const train = rt(messages);
+      expect(train).toBeTruthy();
+      expect(Object.keys(train.presets)).toHaveLength(4);
+      expect(Object.keys(train.modes)).toHaveLength(3);
+      expect(Object.keys(train.executors).sort()).toEqual(["crew-member", "deterministic-git", "ephemeral-integrator-thread", "external-command", "graph-studio-flow"]);
+      expect(Object.keys(train.strategies)).toHaveLength(4);
+      expect(train.sections.postReleaseSync).toContain("--ff-only");
+    }
+  });
+
+  it("covers every policy preset and git strategy id in both languages", () => {
+    for (const messages of [en, pt]) {
+      const train = rt(messages);
+      expect(Object.keys(train.presets).sort()).toEqual(["direct", "off", "propose-manual", "streaming-train"]);
+      expect(Object.keys(train.strategies).sort()).toEqual(["direct-main", "local-merge-push", "streaming-train-burst-prs", "streaming-train-pr"]);
+    }
+  });
+
+  it("stays generic: no local project or domain terms in either language", () => {
+    const text = JSON.stringify([rt(en), rt(pt)]).toLowerCase();
+    for (const term of ["sage", "ecommerce", "e-commerce", "loja", "d1", "astro"]) expect(text, term).not.toMatch(new RegExp(`\\b${term}\\b`));
   });
 });
