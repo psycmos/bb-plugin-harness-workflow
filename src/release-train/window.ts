@@ -176,5 +176,8 @@ export function evaluateWindowDecision(input: {
   else if (nowMs >= deadline) reason = "max-wait";
   else if (code.length >= policy.minLots && nowMs >= quiescentAt) reason = "quiescence";
   if (reason) return dispatch(batch, reason);
-  return { action: "wait", reason: "collecting", batch: [], nextWakeAtMs: Math.min(quiescentAt, deadline), localTruthAlert };
+  // Only strictly-future wake candidates (never a wake time already in the past).
+  const future = [quiescentAt, deadline].filter((t) => t > nowMs);
+  const nextWake = future.length > 0 ? Math.min(...future) : nowMs + 1;
+  return { action: "wait", reason: "collecting", batch: [], nextWakeAtMs: nextWake, localTruthAlert };
 }
