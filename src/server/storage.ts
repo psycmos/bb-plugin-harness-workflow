@@ -13,10 +13,47 @@ import {
   type ThreadContextSnapshot, type WatchdogConfig,
 } from "../watchdog";
 import { ComplianceFindingSchema, DispatchReceiptSchema, type ComplianceFinding, type DispatchReceipt } from "../auditor";
+import {
+  createDefaultReleaseTrainStore,
+  ReleaseTrainRepoConfigSchema,
+  ReleaseTrainStoreSchema,
+  type ReleaseTrainRepoConfig,
+  type ReleaseTrainStore,
+} from "../release-train/schema";
+
+export class ReleaseTrainRevisionConflictError extends Error {
+  readonly code = "REVISION_CONFLICT" as const;
+  readonly expectedRevision: number;
+  readonly actualRevision: number;
+
+  constructor(expectedRevision: number, actualRevision: number) {
+    super(
+      `Release train config revision conflict: expected ${expectedRevision}, actual ${actualRevision}`,
+    );
+    this.name = "ReleaseTrainRevisionConflictError";
+    this.expectedRevision = expectedRevision;
+    this.actualRevision = actualRevision;
+  }
+}
 
 export interface KvLike {
   get<T>(key: string): Promise<T | undefined>;
   set(key: string, value: unknown): Promise<void>;
+}
+
+const releaseTrainWriteQueues = new WeakMap<KvLike, Promise<unknown>>();
+
+function serializeReleaseTrainWrite<T>(kv: KvLike, op: () => Promise<T>): Promise<T> {
+  const prev = releaseTrainWriteQueues.get(kv) ?? Promise.resolve();
+  const run = prev.then(op, op);
+  releaseTrainWriteQueues.set(
+    kv,
+    run.then(
+      () => undefined,
+      () => undefined,
+    ),
+  );
+  return run;
 }
 
 export const HARNESS_CHANGED_CHANNEL = "harness-changed";
@@ -263,6 +300,7 @@ interface StoredValues {
   "harness:guard:config": z.infer<typeof guardConfigSchema>;
   "harness:guard:audit": z.infer<typeof auditEventSchema>[];
   "harness:decisor:records": z.infer<typeof triageRecordSchema>[];
+  "harness:release-train:config": ReleaseTrainStore;
 }
 
 export function createHarnessStore(kv: KvLike, onChanged?: (topic: string) => void) {
@@ -277,6 +315,40 @@ export function createHarnessStore(kv: KvLike, onChanged?: (topic: string) => vo
   async function getWatchdogConfig() {
     return WatchdogConfigSchema.safeParse(await kv.get("harness:watchdog:config")).data
       ?? { ...DEFAULT_WATCHDOG_CONFIG };
+  }
+
+  async function getReleaseTrainConfig(): Promise<ReleaseTrainStore> {
+    const parsed = ReleaseTrainStoreSchema.safeParse(await kv.get("harness:release-train:config"));
+    return parsed.success ? parsed.data : createDefaultReleaseTrainStore();
+  }
+
+  async function setReleaseTrainConfigUnlocked(
+    next: ReleaseTrainStore,
+    expectedRevision?: number,
+  ): Promise<ReleaseTrainStore> {
+    const current = await getReleaseTrainConfig();
+    if (expectedRevision !== undefined && current.configRevision !== expectedRevision) {
+      throw new ReleaseTrainRevisionConflictError(expectedRevision, current.configRevision);
+    }
+    const validated = ReleaseTrainStoreSchema.parse({
+      ...next,
+      version: 1,
+      configRevision: current.configRevision + 1,
+    });
+    const bytes = Buffer.byteLength(JSON.stringify(validated), "utf8");
+    if (bytes > KV_VALUE_LIMIT) {
+      throw new Error(`Release train config exceeds KV value limit (${bytes} > ${KV_VALUE_LIMIT} bytes).`);
+    }
+    return write("harness:release-train:config", "release-train", validated);
+  }
+
+  async function setReleaseTrainConfig(
+    next: ReleaseTrainStore,
+    expectedRevision?: number,
+  ): Promise<ReleaseTrainStore> {
+    return serializeReleaseTrainWrite(kv, () =>
+      setReleaseTrainConfigUnlocked(next, expectedRevision),
+    );
   }
 
   return {
@@ -432,6 +504,50 @@ export function createHarnessStore(kv: KvLike, onChanged?: (topic: string) => vo
     },
     setTriageRecords(records: z.infer<typeof triageRecordSchema>[]) {
       return write("harness:decisor:records", "decisor", history(records, triageRecordSchema));
+    },
+    getReleaseTrainConfig,
+    setReleaseTrainConfig,
+    async upsertReleaseTrainProjectConfig(
+      projectId: string,
+      config: ReleaseTrainRepoConfig,
+      expectedRevision?: number,
+    ): Promise<ReleaseTrainStore> {
+      const normalizedId = projectId.trim();
+      if (!normalizedId || normalizedId.length > 128) {
+        throw new Error("Invalid release train projectId");
+      }
+      const parsedConfig = ReleaseTrainRepoConfigSchema.parse(config);
+      return serializeReleaseTrainWrite(kv, async () => {
+        const current = await getReleaseTrainConfig();
+        return setReleaseTrainConfigUnlocked(
+          {
+            ...current,
+            projects: {
+              ...current.projects,
+              [normalizedId]: parsedConfig,
+            },
+          },
+          expectedRevision,
+        );
+      });
+    },
+    async resetReleaseTrainProjectConfig(
+      projectId: string,
+      expectedRevision?: number,
+    ): Promise<ReleaseTrainStore> {
+      const normalizedId = projectId.trim();
+      return serializeReleaseTrainWrite(kv, async () => {
+        const current = await getReleaseTrainConfig();
+        const nextProjects = { ...current.projects };
+        delete nextProjects[normalizedId];
+        return setReleaseTrainConfigUnlocked(
+          {
+            ...current,
+            projects: nextProjects,
+          },
+          expectedRevision,
+        );
+      });
     },
   };
 }
