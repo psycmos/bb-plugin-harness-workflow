@@ -130,6 +130,15 @@ export const pt: Messages = {
           alerts: "Não relaxa o quórum cross-lab. Acompanhe rotas de revisão bloqueadas.",
         },
       },
+      blockOnCoupledTestPin: {
+        section: "findingsQuality", label: "Bloquear por teste acoplado", unit: "ligado/desligado",
+        help: {
+          contract: "Bloqueia planos que alteram ficheiros fixados por testes acoplados fora de ownedPaths sem confirmação explícita.",
+          raise: "Exige confirmação explícita de testes acoplados antes do despacho.",
+          lower: "Permite despachar sem bloquear por testes acoplados não confirmados.",
+          alerts: "Acompanhe regressões em testes acoplados quando esta guarda está desligada.",
+        },
+      },
       defaultChunkMax: {
         section: "parallelGraphs", label: "Tamanho máximo por fatia", unit: "unidades",
         help: {
