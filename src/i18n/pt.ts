@@ -250,10 +250,10 @@ export const pt: Messages = {
       diskPreemptiveCleanGb: {
         section: "diskWorktreeGc", label: "Limiar de limpeza preventiva do disco", unit: "GB",
         help: {
-          contract: "Inicia uma limpeza preventiva das worktrees elegíveis quando o espaço livre desce abaixo deste valor, antes do modo de pressão. A limpeza nunca usa --force.",
+          contract: "Quando o espaço livre desce abaixo deste limiar (75 GB por omissão) em repouso (0 runs activos), dispara uma limpeza preventiva de worktrees elegíveis antes do piso de emergência do disco. A limpeza nunca usa --force.",
           raise: "Começa a limpar mais cedo, com mais espaço ainda livre.",
           lower: "Espera até haver menos espaço livre para limpar.",
-          alerts: "Mantenha acima do limiar do modo de pressão; confira o espaço livre após cada passagem.",
+          alerts: "Só antecede o modo de pressão do GC pós-integração se for configurado acima de gcMinFreeGb; confira o espaço livre após cada passagem.",
         },
       },
       cleanExternalWorktreesOnIdle: {

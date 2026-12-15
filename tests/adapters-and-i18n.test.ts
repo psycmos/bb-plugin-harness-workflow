@@ -401,6 +401,25 @@ describe("disk hygiene executionPolicy fields", () => {
       expect(entry.help.contract).toContain("--force");
     }
   });
+
+  it("aligns diskPreemptiveCleanGb help in EN and PT with default threshold ordering (75 GB vs gcMinFreeGb 100 GB)", () => {
+    expect(DEFAULT_EXECUTION_POLICY.diskPreemptiveCleanGb).toBeLessThan(DEFAULT_EXECUTION_POLICY.gcMinFreeGb);
+    const enHelp = en.parametersAndContracts.parameters.diskPreemptiveCleanGb.help;
+    const ptHelp = pt.parametersAndContracts.parameters.diskPreemptiveCleanGb.help;
+    expect(Object.keys(enHelp).sort()).toEqual(Object.keys(ptHelp).sort());
+
+    expect(enHelp.contract.toLowerCase()).not.toContain("before pressure mode");
+    expect(enHelp.alerts.toLowerCase()).not.toContain("keep it above the pressure-mode threshold");
+    expect(enHelp.contract.toLowerCase()).toContain("idle");
+    expect(enHelp.contract).toContain("--force");
+    expect(enHelp.alerts).toContain("gcMinFreeGb");
+
+    expect(ptHelp.contract.toLowerCase()).not.toContain("antes do modo de pressão");
+    expect(ptHelp.alerts.toLowerCase()).not.toContain("mantenha acima do limiar do modo de pressão");
+    expect(ptHelp.contract.toLowerCase()).toContain("repouso");
+    expect(ptHelp.contract).toContain("--force");
+    expect(ptHelp.alerts).toContain("gcMinFreeGb");
+  });
 });
 
 describe("releaseTrain i18n namespace", () => {

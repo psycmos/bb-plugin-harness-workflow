@@ -250,10 +250,10 @@ export const en = {
       diskPreemptiveCleanGb: {
         section: "diskWorktreeGc", label: "Preventive disk clean threshold", unit: "GB",
         help: {
-          contract: "Starts a preventive cleanup of eligible worktrees when free space falls below this value, before pressure mode. Cleanup never uses --force.",
+          contract: "When free space falls below this threshold (75 GB default) while idle (0 active runs), triggers preventive cleanup of eligible worktrees before the emergency disk floor. Cleanup never uses --force.",
           raise: "Starts cleaning earlier, while more space is still free.",
           lower: "Waits until less space is free before cleaning.",
-          alerts: "Keep it above the pressure-mode threshold; check free space after each pass.",
+          alerts: "Only precedes post-integration GC pressure mode if set above gcMinFreeGb; check free space after each pass.",
         },
       },
       cleanExternalWorktreesOnIdle: {
