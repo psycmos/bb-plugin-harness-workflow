@@ -2,17 +2,21 @@ import { localizeIntegrationDetail } from "../i18n/pt";
 import type { IntegrationHealth } from "../adapters/index";
 import { Icon } from "../../components/ui/icon";
 import { AttentionInbox } from "./AttentionInbox";
+import { ReleaseTrainCard } from "./ReleaseTrainCard";
 import { cn } from "../../lib/utils";
 import {
   Badge,
   EmptyState,
+  ErrorLine,
   InfoDisclosure,
   Panel,
+  buildReleaseTrainCardLabels,
   formatTime,
   pendingAttentionCount,
   severityDot,
   useAttentionSummary,
   useHarness,
+  useReleaseTrainStatus,
   useT,
   type HarnessAlert,
   type Severity,
@@ -36,6 +40,7 @@ const SOURCE_LABEL: Record<HarnessAlert["source"], { en: string; pt: string }> =
 export function OverviewTab() {
   const { locale, m, overview } = useHarness();
   const t = useT(locale);
+  const releaseTrain = useReleaseTrainStatus();
   const integrations = overview?.integrations ?? [];
   const connected = integrations.filter((item) => item.status === "connected").length;
   // `null`: the store reply has not arrived. Afterwards the integrations probe is checking, ready or unavailable.
@@ -136,6 +141,20 @@ export function OverviewTab() {
             </ul>
           )}
         </Panel>
+      )}
+      {releaseTrain.trains !== null && (
+        <div className="space-y-2" data-testid="release-train-overview">
+          {releaseTrain.error ? <ErrorLine message={releaseTrain.error} /> : null}
+          <ReleaseTrainCard
+            trains={releaseTrain.trains}
+            busy={releaseTrain.busy}
+            labels={buildReleaseTrainCardLabels(m, locale)}
+            onFlush={(projectId) => void releaseTrain.flush(projectId)}
+            onTogglePause={(projectId, paused) => void releaseTrain.togglePause(projectId, paused)}
+            onExcludeLot={(projectId, lotId) => void releaseTrain.excludeLot(projectId, lotId)}
+            onPromoteLot={(projectId, lotId) => void releaseTrain.promoteLot(projectId, lotId)}
+          />
+        </div>
       )}
       <div className="grid min-h-0 flex-1 grid-cols-1 gap-4 @4xl:grid-cols-2">
         <Panel

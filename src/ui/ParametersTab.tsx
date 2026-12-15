@@ -2,7 +2,20 @@ import { useId, useState } from "react";
 import { Button } from "../../components/ui/button";
 import { executionPolicyFields } from "../engine/model-catalog";
 import type { ParameterSectionId } from "../i18n/types";
-import { InfoDisclosure, Panel, inputClass, useDiscoveryProjects, useExecutionPolicyEditor, useHarness, useT, type DiscoveryProjectView } from "./shared";
+import {
+  ErrorLine,
+  InfoDisclosure,
+  Panel,
+  buildReleaseTrainSettingsLabels,
+  inputClass,
+  useDiscoveryProjects,
+  useExecutionPolicyEditor,
+  useHarness,
+  useReleaseTrainConfig,
+  useT,
+  type DiscoveryProjectView,
+} from "./shared";
+import { ReleaseTrainSettings } from "./ReleaseTrainSettings";
 
 const keys = executionPolicyFields.keyof().options;
 
@@ -109,6 +122,28 @@ function DiscoveryProjectsSection({ t }: { t: Translate }) {
   );
 }
 
+function ReleaseTrainSettingsSection() {
+  const { m, locale } = useHarness();
+  const api = useReleaseTrainConfig();
+  if (api.config === null) return null;
+  const labels = buildReleaseTrainSettingsLabels(m, locale);
+  return (
+    <section aria-label={labels.title} data-testid="release-train-settings-section">
+      <div className="space-y-2">
+        {api.error ? <ErrorLine message={api.error} /> : null}
+        <ReleaseTrainSettings
+          projects={api.config.projects}
+          capabilities={api.config.capabilities}
+          busy={api.busy}
+          labels={labels}
+          onSaveProject={(projectId, config) => void api.saveProject(projectId, config)}
+          onResetProject={(projectId) => void api.resetProject(projectId)}
+        />
+      </div>
+    </section>
+  );
+}
+
 export function ParametersTab() {
   const { m, locale } = useHarness();
   const t = useT(locale);
@@ -184,6 +219,7 @@ export function ParametersTab() {
         </div>
       </form>
       <DiscoveryProjectsSection t={t} />
+      <ReleaseTrainSettingsSection />
       <section aria-label={securityInvariants.title}>
         <Panel title={<h2>{securityInvariants.title}</h2>}>
           <ul className="space-y-2">
