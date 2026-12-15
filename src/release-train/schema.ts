@@ -353,9 +353,9 @@ export const PreMergeGuardSchema = z
   });
 
 const UtcMinuteRangeSchema = z
-  .tuple([z.int().min(0).max(1439), z.int().min(1).max(1440)])
-  .refine(([start, end]) => start < end, {
-    message: "Blackout UTC minute interval must have start < end",
+  .tuple([z.int().min(0).max(1439), z.int().min(0).max(1440)])
+  .refine(([start, end]) => start !== end, {
+    message: "Blackout UTC minute interval must not be empty (start !== end); start > end wraps past midnight",
   });
 
 export const BlackoutWindowSchema = z.strictObject({

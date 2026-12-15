@@ -262,11 +262,18 @@ describe("DeliveryExecutorSchema, PreMergeGuardSchema, and malicious command rej
 
     expect(() =>
       BlackoutWindowSchema.parse({
-        id: "inverted",
+        id: "empty-interval",
         appliesToClasses: ["migration"],
-        minutesUtc: [[200, 100]],
+        minutesUtc: [[60, 60]],
       }),
     ).toThrow();
+
+    const nocturnal = BlackoutWindowSchema.parse({
+      id: "overnight",
+      appliesToClasses: ["migration"],
+      minutesUtc: [[1380, 120], [1380, 0], [0, 1440]],
+    });
+    expect(nocturnal.minutesUtc).toHaveLength(3);
 
     expect(() =>
       BlackoutWindowSchema.parse({

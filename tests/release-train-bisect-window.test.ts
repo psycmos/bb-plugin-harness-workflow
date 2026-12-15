@@ -47,7 +47,25 @@ describe("isInBlackoutWindow", () => {
   });
 });
 
+describe("blackout boundaries (nocturnal)", () => {
+  const w = (r: Array<[number, number]>) => [{ id: "n", appliesToClasses: ["migration"], minutesUtc: r }];
+  const at = (hm: string, r: Array<[number, number]>) => isInBlackoutWindow(new Date(`2026-01-01T${hm}:00Z`), ["migration"], w(r));
+  it("handles [1380,120], [1380,0] and [0,1440]", () => {
+    expect(at("23:30", [[1380, 120]])).toBe(true);
+    expect(at("00:30", [[1380, 120]])).toBe(true);
+    expect(at("02:00", [[1380, 120]])).toBe(false);
+    expect(at("23:30", [[1380, 0]])).toBe(true);
+    expect(at("00:00", [[1380, 0]])).toBe(false);
+    expect(at("13:17", [[0, 1440]])).toBe(true);
+  });
+});
+
 describe("evaluateWindowDecision", () => {
+  it("never returns a past wake time while collecting (quiescence already elapsed)", () => {
+    const d = decide([lot("a", ["src/a.ts"], 0)], 120_000, 1);
+    expect(d).toMatchObject({ action: "wait", reason: "collecting", nextWakeAtMs: 10 * MIN });
+    expect(d.nextWakeAtMs as number).toBeGreaterThan(120_000);
+  });
   it("urgent bypass dispatches the urgent lot alone", () => {
     const d = decide([lot("a", ["src/a.ts"]), lot("u", ["src/u.ts"], 5, { urgent: true })], 10);
     expect(d).toMatchObject({ action: "dispatch", reason: "urgent-bypass" });
