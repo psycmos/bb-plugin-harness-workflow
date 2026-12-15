@@ -4,7 +4,7 @@ import { planNextBisectionStep, type BisectLot, type BisectPolicy } from "../src
 
 const risk: RiskPolicy = {
   testsOnlyFastTrack: true, migrationIsolation: "solo", t3Policy: "propose-solo", urgentBypass: true,
-  pathClassifiers: { testsOnly: ["tests/**", "**/*.test.ts"], migrations: ["db/migrations/**"], criticalPaths: ["core/security/**"] },
+  pathClassifiers: { testsOnly: ["^tests/", "\\.test\\.ts$"], migrations: ["^db/migrations/"], criticalPaths: ["^core/security/"] },
 };
 const win: WindowPolicy = {
   minLots: 2, maxLots: 4, maxWaitMinutes: 10, quiescenceSeconds: 90, dispatchOnRepoIdle: false,
@@ -17,6 +17,13 @@ const decide = (pendingLots: WindowLot[], nowMs: number, activeRepoRuns = 1, pol
   evaluateWindowDecision({ pendingLots, policy, riskPolicy, activeRepoRuns, nowMs });
 
 describe("classifyLotRisk", () => {
+  it("treats classifiers as regex, not glob (factory-style patterns)", () => {
+    const f = { ...risk, pathClassifiers: { testsOnly: ["(^|/)tests?/", "\\.(test|spec)\\.[jt]sx?$"], migrations: ["(^|/)migrations?/.*\\.sql$"], criticalPaths: ["(^|/)(auth|security)/"] } };
+    expect(classifyLotRisk(lot("a", ["pkg/tests/x.ts", "a.spec.tsx"]), f)).toEqual(["tests-only"]);
+    expect(classifyLotRisk(lot("a", ["drizzle/migrations/001.sql"]), f)).toContain("migration");
+    expect(classifyLotRisk(lot("a", ["src/auth/k.ts"]), f)).toContain("t3-critical");
+    expect(classifyLotRisk(lot("a", ["src/x.ts"]), { ...f, pathClassifiers: { ...f.pathClassifiers, testsOnly: ["("] } })).toEqual(["code-only"]);
+  });
   it("classifies by editable path classifiers", () => {
     expect(classifyLotRisk(lot("a", ["tests/x.test.ts"]), risk)).toEqual(["tests-only"]);
     expect(classifyLotRisk(lot("a", ["db/migrations/001.sql"]), risk)).toContain("migration");

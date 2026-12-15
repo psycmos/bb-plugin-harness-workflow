@@ -67,7 +67,19 @@ export function matchesGlob(pattern: string, path: string): boolean {
   return new RegExp(`^${re}$`).test(path);
 }
 
-const anyMatch = (patterns: string[], path: string) => patterns.some((p) => matchesGlob(p, path));
+const regexCache = new Map<string, RegExp | null>();
+function compileClassifier(source: string): RegExp | null {
+  if (!regexCache.has(source)) {
+    let re: RegExp | null = null;
+    try { re = new RegExp(source); } catch { re = null; }
+    regexCache.set(source, re);
+  }
+  return regexCache.get(source) ?? null;
+}
+
+/** Policy path classifiers are validated regex sources (RiskPolicySchema); glob semantics stay for ownedPaths only. */
+const anyMatch = (patterns: string[], path: string) =>
+  patterns.some((p) => compileClassifier(p)?.test(path) ?? false);
 
 export function classifyLotRisk(lot: WindowLot, policy: RiskPolicy): RiskClass[] {
   const out: RiskClass[] = [];
