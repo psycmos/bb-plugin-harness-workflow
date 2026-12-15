@@ -224,7 +224,7 @@ O Comboio de Saída agrupa lotes verificados numa só entrega, em vez de integra
 | Comando | Resultado |
 | --- | --- |
 | `bb harness release-train status` | Modo, fila e janela aberta |
-| `bb harness release-train preset <id>` | Aplica um dos 4 presets |
+| `bb harness release-train set <projectId> --preset <preset>` | Aplica um dos 4 presets |
 | `bb harness release-train metrics --json` | Poupanças deterministas |
 
 Corre `bb harness release-train --help` para os subcomandos da versão instalada.
@@ -243,7 +243,7 @@ Corre `bb harness release-train --help` para os subcomandos da versão instalada
 | `bb harness templates` | Modelos de equipa e recomendações de papéis |
 | `bb harness attention list\|add\|resolve\|clear` | Caixa de achados e decisões |
 | `bb harness guard check` | Simulação de comando e regras correspondentes |
-| `bb harness release-train status\|preset\|metrics` | Modo, presets e poupanças do Comboio de Saída |
+| `bb harness release-train status\|set\|metrics` | Modo, presets e poupanças do Comboio de Saída |
 | `bb harness doctor` | Diagnóstico da instalação e estado das integrações |
 
 Executa `bb harness --help` para os argumentos de comando da versão instalada.

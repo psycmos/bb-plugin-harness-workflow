@@ -21,7 +21,7 @@ Before launching a wave, check context with `bb harness watchdog check` and insp
 
 ## Release Train
 
-When several verified lots are ready, `bb harness release-train status` shows the mode and queue, `bb harness release-train preset <id>` applies a preset and `bb harness release-train metrics --json` reports deterministic savings. Modes are `off`, `propose` and `auto`; the UI setting wins and a repository file can only lower it. Never bisect external failures and never use `--force`.
+When several verified lots are ready, `bb harness release-train status` shows the mode and queue, `bb harness release-train set <projectId> --preset <preset>` applies a preset and `bb harness release-train metrics --json` reports deterministic savings. Modes are `off`, `propose` and `auto`; the UI setting wins and a repository file can only lower it. Never bisect external failures and never use `--force`.
 
 Closing contract `programAcceptance`: a program closes only after its acceptance checks pass on the integrated result, with the revision recorded in the receipt.
 

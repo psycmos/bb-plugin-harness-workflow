@@ -224,7 +224,7 @@ The Release Train batches verified lots into one delivery instead of integrating
 | Command | Result |
 | --- | --- |
 | `bb harness release-train status` | Mode, queue and open window |
-| `bb harness release-train preset <id>` | Apply one of the 4 presets |
+| `bb harness release-train set <projectId> --preset <preset>` | Apply one of the 4 presets |
 | `bb harness release-train metrics --json` | Deterministic savings |
 
 Run `bb harness release-train --help` for the installed version's subcommands.
@@ -243,7 +243,7 @@ Run `bb harness release-train --help` for the installed version's subcommands.
 | `bb harness templates` | Team templates and role recommendations |
 | `bb harness attention list\|add\|resolve\|clear` | Findings and decisions inbox |
 | `bb harness guard check` | Command dry run and matched rules |
-| `bb harness release-train status\|preset\|metrics` | Release Train mode, presets and savings |
+| `bb harness release-train status\|set\|metrics` | Release Train mode, presets and savings |
 | `bb harness doctor` | Installation diagnostics and integration health |
 
 Run `bb harness --help` for the installed version's command arguments.

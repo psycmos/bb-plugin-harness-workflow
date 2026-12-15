@@ -70,7 +70,7 @@ Batch verified lots into one delivery with `bb harness release-train ...` (modes
 | Command | Result |
 | --- | --- |
 | `bb harness release-train status` | Mode, queue and open window |
-| `bb harness release-train preset <id>` | Apply a preset (`off`, `direct`, `streaming-train`, `propose-manual`) |
+| `bb harness release-train set <projectId> --preset <preset>` | Apply a preset (`off`, `direct`, `streaming-train`, `propose-manual`) |
 | `bb harness release-train metrics --json` | Deterministic savings |
 
 The Overview tab shows the `ReleaseTrainCard`; the Parameters tab holds `ReleaseTrainSettings`.
