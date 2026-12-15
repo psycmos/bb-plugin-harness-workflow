@@ -1,0 +1,733 @@
+import { z } from "zod";
+
+const nonBlank = z.string().trim().min(1);
+
+const SHELL_METACHAR_RE = /[;|&`$><\r\n\0]|\$\(/;
+const PATH_TRAVERSAL_RE = /(?:^|[\\/])\.\.(?:$|[\\/])/;
+
+const FORBIDDEN_PROGRAMS = new Set([
+  "sh",
+  "bash",
+  "zsh",
+  "dash",
+  "fish",
+  "ksh",
+  "csh",
+  "tcsh",
+  "cmd",
+  "cmd.exe",
+  "powershell",
+  "pwsh",
+  "eval",
+  "exec",
+  "source",
+  "sudo",
+  "su",
+  "doas",
+  "rm",
+  "env",
+]);
+
+function programBasename(program: string): string {
+  const parts = program.split(/[\\/]/);
+  return (parts[parts.length - 1] ?? "").toLowerCase();
+}
+
+export function isSafeProgramName(program: string): boolean {
+  const trimmed = program.trim();
+  if (!trimmed || trimmed.length > 256) return false;
+  if (/\s/.test(trimmed)) return false;
+  if (SHELL_METACHAR_RE.test(trimmed)) return false;
+  if (PATH_TRAVERSAL_RE.test(trimmed)) return false;
+  return !FORBIDDEN_PROGRAMS.has(programBasename(trimmed));
+}
+
+export function isSafeCommandArg(arg: string): boolean {
+  if (arg.length > 1024) return false;
+  return !SHELL_METACHAR_RE.test(arg);
+}
+
+function findUnsafeCommandReason(program: string, args: readonly string[]): string | null {
+  if (!isSafeProgramName(program)) {
+    return `Program "${program}" is not allowed`;
+  }
+  for (const arg of args) {
+    if (!isSafeCommandArg(arg)) {
+      return "Command arguments must not contain shell metacharacters or control characters";
+    }
+  }
+
+  const base = programBasename(program);
+  const lowerArgs = args.map((a) => a.toLowerCase());
+
+  if ((base === "node" || base === "bun" || base === "deno") && lowerArgs.some((a) => a === "-e" || a === "--eval" || a === "-p" || a === "--print")) {
+    return `Inline code evaluation flags are not allowed for ${base}`;
+  }
+  if ((base === "python" || base === "python3" || base === "perl" || base === "ruby") && lowerArgs.some((a) => a === "-c" || a === "-e")) {
+    return `Inline code evaluation flags are not allowed for ${base}`;
+  }
+  if (base === "php" && lowerArgs.some((a) => a === "-r")) {
+    return "Inline code evaluation flags are not allowed for php";
+  }
+
+  if (base === "git") {
+    if (lowerArgs.some((a) => a === "-c" || a.startsWith("--config-env") || a.startsWith("--exec-path"))) {
+      return "git config override and exec-path flags are forbidden";
+    }
+    const sub = lowerArgs.find((a) => !a.startsWith("-"));
+    if (sub === "push" && lowerArgs.some((a) => a === "--force" || a.startsWith("--force=") || a === "-f")) {
+      return "git push --force / -f is forbidden";
+    }
+    if (sub === "reset" && lowerArgs.includes("--hard")) {
+      return "git reset --hard is forbidden";
+    }
+    if (sub === "worktree" && lowerArgs.includes("prune")) {
+      return "git worktree prune is forbidden";
+    }
+    if (sub === "clean" && lowerArgs.some((a) => /^-[a-z]*[xf][a-z]*$/.test(a) || a === "--force")) {
+      return "git clean with force or ignored-file deletion is forbidden";
+    }
+  }
+
+  return null;
+}
+
+/**
+ * Checks whether a regex pattern compiles and avoids obvious catastrophic
+ * backtracking constructs (nested quantifiers, quantified alternations,
+ * backreferences, or stacked unbounded wildcards).
+ */
+export function isSafeRegexPattern(pattern: string): boolean {
+  if (typeof pattern !== "string") return false;
+  const trimmed = pattern.trim();
+  if (!trimmed || trimmed.length > 256) return false;
+  if (/\\[1-9]/.test(pattern)) return false;
+  if (/(?:\.\*|\.\+){2,}/.test(pattern)) return false;
+
+  try {
+    // Validate syntax first.
+    // eslint-disable-next-line no-new
+    new RegExp(pattern);
+  } catch {
+    return false;
+  }
+
+  let inCharClass = false;
+  const groupStack: Array<{ hasQuantifier: boolean; hasAlternation: boolean }> = [];
+
+  for (let i = 0; i < pattern.length; i++) {
+    const ch = pattern[i];
+    if (ch === "\\") {
+      i += 1;
+      continue;
+    }
+    if (inCharClass) {
+      if (ch === "]") inCharClass = false;
+      continue;
+    }
+    if (ch === "[") {
+      inCharClass = true;
+      continue;
+    }
+    if (ch === "(") {
+      groupStack.push({ hasQuantifier: false, hasAlternation: false });
+      continue;
+    }
+    if (ch === "|") {
+      if (groupStack.length > 0) {
+        groupStack[groupStack.length - 1].hasAlternation = true;
+      }
+      continue;
+    }
+    if (ch === ")") {
+      const group = groupStack.pop();
+      const next = pattern[i + 1];
+      const groupIsQuantified = next === "+" || next === "*" || next === "{";
+      if (group && groupIsQuantified && (group.hasQuantifier || group.hasAlternation)) {
+        return false;
+      }
+      if (groupStack.length > 0 && (groupIsQuantified || group?.hasQuantifier)) {
+        groupStack[groupStack.length - 1].hasQuantifier = true;
+      }
+      continue;
+    }
+    if (ch === "+" || ch === "*" || ch === "{") {
+      if (groupStack.length > 0) {
+        groupStack[groupStack.length - 1].hasQuantifier = true;
+      }
+    }
+  }
+
+  return true;
+}
+
+const SafeProgramSchema = nonBlank.max(256).refine(isSafeProgramName, {
+  message: "Program name is forbidden or contains unsafe characters",
+});
+
+const SafeArgSchema = z.string().max(1024).refine(isSafeCommandArg, {
+  message: "Command argument contains forbidden shell metacharacters",
+});
+
+const SafeRegexPatternSchema = nonBlank.max(256).refine(isSafeRegexPattern, {
+  message: "Pattern must be a valid regex without ReDoS-prone nested quantifiers",
+});
+
+const SafeIdentifierSchema = nonBlank
+  .max(64)
+  .regex(/^[a-z0-9][a-z0-9._-]*$/i, "Identifier must start with an alphanumeric character and use only [a-z0-9._-]");
+
+const SafeBranchNameSchema = nonBlank
+  .max(128)
+  .regex(/^[a-zA-Z0-9._/-]+$/, "Branch name contains unsupported characters")
+  .refine(
+    (value) => !value.includes("..") && !value.startsWith("/") && !value.endsWith("/") && !value.startsWith("-"),
+    "Branch name must be a valid Git branch ref",
+  );
+
+const SafeRemoteNameSchema = nonBlank
+  .max(64)
+  .regex(/^[a-zA-Z0-9._-]+$/, "Remote name contains unsupported characters");
+
+export const ReleaseTrainModeSchema = z.enum(["off", "propose", "auto"]);
+
+export const LotRiskClassSchema = z.enum([
+  "tests-only",
+  "migration",
+  "t3-critical",
+  "urgent",
+  "code-only",
+]);
+
+export const CommandSpecSchema = z
+  .strictObject({
+    program: SafeProgramSchema,
+    args: z.array(SafeArgSchema).default([]),
+    timeoutMs: z.int().min(1_000).max(3_600_000).default(300_000),
+  })
+  .superRefine((cmd, ctx) => {
+    const reason = findUnsafeCommandReason(cmd.program, cmd.args);
+    if (reason) {
+      ctx.addIssue({ code: "custom", path: ["program"], message: reason });
+    }
+  });
+
+export const SmokeConfigSchema = z.strictObject({
+  enabled: z.boolean().default(false),
+  command: CommandSpecSchema.nullable().default(null),
+  url: z
+    .string()
+    .url()
+    .refine((value) => /^https?:\/\//.test(value), "Smoke URL must use http or https")
+    .nullable()
+    .default(null),
+  timeoutMs: z.int().min(1_000).max(300_000).default(30_000),
+});
+
+export const DeliveryExecutorSchema = z
+  .discriminatedUnion("kind", [
+    z.strictObject({
+      kind: z.literal("deterministic-git"),
+    }),
+    z.strictObject({
+      kind: z.literal("ephemeral-integrator-thread"),
+      modelOverride: nonBlank.max(160).nullable().optional(),
+    }),
+    z.strictObject({
+      kind: z.literal("crew-member"),
+      crew: nonBlank.max(120),
+      memberAddress: nonBlank.max(160),
+      projectId: nonBlank.max(120).nullable().optional(),
+    }),
+    z.strictObject({
+      kind: z.literal("graph-studio-flow"),
+      graphId: nonBlank.max(120),
+      projectId: nonBlank.max(120).nullable().optional(),
+    }),
+    z.strictObject({
+      kind: z.literal("external-command"),
+      program: SafeProgramSchema,
+      args: z.array(SafeArgSchema),
+      timeoutMs: z.int().min(1_000).max(3_600_000).default(300_000),
+    }),
+  ])
+  .superRefine((executor, ctx) => {
+    if (executor.kind !== "external-command") return;
+    const reason = findUnsafeCommandReason(executor.program, executor.args);
+    if (reason) {
+      ctx.addIssue({ code: "custom", path: ["program"], message: reason });
+    }
+  });
+
+export const IntegrationStrategySchema = z.enum([
+  "streaming-train-pr",
+  "streaming-train-burst-prs",
+  "local-merge-push",
+  "direct-main",
+]);
+
+export const PostReleaseLocalSyncSchema = z.strictObject({
+  enabled: z.boolean().default(true),
+  mode: z.literal("ff-only").default("ff-only"),
+  requireCleanTree: z.boolean().default(true),
+  warnOnSkip: z.boolean().default(true),
+});
+
+export const WindowPolicyFieldsSchema = z.strictObject({
+  minLots: z.int().min(1).max(12).default(2),
+  maxLots: z.int().min(1).max(12).default(6),
+  maxWaitMinutes: z.int().min(1).max(60).default(10),
+  quiescenceSeconds: z.int().min(0).max(600).default(90),
+  dispatchOnRepoIdle: z.boolean().default(true),
+  maxFilesPerTrain: z.int().min(10).max(2000).default(120),
+  maxDiffLinesPerTrain: z.int().min(100).max(50000).default(4000),
+});
+
+export const WindowPolicySchema = WindowPolicyFieldsSchema.refine(
+  ({ minLots, maxLots }) => maxLots >= minLots,
+  { path: ["maxLots"], message: "maxLots must be at least minLots" },
+);
+
+export const DEFAULT_PATH_CLASSIFIERS = {
+  testsOnly: ["^tests?/", "\\.(?:test|spec)\\.[cm]?[jt]sx?$"],
+  migrations: ["^migrations?/", "(?:^|/)db/migrations?/", "\\.sql$"],
+  criticalPaths: ["(?:^|/)auth/", "(?:^|/)billing/", "(?:^|/)payments?/", "(?:^|/)security/"],
+} as const;
+
+export const PathClassifiersSchema = z.strictObject({
+  testsOnly: z.array(SafeRegexPatternSchema).default(() => [...DEFAULT_PATH_CLASSIFIERS.testsOnly]),
+  migrations: z.array(SafeRegexPatternSchema).default(() => [...DEFAULT_PATH_CLASSIFIERS.migrations]),
+  criticalPaths: z.array(SafeRegexPatternSchema).default(() => [...DEFAULT_PATH_CLASSIFIERS.criticalPaths]),
+});
+
+export const RiskPolicySchema = z.strictObject({
+  testsOnlyFastTrack: z.boolean().default(true),
+  migrationIsolation: z.enum(["solo", "ordered-barrier"]).default("solo"),
+  t3Policy: z.enum(["propose-solo", "auto-solo", "groupable-with-approval"]).default("propose-solo"),
+  urgentBypass: z.boolean().default(true),
+  trustAttestedDisjoint: z.boolean().default(true),
+  pathClassifiers: PathClassifiersSchema.default(() => ({
+    testsOnly: [...DEFAULT_PATH_CLASSIFIERS.testsOnly],
+    migrations: [...DEFAULT_PATH_CLASSIFIERS.migrations],
+    criticalPaths: [...DEFAULT_PATH_CLASSIFIERS.criticalPaths],
+  })),
+});
+
+export const BisectionPolicySchema = z.strictObject({
+  enabled: z.boolean().default(true),
+  speculativeCulpritEviction: z.boolean().default(true),
+  maxDepth: z.int().min(1).max(5).default(3),
+  maxVerifyAttemptsPerTrain: z.int().min(1).max(12).default(6),
+  maxBaseRebaseRetries: z.int().min(0).max(5).default(2),
+});
+
+export const LocalTruthGuardSchema = z.strictObject({
+  alertAfterPendingLots: z.int().min(1).max(20).default(2),
+  alertAfterMinutes: z.int().min(5).max(240).default(30),
+});
+
+export const PreMergeGuardSchema = z
+  .strictObject({
+    id: SafeIdentifierSchema,
+    program: SafeProgramSchema,
+    args: z.array(SafeArgSchema).default([]),
+    retryExitCodes: z.array(z.int().min(1).max(255)).default([]),
+    nonOverridableExitCodes: z.array(z.int().min(1).max(255)).default([]),
+    timeoutMs: z.int().min(1_000).max(3_600_000).default(60_000),
+  })
+  .superRefine((guard, ctx) => {
+    const reason = findUnsafeCommandReason(guard.program, guard.args);
+    if (reason) {
+      ctx.addIssue({ code: "custom", path: ["program"], message: reason });
+    }
+    const retrySet = new Set(guard.retryExitCodes);
+    for (const code of guard.nonOverridableExitCodes) {
+      if (retrySet.has(code)) {
+        ctx.addIssue({
+          code: "custom",
+          path: ["nonOverridableExitCodes"],
+          message: `Exit code ${code} cannot appear in both retryExitCodes and nonOverridableExitCodes`,
+        });
+      }
+    }
+  });
+
+const UtcMinuteRangeSchema = z
+  .tuple([z.int().min(0).max(1439), z.int().min(1).max(1440)])
+  .refine(([start, end]) => start < end, {
+    message: "Blackout UTC minute interval must have start < end",
+  });
+
+export const BlackoutWindowSchema = z.strictObject({
+  id: SafeIdentifierSchema,
+  appliesToClasses: z.array(LotRiskClassSchema).min(1),
+  minutesUtc: z.array(UtcMinuteRangeSchema).min(1),
+});
+
+export const ReleaseTrainRepoConfigSchema = z.strictObject({
+  mode: ReleaseTrainModeSchema.default("off"),
+  paused: z.boolean().default(false),
+  targetBranch: SafeBranchNameSchema.default("main"),
+  remote: SafeRemoteNameSchema.default("origin"),
+  deliveryExecutor: DeliveryExecutorSchema.default(() => ({ kind: "deterministic-git" as const })),
+  integrationStrategy: IntegrationStrategySchema.default("streaming-train-pr"),
+  postReleaseLocalSync: PostReleaseLocalSyncSchema.default(() => ({
+    enabled: true,
+    mode: "ff-only" as const,
+    requireCleanTree: true,
+    warnOnSkip: true,
+  })),
+  window: WindowPolicySchema.default(() => ({
+    minLots: 2,
+    maxLots: 6,
+    maxWaitMinutes: 10,
+    quiescenceSeconds: 90,
+    dispatchOnRepoIdle: true,
+    maxFilesPerTrain: 120,
+    maxDiffLinesPerTrain: 4000,
+  })),
+  risk: RiskPolicySchema.default(() => ({
+    testsOnlyFastTrack: true,
+    migrationIsolation: "solo" as const,
+    t3Policy: "propose-solo" as const,
+    urgentBypass: true,
+    trustAttestedDisjoint: true,
+    pathClassifiers: {
+      testsOnly: [...DEFAULT_PATH_CLASSIFIERS.testsOnly],
+      migrations: [...DEFAULT_PATH_CLASSIFIERS.migrations],
+      criticalPaths: [...DEFAULT_PATH_CLASSIFIERS.criticalPaths],
+    },
+  })),
+  bisection: BisectionPolicySchema.default(() => ({
+    enabled: true,
+    speculativeCulpritEviction: true,
+    maxDepth: 3,
+    maxVerifyAttemptsPerTrain: 6,
+    maxBaseRebaseRetries: 2,
+  })),
+  localTruthGuard: LocalTruthGuardSchema.default(() => ({
+    alertAfterPendingLots: 2,
+    alertAfterMinutes: 30,
+  })),
+  preMergeGuards: z.array(PreMergeGuardSchema).default(() => []),
+  blackoutWindows: z.array(BlackoutWindowSchema).default(() => []),
+  verifyCommand: CommandSpecSchema.nullable().default(null),
+  publishCommand: CommandSpecSchema.nullable().default(null),
+  smokeConfig: SmokeConfigSchema.nullable().default(null),
+});
+
+export const ReleaseTrainStoreSchema = z.strictObject({
+  version: z.literal(1),
+  configRevision: z.int().nonnegative(),
+  projects: z.record(nonBlank.max(128), ReleaseTrainRepoConfigSchema),
+});
+
+export const ReleaseTrainRepoFileConfigSchema = z.strictObject({
+  mode: ReleaseTrainModeSchema.optional(),
+  paused: z.boolean().optional(),
+  targetBranch: SafeBranchNameSchema.optional(),
+  remote: SafeRemoteNameSchema.optional(),
+  window: WindowPolicyFieldsSchema.partial().optional(),
+  pathClassifiers: PathClassifiersSchema.partial().optional(),
+  preMergeGuards: z.array(PreMergeGuardSchema).optional(),
+  blackoutWindows: z.array(BlackoutWindowSchema).optional(),
+  verifyCommand: CommandSpecSchema.nullable().optional(),
+  publishCommand: CommandSpecSchema.nullable().optional(),
+  smokeConfig: SmokeConfigSchema.nullable().optional(),
+});
+
+export const ReleaseTrainPresetIdSchema = z.enum([
+  "off",
+  "direct",
+  "streaming-train",
+  "propose-manual",
+]);
+
+export type ReleaseTrainMode = z.infer<typeof ReleaseTrainModeSchema>;
+export type LotRiskClass = z.infer<typeof LotRiskClassSchema>;
+export type CommandSpec = z.infer<typeof CommandSpecSchema>;
+export type SmokeConfig = z.infer<typeof SmokeConfigSchema>;
+export type DeliveryExecutor = z.infer<typeof DeliveryExecutorSchema>;
+export type IntegrationStrategy = z.infer<typeof IntegrationStrategySchema>;
+export type PostReleaseLocalSync = z.infer<typeof PostReleaseLocalSyncSchema>;
+export type WindowPolicy = z.infer<typeof WindowPolicySchema>;
+export type PathClassifiers = z.infer<typeof PathClassifiersSchema>;
+export type RiskPolicy = z.infer<typeof RiskPolicySchema>;
+export type BisectionPolicy = z.infer<typeof BisectionPolicySchema>;
+export type LocalTruthGuard = z.infer<typeof LocalTruthGuardSchema>;
+export type PreMergeGuard = z.infer<typeof PreMergeGuardSchema>;
+export type BlackoutWindow = z.infer<typeof BlackoutWindowSchema>;
+export type ReleaseTrainRepoConfig = z.infer<typeof ReleaseTrainRepoConfigSchema>;
+export type ReleaseTrainStore = z.infer<typeof ReleaseTrainStoreSchema>;
+export type ReleaseTrainRepoFileConfig = z.infer<typeof ReleaseTrainRepoFileConfigSchema>;
+export type ReleaseTrainPresetId = z.infer<typeof ReleaseTrainPresetIdSchema>;
+
+export interface ReleaseTrainPresetDefinition {
+  readonly id: ReleaseTrainPresetId;
+  readonly patch: {
+    readonly mode: ReleaseTrainMode;
+    readonly paused: boolean;
+    readonly integrationStrategy: IntegrationStrategy;
+    readonly window?: Partial<WindowPolicy>;
+    readonly bisection?: Partial<BisectionPolicy>;
+  };
+}
+
+export const RELEASE_TRAIN_PRESETS: Readonly<Record<ReleaseTrainPresetId, ReleaseTrainPresetDefinition>> = {
+  off: {
+    id: "off",
+    patch: {
+      mode: "off",
+      paused: false,
+      integrationStrategy: "streaming-train-pr",
+    },
+  },
+  direct: {
+    id: "direct",
+    patch: {
+      mode: "auto",
+      paused: false,
+      integrationStrategy: "local-merge-push",
+      window: {
+        minLots: 1,
+        maxLots: 1,
+        maxWaitMinutes: 1,
+        quiescenceSeconds: 0,
+        dispatchOnRepoIdle: true,
+      },
+    },
+  },
+  "streaming-train": {
+    id: "streaming-train",
+    patch: {
+      mode: "auto",
+      paused: false,
+      integrationStrategy: "streaming-train-pr",
+      window: {
+        minLots: 2,
+        maxLots: 6,
+        maxWaitMinutes: 10,
+        quiescenceSeconds: 90,
+        dispatchOnRepoIdle: true,
+      },
+      bisection: {
+        enabled: true,
+        speculativeCulpritEviction: true,
+      },
+    },
+  },
+  "propose-manual": {
+    id: "propose-manual",
+    patch: {
+      mode: "propose",
+      paused: false,
+      integrationStrategy: "streaming-train-pr",
+      window: {
+        minLots: 2,
+        maxLots: 6,
+        maxWaitMinutes: 10,
+        quiescenceSeconds: 90,
+        dispatchOnRepoIdle: true,
+      },
+    },
+  },
+};
+
+export function createDefaultRepoConfig(): ReleaseTrainRepoConfig {
+  return ReleaseTrainRepoConfigSchema.parse({});
+}
+
+export function createDefaultReleaseTrainStore(): ReleaseTrainStore {
+  return {
+    version: 1,
+    configRevision: 0,
+    projects: {},
+  };
+}
+
+export function applyReleaseTrainPreset(
+  presetId: ReleaseTrainPresetId,
+  base?: Partial<ReleaseTrainRepoConfig> | ReleaseTrainRepoConfig,
+): ReleaseTrainRepoConfig {
+  const validPresetId = ReleaseTrainPresetIdSchema.parse(presetId);
+  const preset = RELEASE_TRAIN_PRESETS[validPresetId];
+  const current = ReleaseTrainRepoConfigSchema.parse(base ?? {});
+
+  const nextWindow = preset.patch.window
+    ? { ...current.window, ...preset.patch.window }
+    : { ...current.window };
+  const nextBisection = preset.patch.bisection
+    ? { ...current.bisection, ...preset.patch.bisection }
+    : { ...current.bisection };
+
+  return ReleaseTrainRepoConfigSchema.parse({
+    ...current,
+    mode: preset.patch.mode,
+    paused: preset.patch.paused,
+    integrationStrategy: preset.patch.integrationStrategy,
+    window: nextWindow,
+    bisection: nextBisection,
+  });
+}
+
+const MODE_RANK: Readonly<Record<ReleaseTrainMode, number>> = {
+  off: 0,
+  propose: 1,
+  auto: 2,
+};
+
+function mergeUniqueStrings(ownerList: readonly string[], repoList?: readonly string[]): string[] {
+  if (!repoList || repoList.length === 0) return [...ownerList];
+  const seen = new Set(ownerList);
+  const merged = [...ownerList];
+  for (const item of repoList) {
+    if (!seen.has(item)) {
+      seen.add(item);
+      merged.push(item);
+    }
+  }
+  return merged;
+}
+
+function mergeByIdOwnerWins<T extends { id: string }>(ownerItems: readonly T[], repoItems?: readonly T[]): T[] {
+  if (!repoItems || repoItems.length === 0) return [...ownerItems];
+  const seen = new Set(ownerItems.map((item) => item.id));
+  const merged = [...ownerItems];
+  for (const item of repoItems) {
+    if (!seen.has(item.id)) {
+      seen.add(item.id);
+      merged.push(item);
+    }
+  }
+  return merged;
+}
+
+export interface ResolvedRepoConfig {
+  readonly config: ReleaseTrainRepoConfig;
+  readonly refusedOverrides: string[];
+}
+
+/**
+ * Resolves the effective Release Train configuration with strict UI > repo precedence.
+ * The optional repository file (.bb/release-train.json) may supply technical metadata
+ * or tighten limits, but can NEVER elevate `mode`, unpause an owner-paused repo,
+ * exceed owner `maxLots`/`maxWaitMinutes`, or remove owner guards/blackouts.
+ */
+export function resolveEffectiveRepoConfig(
+  ownerConfig: ReleaseTrainRepoConfig | Partial<ReleaseTrainRepoConfig> | null | undefined,
+  repoFileConfig?: unknown,
+): ResolvedRepoConfig {
+  const owner = ReleaseTrainRepoConfigSchema.parse(ownerConfig ?? {});
+  if (repoFileConfig === undefined || repoFileConfig === null) {
+    return { config: owner, refusedOverrides: [] };
+  }
+
+  const repo = ReleaseTrainRepoFileConfigSchema.parse(repoFileConfig);
+  const refusedOverrides: string[] = [];
+
+  // Mode: repo can only stay equal or lower (off < propose < auto).
+  let effectiveMode = owner.mode;
+  if (repo.mode !== undefined) {
+    if (MODE_RANK[repo.mode] > MODE_RANK[owner.mode]) {
+      refusedOverrides.push(`mode: repo attempted "${repo.mode}" above owner ceiling "${owner.mode}"`);
+    } else {
+      effectiveMode = repo.mode;
+    }
+  }
+
+  // Paused: repo can pause itself, but never lift an owner pause.
+  let effectivePaused = owner.paused;
+  if (repo.paused !== undefined) {
+    if (owner.paused && !repo.paused) {
+      refusedOverrides.push("paused: repo attempted to unpause while owner paused");
+    } else {
+      effectivePaused = owner.paused || repo.paused;
+    }
+  }
+
+  // Window: clamp maxLots and maxWaitMinutes to owner ceilings; keep minLots <= maxLots.
+  const effectiveWindow: WindowPolicy = { ...owner.window };
+  if (repo.window) {
+    if (repo.window.maxLots !== undefined) {
+      if (repo.window.maxLots > owner.window.maxLots) {
+        refusedOverrides.push(
+          `window.maxLots: repo attempted ${repo.window.maxLots} above owner ceiling ${owner.window.maxLots}`,
+        );
+      } else {
+        effectiveWindow.maxLots = repo.window.maxLots;
+      }
+    }
+    if (repo.window.minLots !== undefined) {
+      effectiveWindow.minLots = Math.min(repo.window.minLots, effectiveWindow.maxLots);
+      if (repo.window.minLots > effectiveWindow.maxLots) {
+        refusedOverrides.push(
+          `window.minLots: repo attempted ${repo.window.minLots} above effective maxLots ${effectiveWindow.maxLots}`,
+        );
+      }
+    } else if (effectiveWindow.minLots > effectiveWindow.maxLots) {
+      effectiveWindow.minLots = effectiveWindow.maxLots;
+    }
+
+    if (repo.window.maxWaitMinutes !== undefined) {
+      if (repo.window.maxWaitMinutes > owner.window.maxWaitMinutes) {
+        refusedOverrides.push(
+          `window.maxWaitMinutes: repo attempted ${repo.window.maxWaitMinutes} above owner ceiling ${owner.window.maxWaitMinutes}`,
+        );
+      } else {
+        effectiveWindow.maxWaitMinutes = repo.window.maxWaitMinutes;
+      }
+    }
+    if (repo.window.quiescenceSeconds !== undefined) {
+      effectiveWindow.quiescenceSeconds = repo.window.quiescenceSeconds;
+    }
+    if (repo.window.dispatchOnRepoIdle !== undefined) {
+      effectiveWindow.dispatchOnRepoIdle = repo.window.dispatchOnRepoIdle;
+    }
+    if (repo.window.maxFilesPerTrain !== undefined) {
+      if (repo.window.maxFilesPerTrain > owner.window.maxFilesPerTrain) {
+        refusedOverrides.push(
+          `window.maxFilesPerTrain: repo attempted ${repo.window.maxFilesPerTrain} above owner ceiling ${owner.window.maxFilesPerTrain}`,
+        );
+      } else {
+        effectiveWindow.maxFilesPerTrain = repo.window.maxFilesPerTrain;
+      }
+    }
+    if (repo.window.maxDiffLinesPerTrain !== undefined) {
+      if (repo.window.maxDiffLinesPerTrain > owner.window.maxDiffLinesPerTrain) {
+        refusedOverrides.push(
+          `window.maxDiffLinesPerTrain: repo attempted ${repo.window.maxDiffLinesPerTrain} above owner ceiling ${owner.window.maxDiffLinesPerTrain}`,
+        );
+      } else {
+        effectiveWindow.maxDiffLinesPerTrain = repo.window.maxDiffLinesPerTrain;
+      }
+    }
+  }
+
+  const effectivePathClassifiers: PathClassifiers = {
+    testsOnly: repo.pathClassifiers?.testsOnly
+      ? [...repo.pathClassifiers.testsOnly]
+      : [...owner.risk.pathClassifiers.testsOnly],
+    migrations: mergeUniqueStrings(owner.risk.pathClassifiers.migrations, repo.pathClassifiers?.migrations),
+    criticalPaths: mergeUniqueStrings(owner.risk.pathClassifiers.criticalPaths, repo.pathClassifiers?.criticalPaths),
+  };
+
+  const config = ReleaseTrainRepoConfigSchema.parse({
+    ...owner,
+    mode: effectiveMode,
+    paused: effectivePaused,
+    targetBranch: owner.targetBranch,
+    remote: owner.remote,
+    window: effectiveWindow,
+    risk: {
+      ...owner.risk,
+      pathClassifiers: effectivePathClassifiers,
+    },
+    preMergeGuards: mergeByIdOwnerWins(owner.preMergeGuards, repo.preMergeGuards),
+    blackoutWindows: mergeByIdOwnerWins(owner.blackoutWindows, repo.blackoutWindows),
+    verifyCommand: owner.verifyCommand ?? repo.verifyCommand ?? null,
+    publishCommand: owner.publishCommand ?? repo.publishCommand ?? null,
+    smokeConfig: owner.smokeConfig ?? repo.smokeConfig ?? null,
+  });
+
+  return { config, refusedOverrides };
+}
