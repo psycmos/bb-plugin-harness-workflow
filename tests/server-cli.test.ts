@@ -873,7 +873,7 @@ it("returns an empty Crew mirror when the SDK is unbound, listing fails or Crew 
   }
 });
 
-it("registers 53 RPCs and one CLI with the SDK, honors defaults and broadcasts mutations", async () => {
+it("registers 56 RPCs and one CLI with the SDK, honors defaults and broadcasts mutations", async () => {
   const { bb, harness } = createFakePluginHost({ settings: { defaultLocale: "pt", defaultGuardMode: "enforce" } });
   const registerCli = vi.spyOn(bb.cli, "register");
   const onDispose = vi.spyOn(bb, "onDispose");
@@ -887,7 +887,7 @@ it("registers 53 RPCs and one CLI with the SDK, honors defaults and broadcasts m
       ]),
     }));
     expect(harness.registrations.rpcMethods).toEqual(Object.keys(rpcContract));
-    expect(harness.registrations.rpcMethods).toHaveLength(53);
+    expect(harness.registrations.rpcMethods).toHaveLength(56);
     expect(harness.registrations.settingsDescriptors).toEqual({
       defaultLocale: { type: "string", label: "Default language (en or pt)", default: "en" },
     });
@@ -6404,6 +6404,406 @@ describe("release train RPCs, auto-discovery and CLI", () => {
     } finally {
       await rm(gitFixture.rootDir, { recursive: true, force: true });
       await rm(storageDir, { recursive: true, force: true });
+    }
+  });
+});
+
+describe("PR-RPC · profiles_get, profiles_update, skills_resolve, CLI v1 and dispatch parity", () => {
+  it("returns identical resolution across RPC skills_resolve, CLI bb harness skills resolve and dispatch_prepare, and blocks orphan prefix without bbProjectId", async () => {
+    const dir = await mkdtemp(join(tmpdir(), "harness-pr-rpc-red-"));
+    try {
+      const envRoot = join(dir, "env-alpha");
+      const pluginRoot = join(dir, "plugin");
+      await mkdir(join(envRoot, ".bb", "skills", "custom-alpha"), { recursive: true });
+      await writeFile(
+        join(envRoot, ".bb", "skills", "custom-alpha", "SKILL.md"),
+        "---\nname: custom-alpha\ndescription: Custom alpha skill\n---\n# Custom Alpha\n",
+        "utf8",
+      );
+      for (const slug of ["global-agent-guardrails", "tdd", "side-findings", "cross-review", "plan-wave", "before-building", "risky-changes", "systematic-debugging"]) {
+        await mkdir(join(pluginRoot, "skills", slug), { recursive: true });
+        await writeFile(
+          join(pluginRoot, "skills", slug, "SKILL.md"),
+          `---\nname: ${slug}\ndescription: Bundled ${slug}\n---\n# ${slug}\n`,
+          "utf8",
+        );
+      }
+
+      const runBbJson = vi.fn(async (args: string[]) => {
+        if (args[0] === "environment" && args[1] === "show" && args[2] === "env-alpha-1") {
+          return JSON.stringify({
+            id: "env-alpha-1",
+            projectId: "alpha-project",
+            hostId: "host-local-1",
+            path: envRoot,
+            status: "ready",
+          });
+        }
+        if (args[0] === "skill" && args[1] === "list") {
+          return JSON.stringify({
+            skills: [
+              {
+                id: "plugin:global-agent-guardrails",
+                name: "global-agent-guardrails",
+                scope: "plugin",
+                providers: [],
+                filePath: join(pluginRoot, "skills", "global-agent-guardrails", "SKILL.md"),
+              },
+              {
+                id: "plugin:tdd",
+                name: "tdd",
+                scope: "plugin",
+                providers: [],
+                filePath: join(pluginRoot, "skills", "tdd", "SKILL.md"),
+              },
+              {
+                id: "plugin:side-findings",
+                name: "side-findings",
+                scope: "plugin",
+                providers: [],
+                filePath: join(pluginRoot, "skills", "side-findings", "SKILL.md"),
+              },
+              {
+                id: "project:custom-alpha",
+                name: "custom-alpha",
+                scope: "bb-project",
+                providers: [],
+                filePath: join(envRoot, ".bb", "skills", "custom-alpha", "SKILL.md"),
+              },
+            ],
+          });
+        }
+        throw new Error(`Unexpected bb call: ${args.join(" ")}`);
+      });
+
+      const store = createHarnessStore(memoryKv());
+      const service = createHarnessService({
+        store,
+        pluginDir: pluginRoot,
+        runBbJson,
+        localHostId: "host-local-1",
+      } as never);
+
+      // Update profiles with project-specific skill
+      const updated = await (service as unknown as {
+        profiles_update: (input: unknown) => Promise<{ profiles: { revision: number } }>;
+      }).profiles_update({
+        expectedRevision: 0,
+        patch: {
+          projects: {
+            "alpha-project": {
+              skills: { always: ["project:custom-alpha"], byDomain: {} },
+            },
+          },
+        },
+      });
+      expect(updated.profiles.revision).toBe(1);
+
+      const request = {
+        version: 1 as const,
+        bbProjectId: "alpha-project",
+        environmentId: "env-alpha-1",
+        units: [
+          {
+            unitKey: "u1",
+            role: "worker" as const,
+            kind: "code" as const,
+            tier: "T2" as const,
+            domain: "backend",
+            providerId: "claude-code",
+            isBug: false,
+            extraSkills: [],
+          },
+        ],
+      };
+
+      // 1. RPC skills_resolve
+      const rpcResult = await (service as unknown as {
+        skills_resolve: (input: unknown) => Promise<{ version: number; bbProjectId: string; revision: number; units: Array<{ unitKey: string; skills: Array<{ id: string; sha256: string }> }> }>;
+      }).skills_resolve(request);
+
+      // 2. CLI bb harness skills resolve --request-json <json> --json
+      const cliOut = await runHarnessCli(
+        ["skills", "resolve", "--request-json", JSON.stringify(request), "--json"],
+        { service: service as never, pluginDir: pluginRoot },
+      );
+      expect(cliOut.exitCode, cliOut.stderr).toBe(0);
+      const cliResult = JSON.parse(cliOut.stdout!);
+      expect(cliResult).toEqual(rpcResult);
+
+      // 3. dispatch_prepare receipt parity
+      const prepared = await service.dispatch_prepare({
+        pluginDir: pluginRoot,
+        environmentId: "env-alpha-1",
+        manifest: {
+          taskKey: "ALP-1",
+          request: "Implement backend feature",
+          projectId: "alpha-project",
+          units: [
+            {
+              id: "u1",
+              title: "Backend unit",
+              kind: "code",
+              tier: "T2",
+              domain: "backend",
+              ownedPaths: ["src/backend.ts"],
+              verifyCmd: "npm test",
+              prompt: "Implement feature",
+            },
+          ],
+        },
+      } as never);
+      expect(prepared.ready).toBe(true);
+      if (prepared.ready) {
+        const unitSkills = (prepared.units[0]!.skills as unknown as { resolvedSkills: Array<{ id: string; sha256: string }> }).resolvedSkills;
+        expect(unitSkills).toEqual(rpcResult.units[0]!.skills);
+      }
+
+      // 4. Orphan prefix (no bbProjectId) cannot resolve as a project by prefix
+      const orphanRes = await runHarnessCli(
+        ["skills", "resolve", "--request-json", JSON.stringify({ ...request, bbProjectId: "ORP" }), "--json"],
+        { service: service as never, pluginDir: pluginRoot },
+      );
+      expect(orphanRes.exitCode).toBe(1);
+    } finally {
+      await rm(dir, { recursive: true, force: true });
+    }
+  });
+
+  it("supports save/read roundtrip, read-only GET, optimistic conflict, write error recovery, host change, duplicate id, expired catalog, replay, planner CLI and invalid/secret CLI inputs", async () => {
+    const dir = await mkdtemp(join(tmpdir(), "harness-pr-rpc-full-"));
+    try {
+      const envRoot = join(dir, "env-beta");
+      const pluginRoot = join(dir, "plugin");
+      const customSkillFile = join(envRoot, ".bb", "skills", "beta-guide", "SKILL.md");
+      await mkdir(join(envRoot, ".bb", "skills", "beta-guide"), { recursive: true });
+      await writeFile(customSkillFile, "---\nname: beta-guide\ndescription: Beta guide\n---\n# v1\n", "utf8");
+      for (const slug of ["global-agent-guardrails", "tdd", "side-findings", "cross-review", "plan-wave", "before-building", "risky-changes", "systematic-debugging"]) {
+        await mkdir(join(pluginRoot, "skills", slug), { recursive: true });
+        await writeFile(
+          join(pluginRoot, "skills", slug, "SKILL.md"),
+          `---\nname: ${slug}\ndescription: Bundled ${slug}\n---\n# ${slug}\n`,
+          "utf8",
+        );
+      }
+
+      let currentHostId = "host-local-1";
+      let cliShouldFail = false;
+      let duplicateSkill = false;
+      const runBbJson = vi.fn(async (args: string[]) => {
+        if (cliShouldFail) {
+          throw Object.assign(new Error("CLI unavailable"), { code: "ENOENT" });
+        }
+        if (args[0] === "environment" && args[1] === "show" && args[2] === "env-beta-1") {
+          return JSON.stringify({
+            id: "env-beta-1",
+            projectId: "beta-project",
+            hostId: currentHostId,
+            path: envRoot,
+            status: "ready",
+          });
+        }
+        if (args[0] === "skill" && args[1] === "list") {
+          const baseSkills = [
+            { id: "plugin:global-agent-guardrails", name: "global-agent-guardrails", scope: "plugin", providers: [], filePath: join(pluginRoot, "skills", "global-agent-guardrails", "SKILL.md") },
+            { id: "plugin:tdd", name: "tdd", scope: "plugin", providers: [], filePath: join(pluginRoot, "skills", "tdd", "SKILL.md") },
+            { id: "plugin:side-findings", name: "side-findings", scope: "plugin", providers: [], filePath: join(pluginRoot, "skills", "side-findings", "SKILL.md") },
+            { id: "plugin:plan-wave", name: "plan-wave", scope: "plugin", providers: [], filePath: join(pluginRoot, "skills", "plan-wave", "SKILL.md") },
+            { id: "plugin:before-building", name: "before-building", scope: "plugin", providers: [], filePath: join(pluginRoot, "skills", "before-building", "SKILL.md") },
+            { id: "plugin:risky-changes", name: "risky-changes", scope: "plugin", providers: [], filePath: join(pluginRoot, "skills", "risky-changes", "SKILL.md") },
+            { id: "project:beta-guide", name: "beta-guide", scope: "bb-project", providers: [], filePath: customSkillFile },
+          ];
+          if (duplicateSkill) {
+            baseSkills.push({ id: "project:beta-guide", name: "beta-guide", scope: "bb-project", providers: [], filePath: customSkillFile });
+          }
+          return JSON.stringify({ skills: baseSkills });
+        }
+        throw new Error(`Unexpected bb call: ${args.join(" ")}`);
+      });
+
+      const baseKv = memoryKv();
+      let failNextWrite = false;
+      const setSpy = vi.fn(async (key: string, value: unknown) => {
+        if (failNextWrite) {
+          failNextWrite = false;
+          throw new Error("Simulated KV write failure");
+        }
+        return baseKv.set(key, value);
+      });
+      const kv: KvLike = { get: (k) => baseKv.get(k), set: setSpy };
+      const spawnThread = vi.fn(async () => JSON.stringify({ id: "thread-beta-01" }));
+      const service = createHarnessService({
+        store: createHarnessStore(kv),
+        pluginDir: pluginRoot,
+        runBbJson,
+        localHostId: "host-local-1",
+        spawnThread,
+        isThreadAlive: async () => true,
+      });
+
+      // 1. Read-only GET: profiles_get and skills_resolve do NOT mutate KV
+      const initial = await service.profiles_get({ bbProjectId: "beta-project", environmentId: "env-beta-1" });
+      expect(initial.profiles.revision).toBe(0);
+      expect(initial.catalogStatus).toEqual({ ok: true });
+      // Public UI payload must never leak internal host paths
+      expect(JSON.stringify(initial.availableSkills)).not.toContain(envRoot);
+      expect(JSON.stringify(initial.availableSkills)).not.toContain(pluginRoot);
+      expect(setSpy).not.toHaveBeenCalled();
+
+      const plannerReq = {
+        version: 1 as const,
+        bbProjectId: "beta-project",
+        environmentId: "env-beta-1",
+        units: [{
+          unitKey: "plan-u1",
+          role: "planner" as const,
+          kind: "readonly" as const,
+          tier: "T3" as const,
+          domain: "architecture",
+          providerId: "claude-code",
+          isBug: false,
+          extraSkills: [],
+        }],
+      };
+      const plannerCli = await runHarnessCli(
+        ["skills", "resolve", "--request-json", JSON.stringify(plannerReq), "--json"],
+        { service, pluginDir: pluginRoot },
+      );
+      expect(plannerCli.exitCode, plannerCli.stderr).toBe(0);
+      const plannerParsed = JSON.parse(plannerCli.stdout!);
+      expect(plannerParsed.units[0].skills.map((s: { name: string }) => s.name)).toEqual([
+        "global-agent-guardrails", "plan-wave", "before-building", "risky-changes",
+      ]);
+      expect(setSpy).not.toHaveBeenCalled();
+
+      // Help documents planner policy usage
+      const helpOut = await runHarnessCli(["help"], { service, pluginDir: pluginRoot });
+      expect(helpOut.stdout).toContain("bb harness skills resolve --request-json <json> [--json]");
+      expect(helpOut.stdout).toContain("planner");
+
+      // 2. Save/read roundtrip + optimistic revision conflict + KV write error recovery
+      const saved = await service.profiles_update({
+        expectedRevision: 0,
+        patch: {
+          projects: {
+            "beta-project": {
+              skills: { always: ["project:beta-guide"], byDomain: {} },
+            },
+          },
+        },
+      });
+      expect(saved.profiles.revision).toBe(1);
+      expect((await service.profiles_get(null)).profiles).toEqual(saved.profiles);
+
+      // Stale revision rejected
+      await expect(service.profiles_update({
+        expectedRevision: 0,
+        patch: { roles: { worker: ["tdd"] } },
+      })).rejects.toMatchObject({ code: "REVISION_CONFLICT" });
+
+      // Write failure does not corrupt state
+      failNextWrite = true;
+      await expect(service.profiles_update({
+        expectedRevision: 1,
+        patch: { roles: { worker: ["tdd"] } },
+      })).rejects.toThrow("Simulated KV write failure");
+      expect((await service.profiles_get(null)).profiles.revision).toBe(1);
+
+      // 3. Dispatch execute + replay (no extra spawn) + policy bump invalidates idempotencyKey
+      const execReq = {
+        pluginDir: pluginRoot,
+        environmentId: "env-beta-1",
+        usedTokens: 1000,
+        modelContextWindow: 200_000,
+        manifest: {
+          taskKey: "BET-1",
+          request: "Implement beta feature",
+          projectId: "beta-project",
+          units: [{
+            id: "u1",
+            title: "Beta unit",
+            kind: "code" as const,
+            tier: "T2" as const,
+            domain: "backend",
+            ownedPaths: ["src/beta.ts"],
+            verifyCmd: "npm test",
+            prompt: "Build beta feature",
+          }],
+        },
+      };
+      const exec1 = await service.dispatch_execute(execReq);
+      expect(exec1.status).toBe("executed");
+      expect(spawnThread).toHaveBeenCalledTimes(1);
+      const execReplay = await service.dispatch_execute(execReq);
+      expect(execReplay.status).toBe("duplicate-dispatch");
+      expect(execReplay.duplicateDispatch).toBe(true);
+      expect(spawnThread).toHaveBeenCalledTimes(1);
+      if (execReplay.prepared.ready) {
+        expect(execReplay.prepared.skillPolicyRevision).toBe(1);
+        expect(execReplay.prepared.units[0]!.skills.skillNames).toContain("beta-guide");
+      }
+
+      // 4. Expired / modified catalog on disk immediately updates SHA-256 without stale cache
+      const workerReq = {
+        version: 1 as const,
+        bbProjectId: "beta-project",
+        environmentId: "env-beta-1",
+        units: [{
+          unitKey: "u1",
+          role: "worker" as const,
+          kind: "code" as const,
+          tier: "T2" as const,
+          domain: "backend",
+          providerId: "claude-code",
+          isBug: false,
+          extraSkills: [],
+        }],
+      };
+      const beforeEdit = await service.skills_resolve(workerReq);
+      const shaBefore = "skills" in beforeEdit.units[0]! ? beforeEdit.units[0]!.skills.find((s) => s.name === "beta-guide")!.sha256 : "";
+      await writeFile(customSkillFile, "---\nname: beta-guide\ndescription: Beta guide\n---\n# v2-updated\n", "utf8");
+      const afterEdit = await service.skills_resolve(workerReq);
+      const shaAfter = "skills" in afterEdit.units[0]! ? afterEdit.units[0]!.skills.find((s) => s.name === "beta-guide")!.sha256 : "";
+      expect(shaAfter).not.toBe(shaBefore);
+
+      // 5. Duplicate identity in catalog withdraws entry -> unit error skill_missing
+      duplicateSkill = true;
+      const dupRes = await service.skills_resolve(workerReq);
+      expect("error" in dupRes.units[0]!).toBe(true);
+      if ("error" in dupRes.units[0]!) {
+        expect(dupRes.units[0]!.error.code).toBe("skill_missing");
+      }
+      duplicateSkill = false;
+
+      // 6. Host change -> remote_host_unavailable (fail-closed)
+      currentHostId = "host-remote-2";
+      await expect(service.skills_resolve(workerReq)).rejects.toMatchObject({ code: "remote_host_unavailable" });
+      const remoteGet = await service.profiles_get({ bbProjectId: "beta-project", environmentId: "env-beta-1" });
+      expect(remoteGet.catalogStatus).toMatchObject({ ok: false, code: "remote_host_unavailable" });
+      expect(remoteGet.availableSkills).toEqual([]);
+      currentHostId = "host-local-1";
+
+      // 7. CLI unavailable -> exit 1 with typed error code
+      cliShouldFail = true;
+      const unavailCli = await runHarnessCli(
+        ["skills", "resolve", "--request-json", JSON.stringify(workerReq), "--json"],
+        { service, pluginDir: pluginRoot },
+      );
+      expect(unavailCli.exitCode).toBe(1);
+      expect(JSON.parse(unavailCli.stderr!).code).toBe("environment_unavailable");
+      cliShouldFail = false;
+
+      // 8. Invalid JSON, missing flag, oversized payload and secret-like payload rejected cleanly
+      expect((await runHarnessCli(["skills", "resolve", "--json"], { service, pluginDir: pluginRoot })).exitCode).toBe(1);
+      expect((await runHarnessCli(["skills", "resolve", "--request-json", "{bad", "--json"], { service, pluginDir: pluginRoot })).exitCode).toBe(1);
+      expect((await runHarnessCli(["skills", "resolve", "--request-json", JSON.stringify({ version: 2 }), "--json"], { service, pluginDir: pluginRoot })).exitCode).toBe(1);
+      expect((await runHarnessCli(["skills", "resolve", "--request-json", "x".repeat(70_000), "--json"], { service, pluginDir: pluginRoot })).exitCode).toBe(1);
+      const secretToken = ["sk", "-", "z".repeat(24)].join("");
+      const secretCli = await runHarnessCli(["skills", "resolve", "--request-json", JSON.stringify({ note: secretToken }), "--json"], { service, pluginDir: pluginRoot });
+      expect(secretCli.exitCode).toBe(1);
+      expect(secretCli.stderr).not.toContain(secretToken);
+    } finally {
+      await rm(dir, { recursive: true, force: true });
     }
   });
 });

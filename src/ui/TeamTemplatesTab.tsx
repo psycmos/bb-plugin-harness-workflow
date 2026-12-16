@@ -37,6 +37,7 @@ export interface RoleSkillsController {
   resolvedByRole?: Readonly<Record<string, readonly ResolvedSkill[]>>;
   unavailable?: boolean;
   busy?: boolean;
+  error?: string | null;
   onSave: (role: string, selected: string[], expectedRevision: number) => void;
   onPreview?: (role: string, draft: string[]) => void;
 }
@@ -72,6 +73,7 @@ export function TeamRoleSkillsSection({ m, controller }: TeamRoleSkillsSectionPr
               );
             })}
           </div>
+          {controller?.error ? <p role="alert" className="text-xs text-destructive">{controller.error}</p> : null}
           <RoleSkillsEditor
             role={activeRole}
             revision={controller?.revision ?? 0}

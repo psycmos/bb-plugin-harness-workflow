@@ -45,6 +45,10 @@ import type {
   TrainProjectConfig,
   TrainSettingsProject,
 } from "./ReleaseTrainSettings";
+import type { ProfilePatch, ProfileStoreV1 } from "../server/project-profiles";
+import type { PublicSkillEntry } from "../server/skill-catalog";
+import type { SkillPolicyRoleKey, SkillsRequestV1, SkillsResultV1 } from "../engine/skill-policy";
+import type { ProjectDraft, ProjectSkillsData, ResolvedSkill, SkillOption } from "./SkillEditors";
 import { Card, CardContent, CardHeader, CardTitle } from "../../components/ui/card";
 import { Button } from "../../components/ui/button";
 import { Icon } from "../../components/ui/icon";
@@ -281,6 +285,22 @@ export interface ReleaseTrainConfigResetInput {
   projectId: string;
   expectedRevision?: number;
 }
+export interface ProfilesGetInput {
+  bbProjectId?: string;
+  environmentId?: string;
+}
+export interface ProfilesGetResult {
+  profiles: ProfileStoreV1;
+  availableSkills: PublicSkillEntry[];
+  catalogStatus?: { ok: boolean; code?: string; message?: string };
+}
+export interface ProfilesUpdateInput {
+  expectedRevision: number;
+  patch: ProfilePatch;
+}
+export interface ProfilesUpdateResult {
+  profiles: ProfileStoreV1;
+}
 
 export type HarnessRpcContract = {
   readonly get_overview: Method<null, OverviewResult>;
@@ -318,6 +338,9 @@ export type HarnessRpcContract = {
   readonly release_train_config_get: Method<null, ReleaseTrainConfigResult>;
   readonly release_train_config_upsert: Method<ReleaseTrainConfigUpsertInput, ReleaseTrainConfigResult>;
   readonly release_train_config_reset: Method<ReleaseTrainConfigResetInput, ReleaseTrainConfigResult>;
+  readonly profiles_get: Method<ProfilesGetInput | null, ProfilesGetResult>;
+  readonly profiles_update: Method<ProfilesUpdateInput, ProfilesUpdateResult>;
+  readonly skills_resolve: Method<SkillsRequestV1, SkillsResultV1>;
 };
 
 export function useHarnessRpc() {
@@ -804,6 +827,265 @@ export function useReleaseTrainConfig() {
           ...(expectedRevision !== undefined ? { expectedRevision } : {}),
         }),
       ),
+  };
+}
+
+const SKILL_PREVIEW_ROLES: readonly SkillPolicyRoleKey[] = ["worker", "reviewer", "integrator", "planner"];
+
+function mapResolvedUnitToUi(unit: SkillsResultV1["units"][number]): ResolvedSkill[] {
+  if ("error" in unit) {
+    return [{
+      name: unit.unitKey,
+      origin: "policy",
+      reason: unit.error.code,
+      ...(unit.error.code === "skill_ambiguous" ? { conflict: unit.error.message } : {}),
+      ...(unit.error.code === "skill_missing" ? { missing: true } : {}),
+    }];
+  }
+  return unit.skills.map((skill) => ({
+    name: skill.name,
+    origin: skill.scope,
+    reason: skill.reason,
+  }));
+}
+
+/**
+ * Fail-open hook wiring `profiles_get`, `profiles_update` and `skills_resolve`
+ * to both `TeamTemplatesTab` (role skills) and `ProjectsTab` (project skills).
+ * Never leaks internal host paths or propagates RPC unavailability to global error state.
+ */
+export function useSkillProfiles() {
+  const { rpc, locale } = useHarness();
+  const [profiles, setProfiles] = useState<ProfileStoreV1 | null>(null);
+  const [availableSkills, setAvailableSkills] = useState<SkillOption[]>([]);
+  const [unavailable, setUnavailable] = useState(true);
+  const [busy, setBusy] = useState(false);
+  const [error, setError] = useState<string | null>(null);
+  const [revisionConflict, setRevisionConflict] = useState(false);
+  const [resolvedByRole, setResolvedByRole] = useState<Record<string, readonly ResolvedSkill[]>>({});
+  const [resolvedByProjectId, setResolvedByProjectId] = useState<Record<string, readonly ResolvedSkill[]>>({});
+  const [tick, setTick] = useState(0);
+
+  useEffect(() => {
+    let active = true;
+    Promise.resolve()
+      .then(() => rpc.call("profiles_get", null))
+      .then(
+        (value) => {
+          if (!active) return;
+          setProfiles(value.profiles);
+          setAvailableSkills(value.availableSkills.map((skill) => ({
+            id: skill.id,
+            name: skill.name,
+            domain: skill.scope,
+          })));
+          setUnavailable(false);
+          setError(null);
+          setRevisionConflict(false);
+        },
+        () => {
+          if (!active) return;
+          setUnavailable(true);
+        },
+      );
+    return () => { active = false; };
+  }, [rpc, tick]);
+
+  const onChanged = useCallback((payload: unknown) => {
+    const topic = payload && typeof payload === "object" && "topic" in payload ? payload.topic : null;
+    if (topic === "profiles") setTick((value) => value + 1);
+  }, []);
+  useRealtime("harness-changed", onChanged);
+
+  const runProfileMutation = useCallback(async (expectedRevision: number, patch: ProfilePatch) => {
+    setBusy(true);
+    setError(null);
+    setRevisionConflict(false);
+    try {
+      const next = await Promise.resolve().then(() => rpc.call("profiles_update", { expectedRevision, patch }));
+      setProfiles(next.profiles);
+      setUnavailable(false);
+      return true;
+    } catch (cause) {
+      if (isRevisionConflictError(cause)) {
+        setRevisionConflict(true);
+        setError(
+          locale === "pt"
+            ? "Conflito de revisão: os perfis de skills mudaram entretanto. Actualize e tente novamente."
+            : "Revision conflict: skill profiles changed elsewhere. Refresh and try again.",
+        );
+      } else {
+        setError(errorMessage(cause));
+      }
+      return false;
+    } finally {
+      setBusy(false);
+    }
+  }, [rpc, locale]);
+
+  const saveRoleSkills = useCallback((role: string, selected: string[], expectedRevision: number) => {
+    if (!SKILL_PREVIEW_ROLES.includes(role as SkillPolicyRoleKey)) return;
+    void runProfileMutation(expectedRevision, {
+      roles: { [role as SkillPolicyRoleKey]: selected },
+    });
+  }, [runProfileMutation]);
+
+  const saveProjectSkills = useCallback((projectId: string, draft: ProjectDraft, expectedRevision: number) => {
+    const trimmedId = projectId.trim();
+    if (!trimmedId) return;
+    const existing = profiles?.projects[trimmedId];
+    const program = draft.env.program.trim();
+    const nextProject: ProfileStoreV1["projects"][string] = {
+      skills: {
+        always: [...draft.selected],
+        byDomain: existing ? { ...existing.skills.byDomain } : {},
+      },
+      ...(program !== ""
+        ? {
+            devServer: {
+              mode: "shared-singleton" as const,
+              start: { program, args: [...draft.env.args], timeoutMs: existing?.devServer?.start.timeoutMs ?? 60_000 },
+              healthPath: existing?.devServer?.healthPath ?? "/health",
+              visualProof: "composite-gate" as const,
+              domains: existing?.devServer?.domains?.length ? [...existing.devServer.domains] : ["ui"],
+            },
+          }
+        : {}),
+    };
+    void runProfileMutation(expectedRevision, {
+      projects: { [trimmedId]: nextProject },
+    });
+  }, [profiles, runProfileMutation]);
+
+  const previewRoles = useCallback((_role: string, _draft: string[]) => {
+    setBusy(true);
+    setError(null);
+    const request: SkillsRequestV1 = {
+      version: 1,
+      bbProjectId: "portable-package",
+      environmentId: "portable-package",
+      units: SKILL_PREVIEW_ROLES.map((r) => ({
+        unitKey: `preview:${r}`,
+        role: r,
+        kind: "code",
+        tier: "T2",
+        domain: "general",
+        providerId: "generic",
+        isBug: false,
+        extraSkills: [],
+      })),
+    };
+    Promise.resolve()
+      .then(() => rpc.call("skills_resolve", request))
+      .then(
+        (result) => {
+          const next: Record<string, readonly ResolvedSkill[]> = {};
+          for (const unit of result.units) {
+            const roleKey = unit.unitKey.replace(/^preview:/, "");
+            next[roleKey] = mapResolvedUnitToUi(unit);
+          }
+          setResolvedByRole(next);
+        },
+        (cause) => {
+          setError(errorMessage(cause));
+        },
+      )
+      .finally(() => setBusy(false));
+  }, [rpc]);
+
+  const previewProject = useCallback((projectId: string, _draft: ProjectDraft) => {
+    const trimmedId = projectId.trim();
+    if (!trimmedId) return;
+    setBusy(true);
+    setError(null);
+    const request: SkillsRequestV1 = {
+      version: 1,
+      bbProjectId: trimmedId,
+      environmentId: "portable-package",
+      units: [
+        {
+          unitKey: `preview:${trimmedId}`,
+          role: "worker",
+          kind: "code",
+          tier: "T2",
+          domain: "general",
+          providerId: "generic",
+          isBug: false,
+          extraSkills: [],
+        },
+      ],
+    };
+    Promise.resolve()
+      .then(() => rpc.call("skills_resolve", request))
+      .then(
+        (result) => {
+          const unit = result.units[0];
+          if (unit) {
+            setResolvedByProjectId((current) => ({ ...current, [trimmedId]: mapResolvedUnitToUi(unit) }));
+          }
+        },
+        (cause) => {
+          setError(errorMessage(cause));
+        },
+      )
+      .finally(() => setBusy(false));
+  }, [rpc]);
+
+  const dataByProjectId = useMemo<Readonly<Record<string, ProjectSkillsData | null>>>(() => {
+    const rev = profiles?.revision ?? 0;
+    const projectMap = profiles?.projects ?? {};
+    return new Proxy<Record<string, ProjectSkillsData | null>>({}, {
+      get(_target, prop) {
+        if (typeof prop !== "string") return undefined;
+        const entry = Object.hasOwn(projectMap, prop) ? projectMap[prop] : undefined;
+        return {
+          projectId: prop,
+          revision: rev,
+          selected: entry ? [...entry.skills.always] : [],
+          env: entry?.devServer
+            ? { program: entry.devServer.start.program, args: [...entry.devServer.start.args] }
+            : { program: "", args: [] },
+        };
+      },
+    });
+  }, [profiles]);
+
+  const roleSkills = useMemo(() => ({
+    roles: SKILL_PREVIEW_ROLES,
+    revision: profiles?.revision ?? 0,
+    available: availableSkills,
+    selectedByRole: profiles?.roles ?? { worker: [], reviewer: [], integrator: [], planner: [] },
+    resolvedByRole,
+    unavailable,
+    busy,
+    error,
+    onSave: saveRoleSkills,
+    onPreview: previewRoles,
+  }), [profiles, availableSkills, resolvedByRole, unavailable, busy, error, saveRoleSkills, previewRoles]);
+
+  const projectSkills = useMemo(() => {
+    if (unavailable && profiles === null) return undefined;
+    return {
+      dataByProjectId,
+      available: availableSkills,
+      resolvedByProjectId,
+      unavailable,
+      busy,
+      onSave: saveProjectSkills,
+      onPreview: previewProject,
+    };
+  }, [unavailable, profiles, dataByProjectId, availableSkills, resolvedByProjectId, busy, saveProjectSkills, previewProject]);
+
+  return {
+    profiles,
+    availableSkills,
+    unavailable,
+    busy,
+    error,
+    revisionConflict,
+    refresh: () => setTick((value) => value + 1),
+    roleSkills,
+    projectSkills,
   };
 }
 
