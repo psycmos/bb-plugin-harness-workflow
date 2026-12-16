@@ -73,6 +73,7 @@ export interface ProjectSkillsController {
   resolvedByProjectId?: Readonly<Record<string, readonly ResolvedSkill[]>>;
   unavailable?: boolean;
   busy?: boolean;
+  error?: string | null;
   onSave: (projectId: string, draft: ProjectDraft, expectedRevision: number) => void;
   onPreview?: (projectId: string, draft: ProjectDraft) => void;
 }
@@ -487,6 +488,7 @@ export function ProjectsView({
 
           <div data-testid="project-skills-section">
             <Panel title={<h3>{m.skillEditors.projectTitle}</h3>}>
+              {projectSkills?.error ? <ErrorLine message={projectSkills.error} /> : null}
               <ProjectSkillsEditor
                 projectId={selected.id}
                 data={

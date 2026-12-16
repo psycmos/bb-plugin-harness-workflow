@@ -362,6 +362,11 @@ function isPathInsideDir(targetPath: string, baseDir: string): boolean {
   return rel !== "" && !rel.startsWith("..") && !isAbsolute(rel);
 }
 
+function resolveDefaultPrivateCapacityInputDir(): string {
+  const uidSegment = typeof process.getuid === "function" ? `uid-${process.getuid()}` : "local";
+  return join(tmpdir(), `bb-harness-capacity-${uidSegment}`);
+}
+
 async function readPrivateCapacityInputFile(rawPath: string, allowedBaseDir: string): Promise<string> {
   if (!rawPath || rawPath.trim() === "" || rawPath.includes("\0")) {
     throw makeCodedError("invalid_input", "capacity decide requires a valid --input-file path.");
@@ -372,11 +377,40 @@ async function readPrivateCapacityInputFile(rawPath: string, allowedBaseDir: str
   }
   rejectSensitivePlanPath(rawPath);
 
+  let dirLstat: Awaited<ReturnType<typeof fs.lstat>>;
+  try {
+    dirLstat = await fs.lstat(allowedBaseDir);
+  } catch {
+    throw makeCodedError("path_outside_allowed_dir", "Allowed capacity input directory does not exist.");
+  }
+  if (dirLstat.isSymbolicLink() || !dirLstat.isDirectory()) {
+    throw makeCodedError("symlink_rejected", "Allowed capacity input directory must be a non-symlink directory.");
+  }
+
   let realAllowedDir: string;
   try {
     realAllowedDir = await fs.realpath(allowedBaseDir);
   } catch {
     throw makeCodedError("path_outside_allowed_dir", "Allowed capacity input directory does not exist.");
+  }
+
+  const dirStat = await fs.stat(realAllowedDir);
+  if (!dirStat.isDirectory()) {
+    throw makeCodedError("path_outside_allowed_dir", "Allowed capacity input directory must be a directory.");
+  }
+  if (process.platform !== "win32") {
+    if ((dirStat.mode & 0o077) !== 0) {
+      throw makeCodedError(
+        "insecure_dir_permissions",
+        "Refusing capacity input directory with non-private permissions (must be owner-only, e.g. 0700).",
+      );
+    }
+    if (typeof process.getuid === "function" && dirStat.uid !== process.getuid()) {
+      throw makeCodedError(
+        "untrusted_dir_owner",
+        "Refusing capacity input directory not owned by the current user.",
+      );
+    }
   }
 
   const candidatePath = isAbsolute(rawPath) ? resolve(rawPath) : resolve(realAllowedDir, rawPath);
@@ -409,11 +443,19 @@ async function readPrivateCapacityInputFile(rawPath: string, allowedBaseDir: str
     if (!st.isFile()) {
       throw makeCodedError("invalid_input", "Capacity decide --input-file must be a regular file.");
     }
-    if (process.platform !== "win32" && (st.mode & 0o077) !== 0) {
-      throw makeCodedError(
-        "insecure_file_permissions",
-        "Refusing --input-file with non-private permissions (must be owner-only, e.g. 0600).",
-      );
+    if (process.platform !== "win32") {
+      if ((st.mode & 0o077) !== 0) {
+        throw makeCodedError(
+          "insecure_file_permissions",
+          "Refusing --input-file with non-private permissions (must be owner-only, e.g. 0600).",
+        );
+      }
+      if (typeof process.getuid === "function" && st.uid !== process.getuid()) {
+        throw makeCodedError(
+          "untrusted_file_owner",
+          "Refusing --input-file not owned by the current user.",
+        );
+      }
     }
     if (st.size > MAX_CAPACITY_JSON_BYTES) {
       throw makeCodedError(
@@ -1174,7 +1216,13 @@ export async function runHarnessCli(
         if (!values["input-file"]?.trim()) {
           return fail("capacity decide requires --input-file <path>.", "invalid_input");
         }
-        const allowedDir = capacityInputDir ?? join(tmpdir(), "bb-harness-capacity");
+        let allowedDir: string;
+        if (capacityInputDir) {
+          allowedDir = capacityInputDir;
+        } else {
+          allowedDir = resolveDefaultPrivateCapacityInputDir();
+          await fs.mkdir(allowedDir, { recursive: true, mode: 0o700 });
+        }
         const content = await readPrivateCapacityInputFile(values["input-file"], allowedDir);
         let decoded: unknown;
         try {
