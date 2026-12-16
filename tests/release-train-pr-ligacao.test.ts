@@ -1,5 +1,6 @@
 // @vitest-environment jsdom
 import { execFileSync } from "node:child_process";
+import { createHash } from "node:crypto";
 import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -7,6 +8,7 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 import { createElement } from "react";
 import { cleanup, fireEvent, render, screen } from "@testing-library/react";
 import {
+  computeAttestationContentDigest,
   createDefaultRepoConfig,
   createReleaseTrainEngine,
   defaultGitRunner,
@@ -927,5 +929,211 @@ describe("BBP-142-PR-LIGACAO · PR source wiring, guards, runtime scenarios and 
         deliveredAtMs: Date.now(),
       }),
     ).toThrow(/traversal/i);
+  });
+
+  it("10. BBP-148: aborts fail-closed in CAS retry when skipVerifyIfUpToDate 1-PR lot loses ancestry after concurrent main advance", async () => {
+    const { repo, bare, baseSha: m1Sha } = createRepoWithBareRemote("rt-cas-guard-");
+    const c1 = createCommitOnBranch(repo, m1Sha, "pr-10", { "src/p10.ts": "export const p10 = 1;\n" }, "pr 10");
+
+    // Second clone used to advance bare remote M1 -> M2 on a disjoint file during first push
+    const peer = makeTempDir("rt-peer-cas-");
+    git(peer, ["clone", bare, "."]);
+    git(peer, ["config", "user.name", "Peer"]);
+    git(peer, ["config", "user.email", "peer@example.com"]);
+
+    let pushCalls = 0;
+    let m2Sha = "";
+
+    const cfg = ReleaseTrainRepoConfigSchema.parse({
+      mode: "auto",
+      integrationStrategy: "local-merge-push",
+      verifyCommand: null,
+      window: { minLots: 1, maxLots: 4, maxWaitMinutes: 10, quiescenceSeconds: 0, dispatchOnRepoIdle: true },
+      bisection: { enabled: true, maxBaseRebaseRetries: 2 },
+      prSource: { enabled: true, skipVerifyIfUpToDate: true },
+    });
+
+    const delivery = await executeTrainDelivery({
+      projectId: "p1",
+      repo,
+      baseSha: m1Sha,
+      trainId: "tr-cas-untrusted",
+      lots: [
+        {
+          id: "pr-10",
+          taskKey: "PR-10",
+          baseSha: m1Sha,
+          headSha: c1.headSha,
+          bundleDigest: "b10",
+          ownedPaths: ["src/p10.ts"],
+          trusted: false,
+        } as never,
+      ],
+      config: cfg,
+      deps: {
+        gitRunner: (cwd, args) => {
+          if (args[0] === "push") {
+            pushCalls += 1;
+            if (pushCalls === 1) {
+              writeFileSync(join(peer, "CONCURRENT_CAS.md"), "concurrent M2 commit\n", "utf8");
+              git(peer, ["add", "CONCURRENT_CAS.md"]);
+              git(peer, ["commit", "-m", "concurrent advance M1 -> M2"]);
+              git(peer, ["push", "origin", "main"]);
+              m2Sha = git(peer, ["rev-parse", "HEAD"]);
+            }
+          }
+          return defaultGitRunner(cwd, args);
+        },
+      },
+    });
+
+    expect(m2Sha).toMatch(/^[0-9a-f]{40}$/);
+    expect(m2Sha).not.toBe(m1Sha);
+    expect(pushCalls).toBe(1);
+    expect(delivery.status).toBe("failed");
+    expect(delivery.includedLotIds).toEqual([]);
+    expect(delivery.compositeSha).toBeNull();
+    expect(delivery.compositeTree).toBeNull();
+    expect(delivery.error).toContain("untrusted-lot-without-verify-command");
+    expect(git(bare, ["rev-parse", "refs/heads/main"])).toBe(m2Sha);
+    expect(delivery.trainRef).toBe("refs/heads/train/tr-cas-untrusted");
+    expect(defaultGitRunner(repo, ["merge-base", "--is-ancestor", m2Sha, delivery.trainRef!]).status).not.toBe(0);
+  });
+
+  it("11. BBP-148: blocks skipVerifyIfUpToDate when prSource.enabled is false", async () => {
+    const { repo, baseSha } = createRepoWithBareRemote("rt-prsrc-off-");
+    const c1 = createCommitOnBranch(repo, baseSha, "pr-10", { "src/p10.ts": "export const p10 = 1;\n" }, "pr 10");
+
+    const cfg = ReleaseTrainRepoConfigSchema.parse({
+      mode: "auto",
+      integrationStrategy: "local-merge-push",
+      verifyCommand: null,
+      window: { minLots: 1, maxLots: 4, maxWaitMinutes: 10, quiescenceSeconds: 0, dispatchOnRepoIdle: true },
+      prSource: { enabled: false, skipVerifyIfUpToDate: true },
+    });
+
+    const delivery = await executeTrainDelivery({
+      projectId: "p1",
+      repo,
+      baseSha,
+      trainId: "tr-prsource-disabled",
+      lots: [
+        {
+          id: "pr-10",
+          taskKey: "PR-10",
+          baseSha,
+          headSha: c1.headSha,
+          bundleDigest: "b10",
+          ownedPaths: ["src/p10.ts"],
+          trusted: false,
+        } as never,
+      ],
+      config: cfg,
+    });
+
+    expect(delivery.status).toBe("failed");
+    expect(delivery.includedLotIds).toEqual([]);
+    expect(delivery.compositeSha).toBeNull();
+    expect(delivery.error).toContain("untrusted-lot-without-verify-command");
+  });
+
+  it("12. BBP-149: with prSource.enabled false and verifyCommand null, blocks unattested internal lots while delivering validly attested internal lots", async () => {
+    const { repo, bare, baseSha } = createRepoWithBareRemote("rt-bbp149-");
+    const cfg = ReleaseTrainRepoConfigSchema.parse({
+      mode: "auto",
+      integrationStrategy: "local-merge-push",
+      verifyCommand: null,
+      window: { minLots: 1, maxLots: 4, maxWaitMinutes: 10, quiescenceSeconds: 0, dispatchOnRepoIdle: true },
+      prSource: { enabled: false },
+    });
+    const store: ReleaseTrainStore = { version: 1, configRevision: 1, projects: { p1: cfg } };
+
+    // (a) Unattested internal lot (attestation.trusted === false) fails closed
+    const storageUnattested = makeTempDir("rt-store-149a-");
+    const engineUnattested = createReleaseTrainEngine({ storageDir: storageUnattested, getConfig: () => store });
+    const cUnattested = createCommitOnBranch(
+      repo,
+      baseSha,
+      "lot-unattested",
+      { "src/unattested.ts": "export const u = 1;\n" },
+      "unattested internal lot",
+    );
+    await engineUnattested.ingestLot({
+      projectId: "p1",
+      repo,
+      lot: {
+        id: "lot-unattested",
+        taskKey: "EX-149-A",
+        baseSha,
+        headSha: cUnattested.headSha,
+        bundleDigest: "d-unatt",
+        manifestDigest: "m-unatt",
+        compositeTree: cUnattested.treeSha,
+        ownedPaths: ["src/unattested.ts"],
+        c1Count: 0,
+        securityActive: [],
+        passedCount: 1,
+        attestation: { exitCode: 0, passedCount: 1 },
+      },
+    });
+    const evalUnattested = await engineUnattested.evaluateRepo({ projectId: "p1", repo, activeRepoRuns: 0 });
+    expect(evalUnattested.reason).toContain("untrusted-lot-without-verify-command");
+    const flushUnattested = await engineUnattested.flushNow({ projectId: "p1", repo });
+    expect(flushUnattested.status).toBe("failed");
+    expect(flushUnattested.error).toContain("untrusted-lot-without-verify-command");
+    expect(git(bare, ["rev-parse", "refs/heads/main"])).toBe(baseSha);
+
+    // (b) Validly attested internal lot (attestation.trusted === true via valid trustAnchor) delivers normally
+    const storageAttested = makeTempDir("rt-store-149b-");
+    const engineAttested = createReleaseTrainEngine({ storageDir: storageAttested, getConfig: () => store });
+    const cAttested = createCommitOnBranch(
+      repo,
+      baseSha,
+      "lot-attested",
+      { "src/attested.ts": "export const a = 1;\n" },
+      "attested internal lot",
+    );
+    const manifestDigest = createHash("sha256").update(`lot-attested:${cAttested.headSha}`).digest("hex");
+    const payloadObj = {
+      lotId: "lot-attested",
+      taskKey: "EX-149-B",
+      manifestDigest,
+      compositeTree: cAttested.treeSha,
+      exitCode: 0,
+      passedCount: 3,
+    };
+    const integritySha256 = computeAttestationContentDigest(payloadObj);
+    const payload = JSON.stringify({ ...payloadObj, integritySha256 });
+
+    await engineAttested.ingestLot({
+      projectId: "p1",
+      repo,
+      lot: {
+        id: "lot-attested",
+        taskKey: "EX-149-B",
+        baseSha,
+        headSha: cAttested.headSha,
+        bundleDigest: manifestDigest,
+        manifestDigest,
+        compositeTree: cAttested.treeSha,
+        ownedPaths: ["src/attested.ts"],
+        c1Count: 0,
+        securityActive: [],
+        passedCount: 3,
+        attestation: {
+          integritySha256,
+          exitCode: 0,
+          passedCount: 3,
+          payload,
+        },
+      },
+      trustAnchor: {
+        expectedIntegritySha256: integritySha256,
+      },
+    });
+    const evalAttested = await engineAttested.evaluateRepo({ projectId: "p1", repo, activeRepoRuns: 0 });
+    expect(evalAttested.action).toBe("executed");
+    expect(evalAttested.delivery?.status).toBe("delivered");
+    expect(evalAttested.delivery?.includedLotIds).toEqual(["lot-attested"]);
   });
 });
