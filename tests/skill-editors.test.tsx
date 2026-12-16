@@ -62,6 +62,21 @@ describe("RoleSkillsEditor", () => {
     expect(screen.queryByRole("alert")).toBeNull();
   });
 
+  it("allows a second edit after a save was acknowledged with a new revision", () => {
+    const p = baseRole();
+    const { rerender } = render(<RoleSkillsEditor {...p} />);
+    fireEvent.click(screen.getAllByRole("checkbox")[2]!);
+    fireEvent.click(screen.getByRole("button", { name: en.skillEditors.save }));
+    expect(p.onSave).toHaveBeenLastCalledWith(["global:tdd", "global:review"], 3);
+    rerender(<RoleSkillsEditor {...p} revision={4} selected={["global:tdd", "global:review"]} />);
+    fireEvent.click(screen.getAllByRole("checkbox")[1]!);
+    expect(screen.queryByRole("alert")).toBeNull();
+    const save = screen.getByRole("button", { name: en.skillEditors.save }) as HTMLButtonElement;
+    expect(save.disabled).toBe(false);
+    fireEvent.click(save);
+    expect(p.onSave).toHaveBeenLastCalledWith(["global:tdd", "global:review", "project:tdd"], 4);
+  });
+
   it("shows empty and unavailable states", () => {
     const { rerender } = render(<RoleSkillsEditor {...baseRole()} available={[]} selected={[]} />);
     expect(screen.getByText(en.skillEditors.noSkills)).toBeTruthy();
@@ -113,6 +128,19 @@ describe("ProjectSkillsEditor", () => {
     fireEvent.click(screen.getAllByRole("checkbox")[0]!);
     fireEvent.click(screen.getByRole("button", { name: en.skillEditors.save }));
     expect(p.onSave).toHaveBeenCalledWith({ selected: ["global:tdd"], env: { program: "node", args: ["b.js", "--y", "--z"] } }, 7);
+  });
+
+  it("allows a second project edit after a save was acknowledged with a new revision", () => {
+    const p = proj();
+    const { rerender } = render(<ProjectSkillsEditor {...p} />);
+    fireEvent.change(screen.getByLabelText(en.skillEditors.program), { target: { value: "bun" } });
+    fireEvent.click(screen.getByRole("button", { name: en.skillEditors.save }));
+    expect((p.onSave as ReturnType<typeof vi.fn>).mock.calls.at(-1)![1]).toBe(7);
+    rerender(<ProjectSkillsEditor {...p} data={{ projectId: "p1", revision: 8, selected: [], env: { program: "bun", args: ["a.js", "--x"] } }} />);
+    fireEvent.change(screen.getByLabelText(en.skillEditors.program), { target: { value: "deno" } });
+    expect(screen.queryByRole("alert")).toBeNull();
+    fireEvent.click(screen.getByRole("button", { name: en.skillEditors.save }));
+    expect((p.onSave as ReturnType<typeof vi.fn>).mock.calls.at(-1)![1]).toBe(8);
   });
 
   it("ignores a slow read of the previous project", () => {

@@ -91,7 +91,7 @@ export function RoleSkillsEditor({ role, revision, available, selected, resolved
   const dirty = draft !== undefined && !sameList(draft.selected, selected);
   const stale = dirty && draft.baseRevision !== revision;
   const disabled = unavailable || busy;
-  const edit = (next: string[]) => setDrafts((d) => ({ ...d, [role]: { selected: next, baseRevision: d[role]?.baseRevision ?? revision } }));
+  const edit = (next: string[]) => setDrafts((d) => ({ ...d, [role]: { selected: next, baseRevision: dirty ? d[role]!.baseRevision : revision } }));
   const cancel = () => setDrafts((d) => { const { [role]: _drop, ...rest } = d; return rest; });
   return (
     <section aria-label={labels.roleTitle}>
@@ -149,7 +149,7 @@ export function ProjectSkillsEditor({ projectId, data, available, resolved, unav
   const stale = dirty && state.baseRevision !== data.revision;
   const problems = envHealth(current.env, labels);
   const disabled = unavailable || busy;
-  const edit = (next: ProjectDraft) => setDrafts((d) => ({ ...d, [projectId]: { draft: next, baseRevision: d[projectId]?.baseRevision ?? data.revision } }));
+  const edit = (next: ProjectDraft) => setDrafts((d) => ({ ...d, [projectId]: { draft: next, baseRevision: dirty ? d[projectId]!.baseRevision : data.revision } }));
   const cancel = () => setDrafts((d) => { const { [projectId]: _drop, ...rest } = d; return rest; });
   return (
     <section aria-label={labels.projectTitle}>
