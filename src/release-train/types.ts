@@ -8,8 +8,10 @@ export type {
   LotRiskClass,
   PathClassifiers,
   PostReleaseLocalSync,
+  PrAuthorAssociation,
   PreMergeGuard,
   ReleaseTrainMode,
+  ReleaseTrainPrSourceConfig,
   ReleaseTrainPresetDefinition,
   ReleaseTrainPresetId,
   ReleaseTrainRepoConfig,
@@ -20,3 +22,17 @@ export type {
   SmokeConfig,
   WindowPolicy,
 } from "./schema";
+export type {
+  AdaptiveScanDelayParams,
+  CollectPrLotsDeps,
+  CollectPrLotsParams,
+  CollectPrLotsResult,
+  CollectedPrLotInput,
+  ExistingPendingPrLot,
+  OpenPullRequest,
+  PrChangedFile,
+  PrEvictionAction,
+  PrEvictionReason,
+  PrLotSourceMetadata,
+  PrStatusCheck,
+} from "./pr-source";
