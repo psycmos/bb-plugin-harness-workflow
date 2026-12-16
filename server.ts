@@ -221,6 +221,8 @@ const trainViewSchema = z.object({
   guards: z.array(trainGuardSchema),
   localTruthMinutes: z.number().nullable(),
   lots: z.array(trainLotSchema),
+  lastScanError: z.string().nullable().optional(),
+  lastScanAtMs: z.number().nullable().optional(),
 });
 const releaseTrainMetricsSchema = z.object({
   trainsCompleted: z.number(),
@@ -3163,7 +3165,10 @@ export function createHarnessService({
   const prScanAbortController = new AbortController();
   const prScanTimers = new Map<string, ReturnType<typeof setTimeout>>();
   const prRateLimitedUntil = new Map<string, number>();
-  const prLastScanState = new Map<string, { targetOid: string | null; scannedAtMs: number; pendingCount: number }>();
+  const prLastScanState = new Map<
+    string,
+    { targetOid: string | null; scannedAtMs: number; pendingCount: number; lastScanError: string | null }
+  >();
   const prFeedbackLedgerPath = join(releaseTrainStorageDir, "release-train", "pr-feedback-ledger.json");
   const prScanTimeoutMs = prSourceDeps?.scanTimeoutMs ?? PR_SCAN_TIMEOUT_MS;
   const rtGitRunner = releaseTrainDeps?.gitRunner ?? defaultGitRunner;
@@ -3440,8 +3445,10 @@ export function createHarnessService({
     projectId: string,
     repo: string,
     ownerCfg: ReleaseTrainRepoConfig,
-    force = false,
+    optsOrForce: boolean | { force?: boolean; evaluateAfterScan?: boolean } = false,
   ): Promise<PrSourceScanProjectOutcome> {
+    const force = typeof optsOrForce === "boolean" ? optsOrForce : Boolean(optsOrForce.force);
+    const evaluateAfterScan = typeof optsOrForce === "boolean" ? true : (optsOrForce.evaluateAfterScan ?? true);
     const currentNow = now();
     const effective = resolveEffectiveRepoConfig(ownerCfg, loadRepoReleaseTrainFile(repo)).config;
     const statusBefore = await releaseTrainEngine.getStatus(projectId).catch(() => null);
@@ -3497,6 +3504,7 @@ export function createHarnessService({
       !force &&
       activeQueueCount === 0 &&
       prevScan &&
+      prevScan.lastScanError === null &&
       prevScan.pendingCount === 0 &&
       prevScan.targetOid !== null &&
       localOid === prevScan.targetOid &&
@@ -3608,12 +3616,22 @@ export function createHarnessService({
         });
       }
 
-      const statusAfter = await releaseTrainEngine.getStatus(projectId).catch(() => null);
-      const nextPendingCount = statusAfter?.trains[0]?.collected ?? activeQueueCount;
+      const statusBeforeEval = await releaseTrainEngine.getStatus(projectId).catch(() => null);
+      let nextPendingCount = statusBeforeEval?.trains[0]?.collected ?? activeQueueCount;
+      if (evaluateAfterScan && (ingestedCount > 0 || staleEvictedCount > 0 || nextPendingCount > 0)) {
+        try {
+          await releaseTrainEngine.evaluateRepo({ projectId, repo, activeRepoRuns: 0 });
+        } catch {
+          // Fail-safe: evaluation failure must not crash the PR scanner.
+        }
+        const statusAfterEval = await releaseTrainEngine.getStatus(projectId).catch(() => null);
+        nextPendingCount = statusAfterEval?.trains[0]?.collected ?? nextPendingCount;
+      }
       prLastScanState.set(projectId, {
         targetOid: localOid,
         scannedAtMs: now(),
         pendingCount: nextPendingCount,
+        lastScanError: null,
       });
 
       return {
@@ -3635,6 +3653,13 @@ export function createHarnessService({
       };
     } catch (error) {
       const message = error instanceof Error ? error.message : String(error);
+      const prev = prLastScanState.get(projectId);
+      prLastScanState.set(projectId, {
+        targetOid: prev?.targetOid ?? localOid,
+        scannedAtMs: now(),
+        pendingCount: prev?.pendingCount ?? activeQueueCount,
+        lastScanError: message,
+      });
       const isRateLimit = PR_RATE_LIMIT_RE.test(message);
       if (isRateLimit) {
         const until = now() + RATE_LIMIT_BACKOFF_MS;
@@ -3872,7 +3897,22 @@ export function createHarnessService({
     });
   }
 
+  async function evaluateReleaseTrainByRepoKey(repoKey: string): Promise<void> {
+    const status = await releaseTrainEngine.getStatus().catch(() => null);
+    if (!status) return;
+    const match = status.trains.find(
+      (t) => t.repo && computeRepoTargetHash(t.repo, t.targetBranch) === repoKey,
+    );
+    if (!match || !match.repo) return;
+    await releaseTrainEngine.evaluateRepo({
+      projectId: match.projectId,
+      repo: match.repo,
+      activeRepoRuns: 0,
+    }).catch(() => undefined);
+  }
+
   function toTrainView(entry: ReleaseTrainStatusEntry): z.output<typeof trainViewSchema> {
+    const scanState = prLastScanState.get(entry.projectId);
     return {
       projectId: entry.projectId,
       projectName: entry.projectName,
@@ -3884,6 +3924,12 @@ export function createHarnessService({
       guards: entry.guards,
       localTruthMinutes: entry.localTruthMinutes,
       lots: entry.lots,
+      ...(scanState
+        ? {
+            lastScanError: scanState.lastScanError,
+            lastScanAtMs: scanState.scannedAtMs,
+          }
+        : {}),
     };
   }
 
@@ -7097,7 +7143,23 @@ export function createHarnessService({
         }
       }
       const evaluated = [];
+      const rtCfg = await store.getReleaseTrainConfig().catch(() => null);
       for (const target of targets) {
+        const ownerCfg = rtCfg?.projects[target.projectId];
+        if (ownerCfg) {
+          let prSourceEnabled = ownerCfg.prSource.enabled;
+          try {
+            prSourceEnabled = resolveEffectiveRepoConfig(ownerCfg, loadRepoReleaseTrainFile(target.repo)).config.prSource.enabled;
+          } catch {
+            // Keep owner config if repo file cannot be read
+          }
+          if (prSourceEnabled) {
+            await scanSingleProjectPrSource(target.projectId, target.repo, ownerCfg, {
+              force: true,
+              evaluateAfterScan: false,
+            }).catch(() => null);
+          }
+        }
         const res = await releaseTrainEngine.evaluateRepo({
           projectId: target.projectId,
           repo: target.repo,
@@ -7322,11 +7384,71 @@ export function createHarnessService({
     scanPrSourcesOnce,
     startPrSourceScanner,
     stopPrSourceScanner,
+    evaluateReleaseTrainByRepoKey,
     startCapacityRuntime: (options?: CapacityRuntimeStartOptions) => capacityRuntime.start(options),
     disposeCapacityRuntime: () => capacityRuntime.dispose(),
     wakeCapacityRuntime: (reason?: IntakeWakeReason, options?: { readonly immediate?: boolean }) =>
       capacityRuntime.wake(reason, options),
     capacityHostId,
+  };
+}
+
+export interface ProductionReleaseTrainTimerScheduler extends ReleaseTrainTimerScheduler {
+  dispose(): void;
+  pendingCount(): number;
+}
+
+export function createProductionReleaseTrainTimerScheduler(opts: {
+  onWake: (repoKey: string) => Promise<void> | void;
+  now?: () => number;
+  setTimeoutFn?: typeof setTimeout;
+  clearTimeoutFn?: typeof clearTimeout;
+}): ProductionReleaseTrainTimerScheduler {
+  const timers = new Map<string, ReturnType<typeof setTimeout>>();
+  let disposed = false;
+  const getNow = opts.now ?? (() => Date.now());
+  const scheduleTimer = opts.setTimeoutFn ?? setTimeout;
+  const cancelTimer = opts.clearTimeoutFn ?? clearTimeout;
+
+  function cancelOneShot(repoKey: string): void {
+    const existing = timers.get(repoKey);
+    if (existing !== undefined) {
+      cancelTimer(existing);
+      timers.delete(repoKey);
+    }
+  }
+
+  function scheduleOneShot(wakeAtMs: number, repoKey: string): void {
+    if (disposed) return;
+    cancelOneShot(repoKey);
+    const rawDelay = Math.ceil(wakeAtMs - getNow());
+    const delayMs = Math.max(0, Math.min(2_147_483_647, Number.isFinite(rawDelay) ? rawDelay : 0));
+    const handle = scheduleTimer(() => {
+      timers.delete(repoKey);
+      if (disposed) return;
+      void Promise.resolve(opts.onWake(repoKey)).catch(() => undefined);
+    }, delayMs);
+    handle.unref?.();
+    timers.set(repoKey, handle);
+  }
+
+  function dispose(): void {
+    disposed = true;
+    for (const handle of timers.values()) {
+      cancelTimer(handle);
+    }
+    timers.clear();
+  }
+
+  function pendingCount(): number {
+    return timers.size;
+  }
+
+  return {
+    scheduleOneShot,
+    cancelOneShot,
+    dispose,
+    pendingCount,
   };
 }
 
@@ -7454,9 +7576,19 @@ export default async function plugin(bb: BbPluginApi) {
   // Host configuration only. An RPC caller's cwd locates relative files but never authorizes them.
   const promptRoots = (process.env.BB_HARNESS_PROMPT_ROOTS ?? join(homedir(), "handoffs"))
     .split(delimiter).map((root) => root.trim()).filter(isAbsolute);
+  let evaluateByRepoKey: ((repoKey: string) => Promise<void>) | null = null;
+  const releaseTrainTimerScheduler = process.env.VITEST
+    ? undefined
+    : createProductionReleaseTrainTimerScheduler({
+        onWake: async (repoKey) => {
+          if (!active || !evaluateByRepoKey) return;
+          await evaluateByRepoKey(repoKey);
+        },
+      });
   const {
     checkGuard, diagnostics, purgeMappedRoleOverrides, isWaveChildThread, setInteractionEventsState,
     scanPrSourcesOnce: _scanPrSourcesOnce, startPrSourceScanner, stopPrSourceScanner,
+    evaluateReleaseTrainByRepoKey,
     startCapacityRuntime, disposeCapacityRuntime, wakeCapacityRuntime: _wakeCapacityRuntime,
     capacityHostId: _capacityHostId,
     ...handlers
@@ -7472,11 +7604,13 @@ export default async function plugin(bb: BbPluginApi) {
     listDiscoveredProjects: process.env.VITEST ? async () => ({ projects: [], warnings: [] }) : readBbDiscoveredProjects,
     roleCatalogPath,
     storageDir: resolveDefaultReleaseTrainStorageDir(process.env),
+    releaseTrainTimerScheduler,
     capacityDeps: createProductionCapacityDeps({
       localHostId: process.env.BB_HOST_ID?.trim() || undefined,
       authorizedRoots: [pluginDir],
     }),
   });
+  evaluateByRepoKey = evaluateReleaseTrainByRepoKey;
   await purgeMappedRoleOverrides();
   bb.rpc.register(rpcContract, handlers);
   const service = {
@@ -7613,6 +7747,7 @@ export default async function plugin(bb: BbPluginApi) {
   bb.onDispose(async () => {
     active = false;
     stopPrSourceScanner();
+    releaseTrainTimerScheduler?.dispose();
     await disposeCapacityRuntime();
     try { await unsubscribe(); } catch { /* Optional host subscription. */ }
   });
