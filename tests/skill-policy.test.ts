@@ -253,6 +253,10 @@ describe("resolveSkillsV1 — roles, tiers, bugs, ACP, kinds and stable ordering
             always: ["alpha-ui-kit", "tdd"],
             byDomain: { "frontend-web": ["designs"] },
           },
+          allowedExtraSkills: [
+            "retro",
+            "skill_0000000000000000000000000000000000000000000000000000000000000001",
+          ],
           devServer: {
             mode: "shared-singleton",
             start: { program: "npm", args: ["run", "dev", "--", "--port", "{{port}}"], timeoutMs: 30_000 },
@@ -497,6 +501,11 @@ describe("resolveSkillsV1 — roles, tiers, bugs, ACP, kinds and stable ordering
       },
     ]);
 
+    const policy: SkillPolicyV1 = {
+      ...DEFAULT_SKILL_POLICY_V1,
+      allowedExtraSkills: ["retro", "retro-alias"],
+    };
+
     const res = resolveSkillsV1(
       {
         version: 1,
@@ -515,7 +524,7 @@ describe("resolveSkillsV1 — roles, tiers, bugs, ACP, kinds and stable ordering
           },
         ],
       },
-      DEFAULT_SKILL_POLICY_V1,
+      policy,
       catalog,
     );
 
@@ -882,6 +891,7 @@ describe("resolveSkillsV1 — permutations and immutability", () => {
             always: ["alpha-ui-kit"],
             byDomain: { ui: ["designs"] },
           },
+          allowedExtraSkills: ["retro"],
           devServer: {
             mode: "shared-singleton",
             start: { program: "npm", args: ["run", "dev", "--", "--port", "{{port}}"], timeoutMs: 20_000 },
@@ -963,5 +973,186 @@ describe("resolveSkillsV1 — permutations and immutability", () => {
 
     // Returned devServer is a fresh copy (mutating output does not affect frozen policy)
     expect(res1.devServer).not.toBe(policy.projects["project-alpha"].devServer);
+  });
+});
+
+describe("resolveSkillsV1 — positive authorization and composition for extraSkills", () => {
+  it("forbids extraSkills by default when neither global nor project policy authorizes them", () => {
+    const catalog = makeCatalog("project-alpha", "env-alpha-ref", [
+      ...BASE_SKILLS,
+      {
+        id: "skill_optional_0001",
+        name: "optional",
+        scope: "project",
+        providers: [],
+        path: "/workspace/alpha/skills/optional/SKILL.md",
+        sha256: hexSha("9"),
+      },
+    ]);
+
+    const res = resolveSkillsV1(
+      {
+        version: 1,
+        bbProjectId: "project-alpha",
+        environmentId: "env-alpha-ref",
+        units: [
+          {
+            unitKey: "u-extra-unauth",
+            role: "worker",
+            kind: "code",
+            tier: "T1",
+            domain: "backend",
+            providerId: "codex",
+            isBug: false,
+            extraSkills: ["optional"],
+          },
+        ],
+      },
+      DEFAULT_SKILL_POLICY_V1,
+      catalog,
+    );
+
+    const u = res.units[0];
+    expect("error" in u && !("skills" in u)).toBe(true);
+    if ("error" in u) {
+      expect(u.error.code).toBe("skill_forbidden");
+    }
+  });
+
+  it("composes global and project allowedExtraSkills additively (union) while forbiddenSkills still wins", () => {
+    const policy: SkillPolicyV1 = {
+      ...DEFAULT_SKILL_POLICY_V1,
+      revision: 5,
+      allowedExtraSkills: ["retro", "designs"],
+      projects: {
+        "project-alpha": {
+          skills: { always: [], byDomain: {} },
+          allowedExtraSkills: ["alpha-ui-kit"],
+          forbiddenSkills: ["designs"],
+        },
+      },
+    };
+
+    const res = resolveSkillsV1(
+      {
+        version: 1,
+        bbProjectId: "project-alpha",
+        environmentId: "env-alpha-ref",
+        units: [
+          {
+            unitKey: "u-global-and-project",
+            role: "integrator",
+            kind: "code",
+            tier: "T1",
+            domain: "ops",
+            providerId: "codex",
+            isBug: false,
+            extraSkills: ["retro", "alpha-ui-kit"],
+          },
+          {
+            unitKey: "u-project-forbids-global",
+            role: "integrator",
+            kind: "code",
+            tier: "T1",
+            domain: "ops",
+            providerId: "codex",
+            isBug: false,
+            extraSkills: ["designs"],
+          },
+          {
+            unitKey: "u-outside-union",
+            role: "integrator",
+            kind: "code",
+            tier: "T1",
+            domain: "ops",
+            providerId: "codex",
+            isBug: false,
+            extraSkills: ["beta-design-tokens"],
+          },
+        ],
+      },
+      policy,
+      makeCatalog("project-alpha", "env-alpha-ref"),
+    );
+
+    const byKey = new Map(res.units.map((u) => [u.unitKey, u]));
+
+    const allowed = byKey.get("u-global-and-project");
+    expect(allowed && "skills" in allowed).toBe(true);
+    if (allowed && "skills" in allowed) {
+      expect(allowed.skills.map((s) => ({ name: s.name, reason: s.reason }))).toEqual([
+        { name: "global-agent-guardrails", reason: "provider:guard" },
+        { name: "side-findings", reason: "role:always" },
+        { name: "retro", reason: "extra" },
+        { name: "alpha-ui-kit", reason: "extra" },
+      ]);
+    }
+
+    const deniedByProject = byKey.get("u-project-forbids-global");
+    expect(deniedByProject && "error" in deniedByProject).toBe(true);
+    if (deniedByProject && "error" in deniedByProject) {
+      expect(deniedByProject.error.code).toBe("skill_forbidden");
+    }
+
+    const deniedOutside = byKey.get("u-outside-union");
+    expect(deniedOutside && "error" in deniedOutside).toBe(true);
+    if (deniedOutside && "error" in deniedOutside) {
+      expect(deniedOutside.error.code).toBe("skill_forbidden");
+    }
+  });
+
+  it("does not let an ambiguous short name in allowedExtraSkills authorize homonymous skills by canonical id", () => {
+    const homonymousCatalog = makeCatalog("project-alpha", "env-alpha-ref", [
+      ...BASE_SKILLS,
+      {
+        id: "skill_homonym_plugin_0001",
+        name: "shared-guide",
+        scope: "plugin",
+        providers: [],
+        path: "/skills/plugin/shared-guide/SKILL.md",
+        sha256: hexSha("e"),
+      },
+      {
+        id: "skill_homonym_project_0002",
+        name: "shared-guide",
+        scope: "project",
+        providers: [],
+        path: "/workspace/alpha/skills/shared-guide/SKILL.md",
+        sha256: hexSha("f"),
+      },
+    ]);
+
+    const policy: SkillPolicyV1 = {
+      ...DEFAULT_SKILL_POLICY_V1,
+      allowedExtraSkills: ["shared-guide"],
+    };
+
+    const res = resolveSkillsV1(
+      {
+        version: 1,
+        bbProjectId: "project-alpha",
+        environmentId: "env-alpha-ref",
+        units: [
+          {
+            unitKey: "u-ambiguous-allow",
+            role: "integrator",
+            kind: "code",
+            tier: "T1",
+            domain: "ops",
+            providerId: "codex",
+            isBug: false,
+            extraSkills: ["skill_homonym_plugin_0001"],
+          },
+        ],
+      },
+      policy,
+      homonymousCatalog,
+    );
+
+    const u = res.units[0];
+    expect("error" in u && !("skills" in u)).toBe(true);
+    if ("error" in u) {
+      expect(u.error.code).toBe("skill_forbidden");
+    }
   });
 });

@@ -129,6 +129,10 @@ export const ProjectSkillProfileV1Schema = z
       byDomain: z.record(DomainKeySchema, z.array(SkillRefSchema)).default({}),
     }),
     devServer: ProjectDevServerV1Schema.nullable().optional(),
+    /**
+     * Project-level positive allow-list for unit `extraSkills`.
+     * Composed additively (union) with `policy.allowedExtraSkills`; `forbiddenSkills` always wins.
+     */
     allowedExtraSkills: z.array(SkillRefSchema).optional(),
     forbiddenSkills: z.array(SkillRefSchema).optional(),
   })
@@ -158,6 +162,11 @@ export const SkillPolicyV1Schema = z
     version: z.literal(1),
     revision: z.int().min(0),
     providerGuards: z.record(ProviderGuardKeySchema, z.array(SkillRefSchema)).optional(),
+    /**
+     * Global positive allow-list for unit `extraSkills` (default-deny when omitted or empty).
+     * Composed additively (union) with `projects[bbProjectId].allowedExtraSkills`;
+     * `forbiddenSkills` (global or project) always overrides authorization.
+     */
     allowedExtraSkills: z.array(SkillRefSchema).optional(),
     forbiddenSkills: z.array(SkillRefSchema).optional(),
     roles: z.strictObject({
@@ -411,6 +420,36 @@ function matchesAnyRef(entry: SkillCatalogEntryV1, ref: string, list: readonly s
   return list.includes(ref) || list.includes(entry.id) || list.includes(entry.name);
 }
 
+/**
+ * Positive authorization check for unit `extraSkills` (default-deny).
+ *
+ * Contract:
+ * - Effective allow-list is the additive union of `policy.allowedExtraSkills` and
+ *   `projectProfile?.allowedExtraSkills` (empty when both are omitted).
+ * - `forbiddenSkills` (global or project) is enforced before this check and always wins.
+ * - An allow-list reference authorizes `entry` if it matches `entry.id` canonically, or if it
+ *   matches `entry.name` and that short name resolves unambiguously to `entry.id` for `providerId`.
+ */
+function isExtraSkillAuthorized(
+  entry: SkillCatalogEntryV1,
+  catalogEntries: readonly SkillCatalogEntryV1[],
+  providerId: string,
+  allowedRefs: readonly string[],
+): boolean {
+  for (const allowedRef of allowedRefs) {
+    if (allowedRef === entry.id) {
+      return true;
+    }
+    if (allowedRef === entry.name) {
+      const resolved = resolveCatalogEntry(allowedRef, catalogEntries, providerId);
+      if (resolved.ok && resolved.entry.id === entry.id) {
+        return true;
+      }
+    }
+  }
+  return false;
+}
+
 function cloneDevServer(devServer: ProjectDevServerV1 | null | undefined): ProjectDevServerV1 | null {
   if (!devServer) return null;
   return {
@@ -525,6 +564,10 @@ function resolveUnit(
     ...(policy.forbiddenSkills ?? []),
     ...(projectProfile?.forbiddenSkills ?? []),
   ];
+  const allowedExtraAll = [
+    ...(policy.allowedExtraSkills ?? []),
+    ...(projectProfile?.allowedExtraSkills ?? []),
+  ];
 
   for (const candidate of candidates) {
     if (unit.kind !== "code" && isRoleLayer(candidate.reason) && candidate.ref === "tdd") {
@@ -556,24 +599,12 @@ function resolveUnit(
     }
 
     if (candidate.reason === "extra") {
-      if (policy.allowedExtraSkills !== undefined && !matchesAnyRef(entry, candidate.ref, policy.allowedExtraSkills)) {
+      if (!isExtraSkillAuthorized(entry, catalogEntries, unit.providerId, allowedExtraAll)) {
         return {
           unitKey: unit.unitKey,
           error: {
             code: "skill_forbidden",
-            message: `Extra skill "${candidate.ref}" (${entry.id}) is not authorized by global policy`,
-          },
-        };
-      }
-      if (
-        projectProfile?.allowedExtraSkills !== undefined
-        && !matchesAnyRef(entry, candidate.ref, projectProfile.allowedExtraSkills)
-      ) {
-        return {
-          unitKey: unit.unitKey,
-          error: {
-            code: "skill_forbidden",
-            message: `Extra skill "${candidate.ref}" (${entry.id}) is not authorized by project policy`,
+            message: `Extra skill "${candidate.ref}" (${entry.id}) is not authorized by global or project policy`,
           },
         };
       }
