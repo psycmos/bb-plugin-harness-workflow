@@ -1,6 +1,7 @@
 import { constants, existsSync } from "node:fs";
 import * as fs from "node:fs/promises";
-import { basename, dirname, isAbsolute, join, resolve } from "node:path";
+import { tmpdir } from "node:os";
+import { basename, dirname, isAbsolute, join, relative, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { parseArgs } from "node:util";
 import { parse } from "yaml";
@@ -12,6 +13,7 @@ import { SkillsRequestV1Schema, SkillsResultV1Schema } from "../engine/skill-pol
 import { ReceiptUnitReviewSchema } from "../auditor";
 import { DispatchManifestSchema } from "../dispatch/types";
 import { NativeHarvestStatusSchema } from "../server/storage";
+import { CapacityDecideInputSchema, type CapacityService } from "../server/capacity-service";
 import { ContextOperationKindSchema, ContextPolicySchema } from "../watchdog/types";
 import { GuardModeSchema } from "../guard";
 import {
@@ -40,13 +42,14 @@ export interface HarnessCliDeps {
     "release_train_status" | "release_train_metrics" | "release_train_action" |
     "release_train_ingest" | "release_train_evaluate" | "release_train_compose" |
     "release_train_bisect" | "release_train_sync_local" |
-    "profiles_get" | "profiles_update" | "skills_resolve">;
+    "profiles_get" | "profiles_update" | "skills_resolve"> & Partial<CapacityService>;
   fs?: {
     readFile?(path: string, encoding: "utf8"): Promise<string>;
     readdir?(path: string): Promise<string[]>;
     stat?(path: string): Promise<{ size: number; isFile(): boolean }>;
   };
   cwd?: string;
+  capacityInputDir?: string;
   threadId?: string;
   projectId?: string;
   pluginDir?: string;
@@ -104,6 +107,12 @@ const commands = [
   { name: "release-train exclude", summary: "Exclude a queued lot from a project release train", usage: "bb harness release-train exclude <projectId> --lot <lotId> [--json]" },
   { name: "release-train promote", summary: "Promote a queued lot as urgent in a project release train", usage: "bb harness release-train promote <projectId> --lot <lotId> [--json]" },
   { name: "release-train sync-local", summary: "Fast-forward sync a local checkout after release (--ff-only)", usage: "bb harness release-train sync-local --repo <path> --branch <branch> [--remote <name>] [--json]" },
+  { name: "capacity status", summary: "Show versioned host capacity status, policy, sample and limits", usage: "bb harness capacity status [--host <id>] [--json]" },
+  { name: "capacity update", summary: "Update host capacity policy with optimistic concurrency (CAS)", usage: "bb harness capacity update --expected-revision <n> --patch-json <json> [--host <id>] [--json]" },
+  { name: "capacity pause", summary: "Pause new capacity admissions for a host", usage: "bb harness capacity pause --expected-revision <n> [--host <id>] [--json]" },
+  { name: "capacity resume", summary: "Resume capacity admissions for a host", usage: "bb harness capacity resume --expected-revision <n> [--host <id>] [--json]" },
+  { name: "capacity drain", summary: "Drain active work on a host without starting new entries", usage: "bb harness capacity drain --expected-revision <n> [--target-count <n>] [--host <id>] [--json]" },
+  { name: "capacity decide", summary: "Run deterministic capacity arbitration from a private input file", usage: "bb harness capacity decide --input-file <path> [--host <id>] [--json]" },
   { name: "doctor", summary: "Diagnose plugin and integration health", usage: "bb harness doctor [--json]" },
 ];
 
@@ -204,8 +213,14 @@ const optionDefinitions = {
   lot: { type: "string" },
   remote: { type: "string" },
   "request-json": { type: "string" },
+  host: { type: "string" },
+  "expected-revision": { type: "string" },
+  "patch-json": { type: "string" },
+  "target-count": { type: "string" },
+  "input-file": { type: "string" },
 } as const;
 const MAX_SKILLS_REQUEST_JSON_BYTES = 64_000;
+const MAX_CAPACITY_JSON_BYTES = 64_000;
 const SECRET_IN_REQUEST_RE = new RegExp(
   [
     "BEGIN\\s+(?:RSA\\s+|OPENSSH\\s+|EC\\s+)?PRIVATE\\s+KEY",
@@ -327,8 +342,113 @@ function formatWatchdog({ config, summary }: Awaited<ReturnType<Service["watchdo
   ];
 }
 
+function makeCodedError(code: string, message: string): Error & { code: string } {
+  return Object.assign(new Error(message), { code });
+}
+
+function parseNonNegativeIntFlag(raw: string | undefined, flagName: string): number {
+  if (raw === undefined || !/^\d+$/.test(raw.trim())) {
+    throw makeCodedError("invalid_input", `${flagName} must be a non-negative integer.`);
+  }
+  const value = Number(raw.trim());
+  if (!Number.isSafeInteger(value) || value < 0) {
+    throw makeCodedError("invalid_input", `${flagName} must be a safe non-negative integer.`);
+  }
+  return value;
+}
+
+function isPathInsideDir(targetPath: string, baseDir: string): boolean {
+  const rel = relative(baseDir, targetPath);
+  return rel !== "" && !rel.startsWith("..") && !isAbsolute(rel);
+}
+
+async function readPrivateCapacityInputFile(rawPath: string, allowedBaseDir: string): Promise<string> {
+  if (!rawPath || rawPath.trim() === "" || rawPath.includes("\0")) {
+    throw makeCodedError("invalid_input", "capacity decide requires a valid --input-file path.");
+  }
+  const portable = rawPath.replaceAll("\\", "/");
+  if (/(?:^|\/)\.\.(?:\/|$)/.test(portable)) {
+    throw makeCodedError("path_outside_allowed_dir", "Refusing --input-file with path traversal segments.");
+  }
+  rejectSensitivePlanPath(rawPath);
+
+  let realAllowedDir: string;
+  try {
+    realAllowedDir = await fs.realpath(allowedBaseDir);
+  } catch {
+    throw makeCodedError("path_outside_allowed_dir", "Allowed capacity input directory does not exist.");
+  }
+
+  const candidatePath = isAbsolute(rawPath) ? resolve(rawPath) : resolve(realAllowedDir, rawPath);
+  if (!isPathInsideDir(candidatePath, realAllowedDir)) {
+    throw makeCodedError("path_outside_allowed_dir", "Refusing --input-file outside the allowed private directory.");
+  }
+
+  let lstatInfo: Awaited<ReturnType<typeof fs.lstat>>;
+  try {
+    lstatInfo = await fs.lstat(candidatePath);
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code === "ENOENT") {
+      throw makeCodedError("invalid_input", "Capacity decide input file does not exist.");
+    }
+    throw error;
+  }
+  if (lstatInfo.isSymbolicLink()) {
+    throw makeCodedError("symlink_rejected", "Refusing symlink for capacity decide --input-file.");
+  }
+
+  const realTarget = await fs.realpath(candidatePath);
+  if (realTarget !== candidatePath || !isPathInsideDir(realTarget, realAllowedDir)) {
+    throw makeCodedError("symlink_rejected", "Refusing --input-file that resolves through a symlink or outside the allowed directory.");
+  }
+  rejectSensitivePlanPath(realTarget);
+
+  const file = await fs.open(candidatePath, constants.O_RDONLY | constants.O_NONBLOCK | constants.O_NOFOLLOW);
+  try {
+    const st = await file.stat();
+    if (!st.isFile()) {
+      throw makeCodedError("invalid_input", "Capacity decide --input-file must be a regular file.");
+    }
+    if (process.platform !== "win32" && (st.mode & 0o077) !== 0) {
+      throw makeCodedError(
+        "insecure_file_permissions",
+        "Refusing --input-file with non-private permissions (must be owner-only, e.g. 0600).",
+      );
+    }
+    if (st.size > MAX_CAPACITY_JSON_BYTES) {
+      throw makeCodedError(
+        "payload_too_large",
+        `Capacity decide --input-file exceeds ${MAX_CAPACITY_JSON_BYTES} bytes.`,
+      );
+    }
+    const bytes = Buffer.alloc(MAX_CAPACITY_JSON_BYTES + 1);
+    let size = 0;
+    while (size < bytes.length) {
+      const { bytesRead } = await file.read(bytes, size, bytes.length - size, null);
+      if (bytesRead === 0) break;
+      size += bytesRead;
+    }
+    if (size > MAX_CAPACITY_JSON_BYTES) {
+      throw makeCodedError(
+        "payload_too_large",
+        `Capacity decide --input-file exceeds ${MAX_CAPACITY_JSON_BYTES} bytes.`,
+      );
+    }
+    const content = bytes.toString("utf8", 0, size);
+    if (SECRET_IN_REQUEST_RE.test(content)) {
+      throw makeCodedError(
+        "secret_detected",
+        "Refusing --input-file payload containing secret-like material.",
+      );
+    }
+    return content;
+  } finally {
+    await file.close();
+  }
+}
+
 export async function runHarnessCli(
-  argv: string[], { service, fs: fileSystem, cwd, threadId, projectId, pluginDir = fileURLToPath(new URL("../../", import.meta.url)) }: HarnessCliDeps,
+  argv: string[], { service, fs: fileSystem, cwd, capacityInputDir, threadId, projectId, pluginDir = fileURLToPath(new URL("../../", import.meta.url)) }: HarnessCliDeps,
 ): Promise<{ exitCode: number; stdout?: string; stderr?: string }> {
   const io = {
     readFile: fileSystem?.readFile?.bind(fileSystem) ?? fs.readFile,
@@ -347,7 +467,7 @@ export async function runHarnessCli(
     const { values, positionals } = parseArgs({ args: argv, options: optionDefinitions, allowPositionals: true });
     const [command, ...args] = positionals;
     if (values.help || command === undefined || command === "help") return reply({ help }, help);
-    const group = ["plan", "guard", "skills", "attention", "watchdog", "compliance", "release-train"].includes(command)
+    const group = ["plan", "guard", "skills", "attention", "watchdog", "compliance", "release-train", "capacity"].includes(command)
       || (command === "templates" && args.length > 0)
       || (command === "dispatch" && args[0] === "harvest");
     const rawVerb = group ? `${command} ${args.shift() ?? ""}` : command;
@@ -992,6 +1112,82 @@ export async function runHarnessCli(
           ...(values.remote ? { remote: values.remote } : {}),
         });
         return reply(result, `Sync local (${values.branch}): ${result.status}${result.reason ? ` (${result.reason})` : ""}.`);
+      }
+      case "capacity status": {
+        if (!service.capacity_status) return fail("Capacity service is not enabled on this host.", "capacity_unavailable");
+        const result = await service.capacity_status(values.host ? { hostId: values.host } : null);
+        return reply(result, [
+          `Capacity ${result.hostId} (rev ${result.revision}, profile=${result.policy.profile}, mode=${result.policy.mode})`,
+          `Limits: maxRuns=${result.limits.maxRuns}, maxWorkers=${result.limits.maxWorkers}`,
+          `Queue: ready=${result.queue.ready}, running=${result.queue.running}, held=${result.queue.held}`,
+          `Decision: ${result.decision?.reason ?? "none"}`,
+        ].join("\n"));
+      }
+      case "capacity update": {
+        if (!service.capacity_update) return fail("Capacity service is not enabled on this host.", "capacity_unavailable");
+        const expectedRevision = parseNonNegativeIntFlag(values["expected-revision"], "--expected-revision");
+        const rawPatch = values["patch-json"];
+        if (rawPatch === undefined || rawPatch.trim() === "") {
+          return fail("capacity update requires --patch-json <json>.", "invalid_input");
+        }
+        if (Buffer.byteLength(rawPatch, "utf8") > MAX_CAPACITY_JSON_BYTES) {
+          return fail(`--patch-json payload exceeds ${MAX_CAPACITY_JSON_BYTES} bytes.`, "payload_too_large");
+        }
+        if (SECRET_IN_REQUEST_RE.test(rawPatch)) {
+          return fail("Refusing --patch-json payload containing secret-like material.", "secret_detected");
+        }
+        let decoded: unknown;
+        try {
+          decoded = JSON.parse(rawPatch);
+        } catch {
+          return fail("Invalid JSON passed to --patch-json.", "invalid_input");
+        }
+        if (!decoded || typeof decoded !== "object" || Array.isArray(decoded)) {
+          return fail("--patch-json must decode to a JSON object.", "invalid_input");
+        }
+        const result = await service.capacity_update({
+          ...(values.host ? { hostId: values.host } : {}),
+          expectedRevision,
+          patch: decoded as Record<string, unknown>,
+        });
+        return reply(result, `Updated capacity ${result.hostId} to revision ${result.revision} (profile=${result.policy.profile}, mode=${result.policy.mode}).`);
+      }
+      case "capacity pause":
+      case "capacity resume":
+      case "capacity drain": {
+        if (!service.capacity_control) return fail("Capacity service is not enabled on this host.", "capacity_unavailable");
+        const action = verb.split(" ")[1] as "pause" | "resume" | "drain";
+        const expectedRevision = parseNonNegativeIntFlag(values["expected-revision"], "--expected-revision");
+        const targetCount = values["target-count"] !== undefined
+          ? parseNonNegativeIntFlag(values["target-count"], "--target-count")
+          : undefined;
+        const result = await service.capacity_control({
+          ...(values.host ? { hostId: values.host } : {}),
+          expectedRevision,
+          action,
+          ...(targetCount !== undefined ? { targetCount } : {}),
+        });
+        return reply(result, `Capacity ${result.hostId} ${action} -> mode=${result.policy.mode} (rev ${result.revision}).`);
+      }
+      case "capacity decide": {
+        if (!service.capacity_decide) return fail("Capacity service is not enabled on this host.", "capacity_unavailable");
+        if (!values["input-file"]?.trim()) {
+          return fail("capacity decide requires --input-file <path>.", "invalid_input");
+        }
+        const allowedDir = capacityInputDir ?? join(tmpdir(), "bb-harness-capacity");
+        const content = await readPrivateCapacityInputFile(values["input-file"], allowedDir);
+        let decoded: unknown;
+        try {
+          decoded = JSON.parse(content);
+        } catch {
+          return fail("Invalid JSON in capacity decide --input-file.", "invalid_input");
+        }
+        const parsed = CapacityDecideInputSchema.parse(decoded);
+        const result = await service.capacity_decide({
+          ...parsed,
+          ...(values.host ? { hostId: values.host } : {}),
+        });
+        return reply(result, `Capacity decide ${result.hostId} (rev ${result.revision}): ${result.reason} (grants=${result.grants.length}, held=${result.held.length}).`);
       }
       case "doctor": {
         const [health, skills, manifest] = await Promise.all([
