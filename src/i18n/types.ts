@@ -23,3 +23,5 @@ export type ParametersAndContractsMessages = {
       { label: string; help: string }>;
   };
 };
+
+export type SkillEditorsMessages = (typeof en)["skillEditors"];
