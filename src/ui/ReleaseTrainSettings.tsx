@@ -42,6 +42,10 @@ export interface TrainProjectConfig {
   blackouts: string;
   guards: string;
   verifyCommand: string;
+  prSourceEnabled?: boolean;
+  prSourceLabel?: string;
+  prSourceRequiredStatus?: string;
+  prSourcePostMergeNoticeDir?: string;
 }
 export interface TrainSettingsProject {
   id: string;
@@ -96,6 +100,12 @@ export interface ReleaseTrainSettingsLabels {
   guards: string;
   blackouts: string;
   verifyCommand: string;
+  prSourceSection?: string;
+  prSourceEnabled?: string;
+  prSourceLabel?: string;
+  prSourceRequiredStatus?: string;
+  prSourcePostMergeNoticeDir?: string;
+  prSourceRequiresVerify?: string;
   save: string;
   reset: string;
   standalone: string;
@@ -148,6 +158,12 @@ export const DEFAULT_RELEASE_TRAIN_SETTINGS_LABELS: ReleaseTrainSettingsLabels =
   guards: "Guards (one per line)",
   blackouts: "Blackout windows (one per line)",
   verifyCommand: "Verify command",
+  prSourceSection: "Pull request source",
+  prSourceEnabled: "Ingest open PRs (PR source)",
+  prSourceLabel: "PR label",
+  prSourceRequiredStatus: "Required PR status check",
+  prSourcePostMergeNoticeDir: "Post-merge notice directory (optional)",
+  prSourceRequiresVerify: "PR source requires a verification command",
   save: "Save",
   reset: "Reset",
   standalone: "Standalone: deterministic delivery only",
@@ -191,6 +207,9 @@ function ProjectForm({
   if (cfg.executor === "crew-member" && (cfg.crew.trim() === "" || cfg.memberAddress.trim() === "")) problems.push(`${labels.crew} / ${labels.memberAddress}`);
   if (cfg.executor === "graph-studio-flow" && cfg.graphId.trim() === "") problems.push(labels.graph);
   if (cfg.executor === "external-command" && (cfg.externalProgram.trim() === "" || !Number.isInteger(cfg.externalTimeoutMs) || cfg.externalTimeoutMs < 1000 || cfg.externalTimeoutMs > 3_600_000)) problems.push(`${labels.externalProgram} / ${labels.externalTimeout}`);
+  if (cfg.prSourceEnabled === true && cfg.verifyCommand.trim() === "") {
+    problems.push(labels.prSourceRequiresVerify ?? DEFAULT_RELEASE_TRAIN_SETTINGS_LABELS.prSourceRequiresVerify!);
+  }
   const invalid = problems.length > 0;
   const num = (key: "minLots" | "maxLots" | "maxWaitMinutes" | "quiescenceSeconds", label: string) => (
     <div className="min-w-0">
@@ -334,6 +353,14 @@ function ProjectForm({
         {check("attestation", labels.attestation)}
         {check("bisect", labels.bisect)}
         {check("syncFfOnly", labels.sync)}
+        <label className="flex items-center gap-2 text-sm">
+          <input
+            type="checkbox"
+            checked={Boolean(cfg.prSourceEnabled)}
+            onChange={(e) => set("prSourceEnabled", e.target.checked)}
+          />{" "}
+          {labels.prSourceEnabled ?? DEFAULT_RELEASE_TRAIN_SETTINGS_LABELS.prSourceEnabled}
+        </label>
       </div>
       <details className="min-w-0">
         <summary className="cursor-pointer text-xs font-semibold">{labels.advanced}</summary>
@@ -350,6 +377,43 @@ function ProjectForm({
             <label htmlFor={id("verify")} className="mb-1 block text-xs font-medium">{labels.verifyCommand}</label>
             <input id={id("verify")} className={inputClass} value={cfg.verifyCommand} onChange={(e) => set("verifyCommand", e.target.value)} />
           </div>
+          {cfg.prSourceEnabled ? (
+            <>
+              <div>
+                <label htmlFor={id("prLabel")} className="mb-1 block text-xs font-medium">
+                  {labels.prSourceLabel ?? DEFAULT_RELEASE_TRAIN_SETTINGS_LABELS.prSourceLabel}
+                </label>
+                <input
+                  id={id("prLabel")}
+                  className={inputClass}
+                  value={cfg.prSourceLabel ?? "ready"}
+                  onChange={(e) => set("prSourceLabel", e.target.value)}
+                />
+              </div>
+              <div>
+                <label htmlFor={id("prStatus")} className="mb-1 block text-xs font-medium">
+                  {labels.prSourceRequiredStatus ?? DEFAULT_RELEASE_TRAIN_SETTINGS_LABELS.prSourceRequiredStatus}
+                </label>
+                <input
+                  id={id("prStatus")}
+                  className={inputClass}
+                  value={cfg.prSourceRequiredStatus ?? "ci-green"}
+                  onChange={(e) => set("prSourceRequiredStatus", e.target.value)}
+                />
+              </div>
+              <div className="@xl:col-span-2">
+                <label htmlFor={id("prNoticeDir")} className="mb-1 block text-xs font-medium">
+                  {labels.prSourcePostMergeNoticeDir ?? DEFAULT_RELEASE_TRAIN_SETTINGS_LABELS.prSourcePostMergeNoticeDir}
+                </label>
+                <input
+                  id={id("prNoticeDir")}
+                  className={inputClass}
+                  value={cfg.prSourcePostMergeNoticeDir ?? ""}
+                  onChange={(e) => set("prSourcePostMergeNoticeDir", e.target.value)}
+                />
+              </div>
+            </>
+          ) : null}
         </div>
       </details>
       {invalid ? (

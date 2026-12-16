@@ -620,6 +620,7 @@ export const pt: Messages = {
       guards: "Guardas",
       blackouts: "Janelas de bloqueio",
       commands: "Comandos opcionais",
+      prSource: "Origem por Pull Request",
     },
     fields: {
       windowMinMinutes: "Espera mínima",
@@ -633,6 +634,11 @@ export const pt: Messages = {
       verifyCommand: "Comando de verificação",
       guardCommand: "Comando de guarda",
       blackoutRange: "Janela de bloqueio",
+      prSourceEnabled: "Ingerir PRs abertos (origem PR)",
+      prSourceLabel: "Etiqueta de PR",
+      prSourceRequiredStatus: "Estado obrigatório do PR",
+      prSourcePostMergeNoticeDir: "Directório de aviso pós-fusão (opcional)",
+      prSourceRequiresVerify: "A origem por PR exige um comando de verificação",
     },
     status: {
       idle: "Em repouso",
@@ -650,6 +656,7 @@ export const pt: Messages = {
       age: "Idade",
       mergeTreeOk: "Verificação de fusão aprovada",
       mergeTreeFail: "Verificação de fusão falhou",
+      prSourceBadge: "PR #{number}",
     },
     actions: {
       flush: "Entregar agora",
