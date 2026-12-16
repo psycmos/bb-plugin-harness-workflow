@@ -1,6 +1,6 @@
 // @vitest-environment jsdom
 import { beforeEach, describe, expect, it, vi } from "vitest";
-import { act, cleanup, fireEvent, waitFor, within } from "@testing-library/react";
+import { act, cleanup, fireEvent, render, waitFor, within } from "@testing-library/react";
 import type { Matcher } from "vitest";
 
 declare module "vitest" {
@@ -12,7 +12,9 @@ declare module "vitest" {
   }
 }
 import { en } from "../src/i18n/en";
+import { pt } from "../src/i18n/pt";
 import { DEFAULT_EXECUTION_POLICY } from "../src/engine/model-catalog";
+import { TeamRoleSkillsSection } from "../src/ui/TeamTemplatesTab";
 import { rpcContract } from "../server";
 import { seedCascades, type Cascades } from "../src/engine/cascade";
 import { H4_SCHEDULING_DEFAULTS } from "../src/engine/catalog-data";
@@ -537,30 +539,51 @@ describe("Parameters & Contracts", () => {
     const label = labels.parameters.intakeBatchSize.label;
     fireEvent.change(await panel.findByRole("spinbutton", { name: label }), { target: { value: "9" } });
     openTab(view, "team");
-    expect(view.getByRole<HTMLInputElement>("spinbutton", { name: "Tasks per intake window" }).value).toBe("9");
-    fireEvent.click(view.getByRole("button", { name: "Save" }));
+    const batch = view.getByRole<HTMLInputElement>("spinbutton", { name: "Tasks per intake window" });
+    expect(batch.value).toBe("9");
+    fireEvent.click(within(batch.closest("form")!).getByRole("button", { name: "Save" }));
     await waitFor(() => expect(backend.calls.find(({ method }) => method === "team_set_execution_policy")?.input)
       .toEqual({ intakeBatchSize: 9 }));
     openTab(view, "parameters");
     expect(view.getByRole<HTMLInputElement>("spinbutton", { name: label }).value).toBe("9");
   });
+
+  it("renders the autofill limit with its default of 3 and omits discovery and release train controls", async () => {
+    const backend = createBackend();
+    backend.tracked.release_train_config_get = vi.fn(() => ({
+      configRevision: 1,
+      projects: [{
+        id: "p-alpha",
+        name: "Alpha",
+        config: {
+          mode: "off", executor: "deterministic-git", crew: "", memberAddress: "", graphId: "", modelOverride: "",
+          externalProgram: "", externalArgs: "", externalTimeoutMs: 300000, strategy: "streaming-train-pr",
+          minLots: 2, maxLots: 6, maxWaitMinutes: 10, quiescenceSeconds: 60, riskGlobs: "", attestation: true,
+          bisect: true, syncFfOnly: true, blackouts: "", guards: "", verifyCommand: "",
+        },
+      }],
+      capabilities: { mode: "standalone", availableCrewIntegrators: [], availableGraphs: [] },
+    }));
+    const { panel } = await open(backend);
+    expect(panel.getByRole<HTMLInputElement>("spinbutton", { name: en.parametersAndContracts.parameters.autofillMaxDispatchesPerTurn.label }).value).toBe("3");
+    expect(panel.queryByTestId("discovery-project-XYZ")).toBeNull();
+    expect(panel.queryByRole("region", { name: "Discovery loop projects" })).toBeNull();
+    expect(panel.queryByRole("button", { name: "Refresh discovery" })).toBeNull();
+    expect(panel.queryByRole("button", { name: "Add project" })).toBeNull();
+    expect(panel.queryByTestId("release-train-settings-section")).toBeNull();
+  });
 });
 
-describe("Parameters discovery projects CRUD", () => {
+describe("Projects tab discovery projects CRUD", () => {
   async function open() {
     const backend = createBackend();
     const view = await mount(backend);
-    fireEvent.click(view.getByRole("tab", { name: "Parameters & Contracts" }));
+    fireEvent.click(view.getByRole("tab", { name: "Projects" }));
     const panel = within(view.getByRole("tabpanel"));
     await panel.findByTestId("discovery-project-XYZ");
-    return { backend, panel };
+    return { view, backend, panel };
   }
   const calls = (backend: Backend, method: string) => backend.calls.filter((call) => call.method === method).map(({ input }) => input);
-
-  it("renders the autofill limit with its default of 3", async () => {
-    const { panel } = await open();
-    expect(panel.getByRole<HTMLInputElement>("spinbutton", { name: en.parametersAndContracts.parameters.autofillMaxDispatchesPerTurn.label }).value).toBe("3");
-  });
 
   it("lists discovered projects disabled, toggles ON and saves, then removes", async () => {
     const { backend, panel } = await open();
@@ -584,7 +607,7 @@ describe("Parameters discovery projects CRUD", () => {
     fireEvent.change(panel.getByRole("textbox", { name: "New prefix" }), { target: { value: "qrs" } });
     fireEvent.click(panel.getByRole("switch", { name: "New enabled" }));
     fireEvent.click(panel.getByRole("button", { name: "Add project" }));
-    expect(await panel.findByRole("alert")).toHaveTextContent(/repo/);
+    expect(await panel.findByTestId("discovery-error")).toHaveTextContent(/repo/);
     fireEvent.change(panel.getByRole("textbox", { name: "New BB project id" }), { target: { value: "qrs-bb" } });
     fireEvent.change(panel.getByRole("textbox", { name: "New repository" }), { target: { value: "/work/qrs" } });
     fireEvent.click(panel.getByRole("button", { name: "Add project" }));
@@ -695,10 +718,11 @@ describe("Harness Workflow navPanel", () => {
     });
   });
 
-  it("renders the header, five accessible tabs and the standalone overview", async () => {
+  it("renders the header, six accessible tabs and the standalone overview", async () => {
     const view = await mount(createBackend());
     const tablist = view.getByRole("tablist");
-    expect(within(tablist).getAllByRole("tab")).toHaveLength(5);
+    expect(within(tablist).getAllByRole("tab")).toHaveLength(6);
+    expect(within(tablist).getByRole("tab", { name: "Projects" })).toBeInTheDocument();
     expect(within(tablist).getByRole("tab", { name: "Parameters & Contracts" })).toBeInTheDocument();
     expect(within(tablist).getByRole("tab", { selected: true })).toHaveTextContent("Overview");
     expect(view.getByText("Harness Workflow")).toBeInTheDocument();
@@ -756,7 +780,7 @@ describe("Harness Workflow navPanel", () => {
     expect(backend.calls.filter((call) => call.method === "set_locale")).toEqual([
       { method: "set_locale", input: { locale: "pt" } },
     ]);
-    for (const label of ["Equipa & Templates", "Decisor Sombra", "Capacidade & Guarda", "Integrações opcionais"]) {
+    for (const label of ["Projectos", "Equipa & Templates", "Decisor Sombra", "Capacidade & Guarda", "Integrações opcionais"]) {
       expect(view.getByText(label)).toBeInTheDocument();
     }
     expect(view.getAllByText("Erros e alertas")).toHaveLength(2);
@@ -786,7 +810,7 @@ describe("Team & Templates", () => {
     await waitFor(() => expect(english.checked).toBe(true));
     fireEvent.change(view.getByRole("spinbutton", { name: "Maximum slots" }), { target: { value: "16" } });
     expect(backend.calls.filter(({ method }) => method === "team_set_execution_policy")).toHaveLength(0);
-    fireEvent.click(view.getByRole("button", { name: "Save" }));
+    fireEvent.click(within(english.closest("form")!).getByRole("button", { name: "Save" }));
     await waitFor(() => expect(backend.calls.filter(({ method }) => method === "team_set_execution_policy").at(-1)?.input)
       .toMatchObject({ dualReview: true, maxSlots: 16 }));
 
@@ -797,6 +821,54 @@ describe("Team & Templates", () => {
     await waitFor(() => expect(portuguese.checked).toBe(false));
     expect(backend.calls.filter(({ method }) => method === "team_set_execution_policy").at(-1)?.input)
       .toEqual({ reset: true });
+  });
+
+  it("renders RoleSkillsEditor in TeamTemplatesTab disabled until RPC wiring and localizes in EN/PT", async () => {
+    const backend = createBackend();
+    const view = await mount(backend);
+    openTab(view, "team");
+    const section = within(await view.findByTestId("team-role-skills-section"));
+    expect(section.getByRole("alert")).toHaveTextContent(en.skillEditors.unavailable);
+    expect(section.getByRole("button", { name: en.skillEditors.save })).toHaveAttribute("disabled");
+    fireEvent.click(section.getByRole("button", { name: "reviewer" }));
+    expect(section.getByRole("heading", { level: 3 })).toHaveTextContent(`${en.skillEditors.roleTitle}: reviewer`);
+
+    fireEvent.click(view.getByTestId("locale-pt"));
+    const sectionPt = within(await view.findByTestId("team-role-skills-section"));
+    expect(sectionPt.getByRole("alert")).toHaveTextContent(pt.skillEditors.unavailable);
+    expect(sectionPt.getByRole("heading", { level: 3 })).toHaveTextContent(`${pt.skillEditors.roleTitle}: reviewer`);
+  });
+
+  it("supports controlled TeamRoleSkillsSection without network for role switching, saving and preview", () => {
+    const onSave = vi.fn();
+    const onPreview = vi.fn();
+    const view = render(
+      <TeamRoleSkillsSection
+        locale="en"
+        m={en}
+        controller={{
+          revision: 5,
+          available: [
+            { id: "global:tdd", name: "tdd", domain: "global" },
+            { id: "global:review", name: "review", domain: "global" },
+          ],
+          selectedByRole: { worker: ["global:tdd"], reviewer: [] },
+          resolvedByRole: {},
+          onSave,
+          onPreview,
+        }}
+      />,
+    );
+    const section = within(view.getByTestId("team-role-skills-section"));
+    const boxes = section.getAllByRole<HTMLInputElement>("checkbox");
+    expect(boxes.map((b) => b.checked)).toEqual([true, false]);
+    fireEvent.click(boxes[1]!);
+    fireEvent.click(section.getByRole("button", { name: en.skillEditors.save }));
+    expect(onSave).toHaveBeenCalledWith("worker", ["global:tdd", "global:review"], 5);
+
+    fireEvent.click(section.getByRole("button", { name: "reviewer" }));
+    fireEvent.click(section.getByRole("button", { name: en.skillEditors.preview }));
+    expect(onPreview).toHaveBeenCalledWith("reviewer", []);
   });
 
   describe("cascades and intake", () => {
@@ -1153,7 +1225,7 @@ describe("Team & Templates", () => {
       expect(batch.value).toBe("4");
       expect(view.getByRole<HTMLInputElement>("spinbutton", { name: "Maximum intake wait (minutes)" }).value).toBe("5");
       fireEvent.change(batch, { target: { value: "9" } });
-      fireEvent.click(view.getByRole("button", { name: "Save" }));
+      fireEvent.click(within(batch.closest("form")!).getByRole("button", { name: "Save" }));
       await waitFor(() => expect(backend.calls.filter(({ method }) => method === "team_set_execution_policy").at(-1)?.input)
         .toEqual({ intakeBatchSize: 9 }));
       fireEvent.click(view.getByTestId("locale-pt"));
@@ -1293,7 +1365,9 @@ describe("Team & Templates", () => {
       const backend = createBackend({ catalog: { state: "error", error: "catalog parse failed" } });
       const view = await mount(backend);
       openTab(view, "team");
-      const alert = await view.findByRole("alert");
+      const heading = await view.findByText(/Git model catalog issue/);
+      const alert = heading.closest("[role='alert']");
+      expect(alert).not.toBeNull();
       expect(alert).toHaveTextContent(/error/i);
       expect(alert).toHaveTextContent("catalog parse failed");
     });
@@ -1884,7 +1958,7 @@ describe("Release Train UI wiring", () => {
     expect(view.queryByText(/method not implemented/)).toBeNull();
   });
 
-  it("renders ReleaseTrainSettings in ParametersTab standalone mode and saves with expectedRevision", async () => {
+  it("renders ReleaseTrainSettings in ProjectsTab standalone mode and saves with expectedRevision", async () => {
     const backend = createBackend();
     let configState: ReleaseTrainConfigResult = {
       configRevision: 3,
@@ -1915,7 +1989,8 @@ describe("Release Train UI wiring", () => {
     });
 
     const view = await mount(backend);
-    fireEvent.click(view.getByRole("tab", { name: "Parameters & Contracts" }));
+    fireEvent.click(view.getByRole("tab", { name: "Projects" }));
+    fireEvent.click(await view.findByTestId("project-item-p-alpha"));
     const section = within(await view.findByTestId("release-train-settings-section"));
     const executorOptions = Array.from(section.getByLabelText("Delivery executor").querySelectorAll("option")).map((o) => o.textContent);
     expect(executorOptions).toContain("Deterministic Git/PR");

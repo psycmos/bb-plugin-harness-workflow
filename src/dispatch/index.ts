@@ -1,4 +1,5 @@
 import { createHash } from "node:crypto";
+import { readFileSync } from "node:fs";
 import { join } from "node:path";
 import {
   assignWave,
@@ -10,16 +11,32 @@ import {
   type ValidationResult,
 } from "../engine/index";
 import {
+  DEFAULT_SKILL_POLICY_V1,
+  SkillCatalogV1Schema,
+  SkillPolicyV1Schema,
+  resolveSkillsV1,
+  type ResolvedSkillV1,
+  type SkillCatalogEntryV1,
+  type SkillCatalogV1,
+  type SkillErrorCode,
+  type SkillPolicyV1,
+} from "../engine/skill-policy";
+import type { ProfileStoreV1 } from "../server/project-profiles";
+import {
   DispatchManifestSchema,
   type DispatchManifest,
   type DispatchManifestInput,
+  type DispatchProjectProfilesInput,
   type DispatchReceiptPayload,
   type DispatchReceiptUnitPayload,
+  type DispatchSkillCatalogSnapshot,
+  type DispatchSkillResolutionDigestMeta,
   type DispatchTriageRecord,
   type DispatchUnit,
   type PrepareDispatchDeps,
   type PrepareDispatchResult,
   type PreparedDispatchUnit,
+  type ResolveUnitSkillsOptions,
   type ResolvedUnitSkills,
   type ResolvedUnitWorkspace,
   type SpawnArgvSpec,
@@ -27,10 +44,49 @@ import {
 
 export * from "./types";
 
-const safeSkillSlug = /^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$/;
+/** Fixed allow-list of skills shipped inside the portable plugin package (never built from free text). */
+export const BUNDLED_PACKAGE_SKILLS = Object.freeze([
+  "before-building",
+  "cross-review",
+  "designs",
+  "dispatch-wave",
+  "firstmate-intake",
+  "global-agent-guardrails",
+  "goal-loop",
+  "harness-workflow",
+  "occams-razor",
+  "plan-wave",
+  "retro",
+  "risky-changes",
+  "side-findings",
+  "systematic-debugging",
+  "tdd",
+] as const);
+
+const PORTABLE_PROJECT_ID = "portable-package";
+const PORTABLE_ENVIRONMENT_ID = "portable-package";
+const DEFAULT_PROVIDER_ID = "generic";
 const uiCodeDomain = /ui|frontend|design|layout/i;
 const uiArtifactDomain = /ui|frontend|design|mockup|layout/i;
 const debugDomain = /bug|debug|fix/i;
+
+export class SkillCatalogUnavailableError extends Error {
+  readonly code: string;
+  constructor(code: string, message: string) {
+    super(message);
+    this.name = "SkillCatalogUnavailableError";
+    this.code = code;
+  }
+}
+
+export class SkillResolutionError extends Error {
+  readonly code: SkillErrorCode;
+  constructor(code: SkillErrorCode, message: string) {
+    super(message);
+    this.name = "SkillResolutionError";
+    this.code = code;
+  }
+}
 
 export function resolveUnitWorkspace(
   unit: Pick<DispatchUnit, "kind"> & Partial<Pick<DispatchUnit, "workspacePath" | "baseBranch">>,
@@ -59,47 +115,274 @@ export function resolveUnitWorkspace(
   };
 }
 
-export function resolveUnitSkills(
-  unit: Pick<DispatchUnit, "kind" | "tier" | "domain"> & { extraSkills?: readonly string[] },
+function buildPortablePackageCatalog(
   pluginDir: string,
-): ResolvedUnitSkills {
-  const names: string[] = [];
-  const add = (name: string) => {
-    const trimmed = name.trim();
-    if (!trimmed || !safeSkillSlug.test(trimmed)) {
-      throw new Error(`Invalid skill name: ${JSON.stringify(name)}`);
+  bbProjectId = PORTABLE_PROJECT_ID,
+  environmentId = PORTABLE_ENVIRONMENT_ID,
+): SkillCatalogV1 {
+  const skills: SkillCatalogEntryV1[] = BUNDLED_PACKAGE_SKILLS.map((slug) => {
+    const filePath = join(pluginDir, "skills", slug, "SKILL.md");
+    let sha256: string;
+    try {
+      const bytes = readFileSync(filePath);
+      sha256 = createHash("sha256").update(bytes).digest("hex");
+    } catch {
+      sha256 = createHash("sha256").update(`portable-bundled-skill:${slug}`, "utf8").digest("hex");
     }
-    if (!names.includes(trimmed)) names.push(trimmed);
-  };
+    return {
+      id: slug,
+      name: slug,
+      scope: "plugin",
+      providers: [],
+      path: filePath,
+      sha256,
+    };
+  });
+  return { bbProjectId, environmentId, skills };
+}
 
-  add("side-findings");
-  if (unit.kind === "code") {
-    add("tdd");
-    add("global-agent-guardrails");
-    if (unit.tier === "T3") add("risky-changes");
-    if (uiCodeDomain.test(unit.domain)) add("designs");
-    if (debugDomain.test(unit.domain)) add("systematic-debugging");
-  } else if (unit.kind === "readonly") {
-    add("occams-razor");
-  } else if (unit.kind === "artifact") {
-    if (uiArtifactDomain.test(unit.domain)) add("designs");
+function isProfileStoreV1(input: DispatchProjectProfilesInput): input is ProfileStoreV1 {
+  return Array.isArray((input as ProfileStoreV1).roles?.worker);
+}
+
+function toSkillPolicyV1(input: DispatchProjectProfilesInput): SkillPolicyV1 {
+  if (!isProfileStoreV1(input)) {
+    return SkillPolicyV1Schema.parse(input);
   }
+  const store = input;
+  const roleNames = ["worker", "reviewer", "integrator", "planner"] as const;
+  const roles = Object.fromEntries(
+    roleNames.map((role) => {
+      const defaults = DEFAULT_SKILL_POLICY_V1.roles[role];
+      const configured = store.roles[role];
+      return [
+        role,
+        {
+          always: configured.length > 0 ? [...configured] : [...defaults.always],
+          onBug: [...defaults.onBug],
+          onT3: [...defaults.onT3],
+        },
+      ];
+    }),
+  ) as SkillPolicyV1["roles"];
 
-  for (const extra of unit.extraSkills ?? []) {
-    add(extra);
+  const projects: SkillPolicyV1["projects"] = {};
+  for (const [projectId, profile] of Object.entries(store.projects)) {
+    projects[projectId] = {
+      skills: {
+        always: [...profile.skills.always],
+        byDomain: Object.fromEntries(
+          Object.entries(profile.skills.byDomain).map(([domain, refs]) => [domain, [...refs]]),
+        ),
+      },
+      ...(profile.devServer ? { devServer: profile.devServer } : {}),
+    };
   }
+  return SkillPolicyV1Schema.parse({
+    version: store.version,
+    revision: store.revision,
+    roles,
+    projects,
+  });
+}
 
-  const skillPaths = names.map((name) => join(pluginDir, "skills", name, "SKILL.md"));
+function toConfiguredCatalogV1(
+  projectId: string | undefined,
+  skillCatalogByProject: Readonly<Record<string, DispatchSkillCatalogSnapshot>>,
+): SkillCatalogV1 {
+  const normalizedProjectId = projectId?.trim();
+  if (!normalizedProjectId) {
+    throw new SkillCatalogUnavailableError(
+      "skill_catalog_missing",
+      "Configured skillCatalogByProject requires a projectId for every unit (no fallback to default catalog).",
+    );
+  }
+  if (!Object.hasOwn(skillCatalogByProject, normalizedProjectId)) {
+    throw new SkillCatalogUnavailableError(
+      "skill_catalog_missing",
+      `No skill catalog snapshot configured for project "${normalizedProjectId}".`,
+    );
+  }
+  const snapshot = skillCatalogByProject[normalizedProjectId];
+  if ("ok" in snapshot) {
+    if (!snapshot.ok) {
+      throw new SkillCatalogUnavailableError(
+        snapshot.code,
+        `Skill catalog unavailable for project "${normalizedProjectId}" (${snapshot.code}): ${snapshot.message}`,
+      );
+    }
+    return SkillCatalogV1Schema.parse({
+      bbProjectId: snapshot.bbProjectId,
+      environmentId: snapshot.environmentId,
+      skills: snapshot.skills.map((entry) => ({
+        id: entry.id,
+        name: entry.name,
+        scope: entry.scope,
+        providers: [...entry.providers],
+        path: entry.path,
+        sha256: entry.sha256,
+      })),
+    });
+  }
+  return SkillCatalogV1Schema.parse(snapshot);
+}
+
+function buildPortableGenericPolicy(
+  unit: Pick<DispatchUnit, "kind" | "domain">,
+): SkillPolicyV1 {
+  const always: string[] = unit.kind === "readonly" ? ["occams-razor"] : [];
+  const byDomain: Record<string, string[]> = {};
+  if (
+    (unit.kind === "code" && uiCodeDomain.test(unit.domain))
+    || (unit.kind === "artifact" && uiArtifactDomain.test(unit.domain))
+  ) {
+    byDomain[unit.domain] = ["designs"];
+  }
+  return SkillPolicyV1Schema.parse({
+    ...DEFAULT_SKILL_POLICY_V1,
+    allowedExtraSkills: [...BUNDLED_PACKAGE_SKILLS],
+    projects: {
+      [PORTABLE_PROJECT_ID]: {
+        skills: { always, byDomain },
+      },
+    },
+  });
+}
+
+function computeUnitSkillResolutionDigest(
+  bbProjectId: string,
+  policyRevision: number,
+  resolvedSkills: readonly ResolvedSkillV1[],
+): string {
+  return createHash("sha256")
+    .update(JSON.stringify(canonicalize({
+      version: 1,
+      bbProjectId,
+      policyRevision,
+      skills: resolvedSkills.map(({ id, name, scope, path, sha256, reason }) => ({
+        id,
+        name,
+        scope,
+        path,
+        sha256,
+        reason,
+      })),
+    })))
+    .digest("hex");
+}
+
+function computeAggregateSkillResolutionDigest(
+  policyRevision: number,
+  units: readonly { id: string; resolutionDigest: string }[],
+): string {
+  const sorted = [...units]
+    .sort((a, b) => a.id.localeCompare(b.id))
+    .map(({ id, resolutionDigest }) => ({ id, resolutionDigest }));
+  return createHash("sha256")
+    .update(JSON.stringify(canonicalize({
+      version: 1,
+      policyRevision,
+      units: sorted,
+    })))
+    .digest("hex");
+}
+
+function formatSkillPromptAppendix(resolvedSkills: readonly ResolvedSkillV1[]): string {
   const lines = [
     "## Mandatory Skills (auto-injected)",
     "Read and follow each skill before starting work:",
-    ...names.map((name, index) => `- \`${name}\`: ${skillPaths[index]}`),
+    ...resolvedSkills.map(
+      (skill) => `- \`${skill.name}\` (${skill.id}, sha256:${skill.sha256.slice(0, 12)}): ${skill.path}`,
+    ),
   ];
+  return lines.join("\n");
+}
+
+export function resolveUnitSkills(
+  unit: Pick<DispatchUnit, "kind" | "tier" | "domain"> & {
+    id?: string;
+    projectId?: string;
+    extraSkills?: readonly string[];
+  },
+  pluginDir: string,
+  options: ResolveUnitSkillsOptions = {},
+): ResolvedUnitSkills {
+  const configured = options.projectProfiles !== undefined || options.skillCatalogByProject !== undefined;
+  const effectiveProjectId = options.projectId?.trim() || unit.projectId?.trim() || undefined;
+  const unitKey = unit.id?.trim() || "unit";
+  const providerId = options.providerId?.trim() || DEFAULT_PROVIDER_ID;
+  const role = options.role ?? "worker";
+  const extraSkills = (unit.extraSkills ?? []).map((ref) => ref.trim());
+
+  let policy: SkillPolicyV1;
+  let catalog: SkillCatalogV1;
+  let bbProjectId: string;
+
+  if (configured) {
+    policy = options.projectProfiles !== undefined
+      ? toSkillPolicyV1(options.projectProfiles)
+      : DEFAULT_SKILL_POLICY_V1;
+    if (options.skillCatalogByProject !== undefined) {
+      catalog = toConfiguredCatalogV1(effectiveProjectId, options.skillCatalogByProject);
+      bbProjectId = effectiveProjectId!;
+      if (catalog.bbProjectId !== bbProjectId) {
+        throw new SkillCatalogUnavailableError(
+          "environment_project_mismatch",
+          `Catalog bbProjectId "${catalog.bbProjectId}" does not match requested projectId "${bbProjectId}".`,
+        );
+      }
+    } else {
+      bbProjectId = effectiveProjectId ?? PORTABLE_PROJECT_ID;
+      catalog = buildPortablePackageCatalog(pluginDir, bbProjectId, PORTABLE_ENVIRONMENT_ID);
+    }
+  } else {
+    bbProjectId = PORTABLE_PROJECT_ID;
+    policy = buildPortableGenericPolicy(unit);
+    catalog = buildPortablePackageCatalog(pluginDir, PORTABLE_PROJECT_ID, PORTABLE_ENVIRONMENT_ID);
+  }
+
+  const result = resolveSkillsV1(
+    {
+      version: 1,
+      bbProjectId,
+      environmentId: catalog.environmentId,
+      units: [
+        {
+          unitKey,
+          role,
+          kind: unit.kind,
+          tier: unit.tier,
+          domain: unit.domain,
+          providerId,
+          isBug: debugDomain.test(unit.domain),
+          extraSkills,
+        },
+      ],
+    },
+    policy,
+    catalog,
+  );
+
+  const unitResult = result.units[0];
+  if ("error" in unitResult) {
+    throw new SkillResolutionError(unitResult.error.code, unitResult.error.message);
+  }
+
+  const resolvedSkills = unitResult.skills;
+  const resolutionDigest = computeUnitSkillResolutionDigest(
+    result.bbProjectId,
+    result.revision,
+    resolvedSkills,
+  );
 
   return {
-    skillNames: names,
-    skillPaths,
-    promptAppendix: lines.join("\n"),
+    skillIds: resolvedSkills.map((s) => s.id),
+    skillNames: resolvedSkills.map((s) => s.name),
+    skillPaths: resolvedSkills.map((s) => s.path),
+    resolvedSkills,
+    policyRevision: result.revision,
+    resolutionDigest,
+    promptAppendix: formatSkillPromptAppendix(resolvedSkills),
   };
 }
 
@@ -154,6 +437,9 @@ export function computeDispatchReceiptHash(payload: DispatchReceiptPayload): str
     taskKey: payload.taskKey,
     profile: payload.profile,
     excludedProviders: normalizeExcludedProviders(payload.excludedProviders),
+    ...(payload.skillResolutionVersion !== undefined ? { skillResolutionVersion: payload.skillResolutionVersion } : {}),
+    ...(payload.skillPolicyRevision !== undefined ? { skillPolicyRevision: payload.skillPolicyRevision } : {}),
+    ...(payload.skillResolutionDigest !== undefined ? { skillResolutionDigest: payload.skillResolutionDigest } : {}),
     executionScope: payload.executionScope,
     units: payload.units.map((unit) => ({
       id: unit.id,
@@ -173,6 +459,8 @@ export function computeDispatchReceiptHash(payload: DispatchReceiptPayload): str
       ...(unit.serviceTier !== undefined && unit.serviceTier !== null ? { serviceTier: unit.serviceTier } : {}),
       requiresBlindReview: unit.requiresBlindReview,
       skillNames: [...unit.skillNames],
+      ...(unit.skillPolicyRevision !== undefined ? { skillPolicyRevision: unit.skillPolicyRevision } : {}),
+      ...(unit.skillResolutionDigest !== undefined ? { skillResolutionDigest: unit.skillResolutionDigest } : {}),
     })),
   };
   return createHash("sha256").update(JSON.stringify(canonicalize(normalized))).digest("hex");
@@ -204,7 +492,10 @@ function requirePromptFileBytes(
 
 export function computeDispatchIdempotencyKey(
   manifestInput: DispatchManifestInput | DispatchManifest,
-  options: { promptFileContents?: Readonly<Record<string, Buffer | string>> } = {},
+  options: {
+    promptFileContents?: Readonly<Record<string, Buffer | string>>;
+    skillResolution?: DispatchSkillResolutionDigestMeta;
+  } = {},
 ): string {
   const manifest = DispatchManifestSchema.parse(manifestInput);
   const sortedUnits = [...manifest.units].sort((a, b) => a.id.localeCompare(b.id));
@@ -247,6 +538,13 @@ export function computeDispatchIdempotencyKey(
       sortedUnitIds,
       operationKind: manifest.operationKind,
       contentHash,
+      ...(options.skillResolution !== undefined
+        ? {
+            skillResolutionVersion: options.skillResolution.version,
+            skillPolicyRevision: options.skillResolution.policyRevision,
+            skillResolutionDigest: options.skillResolution.resolutionDigest,
+          }
+        : {}),
     })))
     .digest("hex");
 }
@@ -265,15 +563,22 @@ function buildUnitPromptText(
     promptFileText?: string | null;
   },
 ): string {
-  const parts = [unit.prompt?.trim() ?? "", meta.promptFileText?.trim() ?? ""].filter(Boolean);
+  const inline = unit.prompt?.trim() ?? "";
+  const fromFile = meta.promptFileText?.trim() ?? "";
+  const parts = inline && fromFile && inline === fromFile
+    ? [inline]
+    : [inline, fromFile].filter(Boolean);
   if (parts.length === 0) {
     throw new Error(`Missing verified prompt content for unit ${unit.id}.`);
   }
   const basePrompt = parts.join("\n\n");
+  const hasSkillsAppendix = basePrompt.includes(skills.promptAppendix);
   const footer = [
     "## Dispatch Receipt",
     `- Receipt ID: ${meta.receiptId}`,
     `- Receipt Hash: ${meta.receiptHash}`,
+    `- Skill Policy Revision: ${skills.policyRevision}`,
+    `- Skill Resolution Digest: ${skills.resolutionDigest}`,
     `- Mode: ${meta.mode}`,
     `- Operation: ${meta.operationKind}`,
     `- Task Key: ${meta.taskKey ?? "none"}`,
@@ -282,7 +587,8 @@ function buildUnitPromptText(
     `- Blind Review Required: ${meta.requiresBlindReview ? "yes" : "no"}`,
   ].join("\n");
 
-  return [basePrompt, skills.promptAppendix, footer].join("\n\n");
+  const sections = hasSkillsAppendix ? [basePrompt, footer] : [basePrompt, skills.promptAppendix, footer];
+  return sections.join("\n\n");
 }
 
 export function prepareDispatch(
@@ -474,7 +780,19 @@ export function prepareDispatch(
   });
 
   const assignmentById = new Map(waveAssignment.assignments.map((entry) => [entry.taskId, entry]));
-  const staged = manifest.units.map((unit) => {
+  const configuredSkillResolution =
+    deps.projectProfiles !== undefined || deps.skillCatalogByProject !== undefined;
+  const staged: Array<{
+    unit: DispatchUnit;
+    assignment: NonNullable<ReturnType<typeof assignmentById.get>>;
+    workspace: ResolvedUnitWorkspace;
+    projectId: string | undefined;
+    skills: ResolvedUnitSkills;
+    requiresBlindReview: boolean;
+    receiptUnit: DispatchReceiptUnitPayload;
+  }> = [];
+
+  for (const unit of manifest.units) {
     const assignment = assignmentById.get(unit.id);
     if (!assignment) {
       throw new Error(`Missing model assignment for unit ${unit.id}`);
@@ -482,7 +800,45 @@ export function prepareDispatch(
     const workspace = resolveUnitWorkspace(unit, manifest.baseBranch);
     const defaultProjectId = workspace.mode === "personal-workspace" ? undefined : manifest.projectId;
     const projectId = unit.projectId ?? defaultProjectId;
-    const skills = resolveUnitSkills(unit, deps.pluginDir);
+    const skillProjectId = unit.projectId ?? manifest.projectId;
+    let skills: ResolvedUnitSkills;
+    try {
+      skills = resolveUnitSkills(unit, deps.pluginDir, {
+        projectId: skillProjectId,
+        providerId: assignment.author.provider,
+        role: "worker",
+        projectProfiles: deps.projectProfiles,
+        skillCatalogByProject: deps.skillCatalogByProject,
+      });
+    } catch (error) {
+      if (error instanceof SkillCatalogUnavailableError) {
+        return {
+          ready: false,
+          blockedBy: "skill-catalog-unavailable",
+          reason: error.message,
+          contextDecision,
+          ...reworkOverride,
+          triage,
+          validation,
+          excludedProviders,
+          warnings: [...warnings, error.message],
+        };
+      }
+      if (error instanceof SkillResolutionError) {
+        return {
+          ready: false,
+          blockedBy: "skill-resolution",
+          reason: `Skill resolution failed for unit ${unit.id} (${error.code}): ${error.message}`,
+          contextDecision,
+          ...reworkOverride,
+          triage,
+          validation,
+          excludedProviders,
+          warnings: [...warnings, `Skill resolution failed for unit ${unit.id} (${error.code}): ${error.message}`],
+        };
+      }
+      throw error;
+    }
     const requiresBlindReview = unit.kind === "code";
     const receiptUnit: DispatchReceiptUnitPayload = {
       id: unit.id,
@@ -504,12 +860,29 @@ export function prepareDispatch(
         : {}),
       requiresBlindReview,
       skillNames: skills.skillNames,
+      skillPolicyRevision: skills.policyRevision,
+      skillResolutionDigest: skills.resolutionDigest,
     };
-    return { unit, assignment, workspace, projectId, skills, requiresBlindReview, receiptUnit };
-  });
+    staged.push({ unit, assignment, workspace, projectId, skills, requiresBlindReview, receiptUnit });
+  }
+
+  const skillPolicyRevision = staged[0]?.skills.policyRevision ?? DEFAULT_SKILL_POLICY_V1.revision;
+  const skillResolutionDigest = computeAggregateSkillResolutionDigest(
+    skillPolicyRevision,
+    staged.map(({ unit, skills }) => ({ id: unit.id, resolutionDigest: skills.resolutionDigest })),
+  );
 
   const idempotencyKey = computeDispatchIdempotencyKey(manifest, {
     promptFileContents: deps.promptFileContents,
+    ...(configuredSkillResolution
+      ? {
+          skillResolution: {
+            version: 1 as const,
+            policyRevision: skillPolicyRevision,
+            resolutionDigest: skillResolutionDigest,
+          },
+        }
+      : {}),
   });
   const receiptHash = computeDispatchReceiptHash({
     idempotencyKey,
@@ -518,6 +891,9 @@ export function prepareDispatch(
     taskKey,
     profile: manifest.profile,
     excludedProviders,
+    skillResolutionVersion: 1,
+    skillPolicyRevision,
+    skillResolutionDigest,
     units: staged.map((entry) => entry.receiptUnit),
     executionScope: {
       parentThreadId: deps.parentThreadId ?? null,
@@ -599,6 +975,9 @@ export function prepareDispatch(
     receiptId,
     receiptHash,
     idempotencyKey,
+    skillResolutionVersion: 1,
+    skillPolicyRevision,
+    skillResolutionDigest,
     mode: manifest.mode,
     operationKind: manifest.operationKind,
     taskKey,
