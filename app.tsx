@@ -4,7 +4,7 @@ import type { Locale } from "./src/i18n/index";
 import { Button } from "./components/ui/button";
 import { Icon } from "./components/ui/icon";
 import { cn } from "./lib/utils";
-import { ErrorLine, HarnessProvider, pendingAttentionCount, useAttentionSummary, useHarness } from "./src/ui/shared";
+import { ErrorLine, HarnessProvider, pendingAttentionCount, useAttentionSummary, useHarness, useSkillProfiles } from "./src/ui/shared";
 import { OverviewTab } from "./src/ui/OverviewTab";
 import { ProjectsTab } from "./src/ui/ProjectsTab";
 import { TeamTemplatesTab } from "./src/ui/TeamTemplatesTab";
@@ -129,28 +129,35 @@ function Header({ tab, onTab }: { tab: TabId; onTab: (tab: TabId) => void }) {
   );
 }
 
-function HarnessWorkflowPage() {
+function HarnessShell() {
   const [tab, setTab] = useState<TabId>("overview");
+  const { projectSkills, roleSkills } = useSkillProfiles();
+  return (
+    <div className="flex h-full min-h-0 flex-1 flex-col overflow-hidden bg-background text-foreground">
+      <Header tab={tab} onTab={setTab} />
+      <main className="min-h-0 flex-1 overflow-hidden p-3 sm:p-4 @container">
+        <div
+          role="tabpanel"
+          id={`panel-${tab}`}
+          aria-labelledby={`tab-${tab}`}
+          className="flex h-full min-h-0 flex-col"
+        >
+          {tab === "overview" ? <OverviewTab /> : null}
+          {tab === "projects" ? <ProjectsTab projectSkills={projectSkills} /> : null}
+          {tab === "team" ? <TeamTemplatesTab roleSkills={roleSkills} /> : null}
+          {tab === "decider" ? <ShadowDeciderTab /> : null}
+          {tab === "guard" ? <CapacityGuardTab /> : null}
+          {tab === "parameters" ? <ParametersTab /> : null}
+        </div>
+      </main>
+    </div>
+  );
+}
+
+function HarnessWorkflowPage() {
   return (
     <HarnessProvider>
-      <div className="flex h-full min-h-0 flex-1 flex-col overflow-hidden bg-background text-foreground">
-        <Header tab={tab} onTab={setTab} />
-        <main className="min-h-0 flex-1 overflow-hidden p-3 sm:p-4 @container">
-          <div
-            role="tabpanel"
-            id={`panel-${tab}`}
-            aria-labelledby={`tab-${tab}`}
-            className="flex h-full min-h-0 flex-col"
-          >
-            {tab === "overview" ? <OverviewTab /> : null}
-            {tab === "projects" ? <ProjectsTab /> : null}
-            {tab === "team" ? <TeamTemplatesTab /> : null}
-            {tab === "decider" ? <ShadowDeciderTab /> : null}
-            {tab === "guard" ? <CapacityGuardTab /> : null}
-            {tab === "parameters" ? <ParametersTab /> : null}
-          </div>
-        </main>
-      </div>
+      <HarnessShell />
     </HarnessProvider>
   );
 }

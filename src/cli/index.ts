@@ -8,6 +8,7 @@ import { z } from "zod";
 import { AttentionKindSchema, AttentionSeveritySchema, type AttentionItem, type AttentionOption } from "../attention";
 import { normalizeExcludedProviders, profileIdSchema } from "../engine";
 import { executionPolicyFields } from "../engine/model-catalog";
+import { SkillsRequestV1Schema, SkillsResultV1Schema } from "../engine/skill-policy";
 import { ReceiptUnitReviewSchema } from "../auditor";
 import { DispatchManifestSchema } from "../dispatch/types";
 import { NativeHarvestStatusSchema } from "../server/storage";
@@ -38,7 +39,8 @@ export interface HarnessCliDeps {
     "release_train_config_get" | "release_train_config_upsert" | "release_train_config_reset" |
     "release_train_status" | "release_train_metrics" | "release_train_action" |
     "release_train_ingest" | "release_train_evaluate" | "release_train_compose" |
-    "release_train_bisect" | "release_train_sync_local">;
+    "release_train_bisect" | "release_train_sync_local" |
+    "profiles_get" | "profiles_update" | "skills_resolve">;
   fs?: {
     readFile?(path: string, encoding: "utf8"): Promise<string>;
     readdir?(path: string): Promise<string[]>;
@@ -82,6 +84,11 @@ const commands = [
   { name: "attention resolve", summary: "Resolve, dismiss or reopen an attention item", usage: 'bb harness attention resolve <id> [--option "<key>"] [--note "<text>"] [--dismiss] [--reopen] [--json]' },
   { name: "attention clear", summary: "Clear resolved and dismissed attention items", usage: "bb harness attention clear [--json]" },
   { name: "skills list", summary: "List packaged skills", usage: "bb harness skills list [--json]" },
+  {
+    name: "skills resolve",
+    summary: "Resolve effective skills for units (including planner policy before authoring) via v1 JSON contract",
+    usage: "bb harness skills resolve --request-json <json> [--json]",
+  },
   { name: "release-train config", summary: "Show release train configuration and discovered capabilities", usage: "bb harness release-train config [--json]" },
   { name: "release-train set", summary: "Configure release train settings for a project", usage: "bb harness release-train set <projectId> [--preset off|direct|streaming-train|propose-manual] [--mode off|propose|auto] [--strategy streaming-train-pr|streaming-train-burst-prs|local-merge-push|direct-main] [--executor deterministic-git|ephemeral-integrator-thread|crew-member|graph-studio-flow|external-command] [--repo <path>] [--branch <name>] [--min-lots N] [--max-lots N] [--max-wait N] [--quiescence N] [--sync-ff-only true|false] [--json]" },
   { name: "release-train reset", summary: "Reset release train configuration for a project", usage: "bb harness release-train reset <projectId> [--json]" },
@@ -195,7 +202,20 @@ const optionDefinitions = {
   "failing-files": { type: "string" },
   lot: { type: "string" },
   remote: { type: "string" },
+  "request-json": { type: "string" },
 } as const;
+const MAX_SKILLS_REQUEST_JSON_BYTES = 64_000;
+const SECRET_IN_REQUEST_RE = new RegExp(
+  [
+    "BEGIN\\s+(?:RSA\\s+|OPENSSH\\s+|EC\\s+)?PRIVATE\\s+KEY",
+    ["sk", "-", "[A-Za-z0-9]{20,}"].join(""),
+    ["ghp", "_", "[A-Za-z0-9]{20,}"].join(""),
+    ["github", "_pat_", "[A-Za-z0-9_]{20,}"].join(""),
+    ["AK", "IA", "[0-9A-Z]{16}"].join(""),
+    ["AI", "za", "[A-Za-z0-9_-]{30,}"].join(""),
+    ["xox", "[baprs]-", "[A-Za-z0-9-]{10,}"].join(""),
+  ].join("|"),
+);
 
 async function listSkills(io: Required<Pick<NonNullable<HarnessCliDeps["fs"]>, "readFile" | "readdir">>, pluginDir: string) {
   const root = join(pluginDir, "skills");
@@ -318,8 +338,8 @@ export async function runHarnessCli(
   const reply = (value: unknown, message: string, exitCode = 0) => ({
     exitCode, stdout: jsonRequested ? JSON.stringify(value) : message,
   });
-  const fail = (error: string) => ({
-    exitCode: 1, stderr: jsonRequested ? JSON.stringify({ error }) : error,
+  const fail = (error: string, code?: string) => ({
+    exitCode: 1, stderr: jsonRequested ? JSON.stringify({ error, ...(code ? { code } : {}) }) : error,
   });
 
   try {
@@ -761,6 +781,34 @@ export async function runHarnessCli(
         const skills = await listSkills(io, pluginDir);
         return reply({ skills }, skills.map(({ name, description }) => `${name}: ${description}`).join("\n") || "No packaged skills.");
       }
+      case "skills resolve": {
+        const rawJson = values["request-json"];
+        if (rawJson === undefined || rawJson.trim() === "") {
+          return fail("skills resolve requires --request-json <json>.");
+        }
+        if (Buffer.byteLength(rawJson, "utf8") > MAX_SKILLS_REQUEST_JSON_BYTES) {
+          return fail(`--request-json payload exceeds ${MAX_SKILLS_REQUEST_JSON_BYTES} bytes.`);
+        }
+        if (SECRET_IN_REQUEST_RE.test(rawJson)) {
+          return fail("Refusing --request-json payload containing secret-like material.");
+        }
+        let decoded: unknown;
+        try {
+          decoded = JSON.parse(rawJson);
+        } catch {
+          return fail("Invalid JSON passed to --request-json.");
+        }
+        const request = SkillsRequestV1Schema.parse(decoded);
+        const result = SkillsResultV1Schema.parse(await service.skills_resolve(request));
+        const lines = [
+          `Skills v${result.version} (${result.bbProjectId}, rev ${result.revision})`,
+          ...result.units.map((unit) =>
+            "error" in unit
+              ? `  ${unit.unitKey}: ERROR [${unit.error.code}] ${unit.error.message}`
+              : `  ${unit.unitKey}: ${unit.skills.map((s) => `${s.id} (${s.reason})`).join(", ") || "none"}`),
+        ];
+        return reply(result, lines.join("\n"));
+      }
       case "release-train config": {
         const result = await service.release_train_config_get(null);
         return reply(result, [
@@ -955,6 +1003,9 @@ export async function runHarnessCli(
     }
     return fail(`Unknown command: ${verb}`);
   } catch (error) {
-    return fail(error instanceof Error ? error.message : String(error));
+    const code = error && typeof error === "object" && "code" in error && typeof (error as { code?: unknown }).code === "string"
+      ? (error as { code: string }).code
+      : undefined;
+    return fail(error instanceof Error ? error.message : String(error), code);
   }
 }
