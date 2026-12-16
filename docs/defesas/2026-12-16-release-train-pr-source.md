@@ -15,18 +15,20 @@ O motor de Release Train suportava ingestão de lotes internos atestados (via ma
 
 ## 2. Decisões Arquitecturais
 
-1. **Guarda fail-closed `untrusted-lot-without-verify-command`:**
+1. **Guarda fail-closed `untrusted-lot-without-verify-command` (`BBP-148` + `BBP-149`):**
    - Aplicada em três fronteiras independentes (`evaluateRepo`, `flushNow` e `executeTrainDelivery`) e na validação de escrita (`release_train_config_upsert` e `ReleaseTrainSettings`).
-   - Qualquer lote com `trusted === false` (ou `attestation.trusted === false` ou origem `github-pr`) e `verifyCommand === null` falha fechado com `untrusted-lot-without-verify-command`.
-   - Única excepção explícita: `prSource.skipVerifyIfUpToDate === true` num comboio de exactamente 1 PR cujo `headSha` já contém a ponta actual de `targetBranch` (`git merge-base --is-ancestor <baseSha> <headSha>`).
+   - **(BBP-149 · Endurecimento fail-closed deliberado):** `isUntrustedTrainLot` mantém-se fail-closed para qualquer lote com `trusted === false`, `attestation.trusted === false` ou origem `github-pr` (sem `attestation.trusted === true`) quando `verifyCommand === null`, independentemente de `prSource.enabled`. Lotes internos **atestados** (`verifyLotAttestationChain` → `attestation.trusted === true`) continuam a ser entregues normalmente com `prSource.enabled: false` e `verifyCommand: null`, enquanto lotes internos **não atestados** (`attestation.trusted === false`) são recusados quando `verifyCommand === null` para impedir entregas sem prova criptográfica nem verificação composta.
+   - **(BBP-148 · Restrição de `skipVerifyIfUpToDate`):** única excepção explícita exige em conjunto `prSource.enabled === true`, `prSource.skipVerifyIfUpToDate === true` e um comboio de exactamente 1 lote cujo `headSha` já contém a ponta actual de `targetBranch` (`git merge-base --is-ancestor <baseSha> <headSha>`). Com `prSource.enabled === false`, um flag residual `skipVerifyIfUpToDate: true` nunca autoriza entrega sem `verifyCommand`.
    - Em `streaming-train-pr`, o contrato exige `mergeMethod: "merge"` (merge-commit, nunca `--squash`) para preservar o histórico de commits dos PRs constituintes.
 
 2. **Leitura de `<repo>/.bb/release-train.json` e precedência estrita `UI > repo`:**
    - `loadRepoReleaseTrainFile(repo)` devolve `null` quando ausente (opcional), rejeita symlinks fora da raiz do repositório e falha fechado em JSON malformado, chaves desconhecidas, regex inseguras ou comandos proibidos.
    - `resolveEffectiveRepoConfig` garante que o ficheiro do repositório nunca pode elevar `mode`, activar `prSource.enabled` acima da configuração do dono, ou levantar pausas/tectos do dono.
 
-3. **Recomposição CAS em avanço concorrente do ramo alvo:**
-   - Quando `git push` sem `--force` falha por `non-fast-forward`, o executor faz `git fetch --no-tags <remote> <targetBranch>`, recompõe os lotes activos sobre a nova ponta e re-verifica até `bisection.maxBaseRebaseRetries`, sem perder os PRs na fila.
+3. **Recomposição CAS em avanço concorrente do ramo alvo (`BBP-148`):**
+   - Quando `git push` sem `--force` falha por `non-fast-forward`, o executor faz `git fetch --no-tags <remote> <targetBranch>`, actualiza `currentBaseSha` e **revalida obrigatoriamente `checkUntrustedLotsWithoutVerify` contra o novo `currentBaseSha`** antes de recompor ou promover (e por defesa em profundidade novamente após `composeTrainInObjectStore` quando `verifyCommand === null`).
+   - Se a excepção `skipVerifyIfUpToDate` deixar de ser válida porque `targetBranch` avançou (`currentBaseSha` já não é ancestral de `headSha`), o executor aborta imediatamente fail-closed com `status: "failed"`, `includedLotIds: []`, `compositeSha: null`, `compositeTree: null`, `error: "untrusted-lot-without-verify-command"`, sem actualizar `trainRef` nem voltar a chamar `promoteComposite`.
+   - Quando `verifyCommand !== null`, o comportamento mantém-se: recompõe os lotes activos sobre a nova ponta e re-executa `runVerifyOnComposite` até `bisection.maxBaseRebaseRetries`, sem perder os PRs na fila.
 
 4. **Scanner periódico, backoff, short-circuit e feedback deduplicado:**
    - Consulta GraphQL em lote (`buildOpenPrsGraphQlQuery`) com paginação (`scanComplete`), `shell: false`, timeout de `20 s` e `AbortController` ligado ao `onDispose` do plugin.
@@ -46,6 +48,8 @@ O motor de Release Train suportava ingestão de lotes internos atestados (via ma
 ## 3. Alternativas Consideradas e Refutação
 
 - **Permitir `prSource.enabled: true` sem `verifyCommand` confiando apenas no CI do PR:** recusado — dois PRs verdes isoladamente podem colidir semanticamente ao serem compostos; sem prova composta, o comboio fundiria código quebrado.
+- **Dispensar a revalidação de `checkUntrustedLotsWithoutVerify` no loop CAS retry (`BBP-148`):** recusado — um lote 1-PR inicialmente up-to-date com `skipVerifyIfUpToDate: true` e `verifyCommand: null` perderia a relação de ancestralidade após avanço concorrente de `targetBranch` e acabaria recomposto e enviado sem qualquer verificação.
+- **Relaxar `isUntrustedTrainLot` para aceitar lotes internos não atestados quando `prSource.enabled: false` e `verifyCommand: null` (`BBP-149`):** recusado — comprometeria a garantia fail-closed ao permitir entregas sem prova criptográfica (`attestation.trusted === true`) nem verificação composta; lotes internos devidamente atestados continuam a passar sem regressão.
 - **Usar `--squash` em `streaming-train-pr`:** recusado — apaga os `headSha` individuais dos PRs, quebrando rastreabilidade e detecção de ancestrais no Git.
 - **Guardar deduplicação de comentários apenas em memória:** recusado — um reload do plugin republicaria comentários duplicados nos mesmos PRs.
 - **Escrever avisos pós-fusão num caminho fixo por omissão:** recusado — quebra portabilidade e cria efeitos secundários inesperados fora de `postMergeNoticeDir` opt-in.
