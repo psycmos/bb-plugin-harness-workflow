@@ -269,24 +269,50 @@ function normalizeChangedPath(raw: string): string | null {
   return normalized.length > 0 ? normalized : null;
 }
 
-function isRequiredStatusGreenOnHead(pr: OpenPullRequest, requiredStatus: string): boolean {
-  if (!HEX40_RE.test(pr.headRefOid)) return false;
-  if (!pr.statusRollupHeadOid || !HEX40_RE.test(pr.statusRollupHeadOid)) return false;
+const PENDING_CHECK_STATES = new Set([
+  "QUEUED",
+  "IN_PROGRESS",
+  "PENDING",
+  "WAITING",
+  "EXPECTED",
+  "REQUESTED",
+]);
+
+export type RequiredStatusClassification = "green" | "pending" | "failed";
+
+export function classifyRequiredStatusOnHead(
+  pr: OpenPullRequest,
+  requiredStatus: string,
+): RequiredStatusClassification {
+  if (!HEX40_RE.test(pr.headRefOid)) return "failed";
+  if (!pr.statusRollupHeadOid || !HEX40_RE.test(pr.statusRollupHeadOid)) return "failed";
   if (pr.statusRollupHeadOid.toLowerCase() !== pr.headRefOid.toLowerCase()) {
-    return false;
+    return "failed";
   }
   const checks = pr.statusChecks ?? [];
-  if (checks.length === 0) return false;
+  if (checks.length === 0) return "failed";
 
-  return checks.some((check) => {
-    if (check.name !== requiredStatus) return false;
-    const state = check.state.toUpperCase();
-    const conclusion = check.conclusion ? check.conclusion.toUpperCase() : null;
+  let hasPending = false;
+  for (const check of checks) {
+    if (check.name !== requiredStatus) continue;
+    const state = check.state.trim().toUpperCase();
+    const rawConclusion = typeof check.conclusion === "string" ? check.conclusion.trim() : "";
+    const conclusion = rawConclusion.length > 0 ? rawConclusion.toUpperCase() : null;
     if (conclusion !== null) {
-      return state === "COMPLETED" && conclusion === "SUCCESS";
+      if (state === "COMPLETED" && conclusion === "SUCCESS") {
+        return "green";
+      }
+      continue;
     }
-    return state === "SUCCESS";
-  });
+    if (state === "SUCCESS") {
+      return "green";
+    }
+    if (PENDING_CHECK_STATES.has(state)) {
+      hasPending = true;
+    }
+  }
+
+  return hasPending ? "pending" : "failed";
 }
 
 function computePrManifestDigest(payload: {
@@ -486,7 +512,12 @@ export async function collectPrLots(params: CollectPrLotsParams): Promise<Collec
     }
 
     // 4. Exact-head required status check
-    if (!isRequiredStatusGreenOnHead(pr, prSource.requiredStatus)) {
+    const requiredStatusState = classifyRequiredStatusOnHead(pr, prSource.requiredStatus);
+    if (requiredStatusState === "pending") {
+      markStaleIfPending(pr.number);
+      continue;
+    }
+    if (requiredStatusState !== "green") {
       markStaleIfPending(pr.number);
       evictions.push(
         makeEviction(
