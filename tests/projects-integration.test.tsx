@@ -1,4 +1,7 @@
 // @vitest-environment jsdom
+import { mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { cleanup, fireEvent, waitFor, within } from "@testing-library/react";
 import { loadPluginApp, renderSlot } from "@get-bb/plugin-sdk/testing/app";
@@ -499,5 +502,128 @@ describe("PR-RPC UI integration (ProjectsTab + TeamTemplatesTab + fail-open)", (
       }),
     ).rejects.toThrow();
     expect(bbJsonSpy).toHaveBeenCalled();
+  });
+
+  it("allows draft extraSkills from a valid real-environment catalog during preview while keeping normal resolution strict (BBP-145/BBP-147)", async () => {
+    const dir = await mkdtemp(join(tmpdir(), "harness-real-env-preview-"));
+    try {
+      const envRoot = join(dir, "env-demo");
+      const pluginRoot = join(dir, "plugin");
+      await mkdir(envRoot, { recursive: true });
+      const slugs = ["global-agent-guardrails", "side-findings", "tdd", "cross-review"] as const;
+      for (const slug of slugs) {
+        await mkdir(join(pluginRoot, "skills", slug), { recursive: true });
+        await writeFile(
+          join(pluginRoot, "skills", slug, "SKILL.md"),
+          `---\nname: ${slug}\ndescription: Bundled ${slug}\n---\n# ${slug}\n`,
+          "utf8",
+        );
+      }
+
+      const runBbJson = vi.fn(async (args: string[]) => {
+        if (args[0] === "environment" && args[1] === "show" && args[2] === "env_demo") {
+          return JSON.stringify({
+            id: "env_demo",
+            projectId: "proj_demo",
+            hostId: "host-local-1",
+            path: envRoot,
+            status: "ready",
+          });
+        }
+        if (args[0] === "skill" && args[1] === "list") {
+          return JSON.stringify({
+            skills: slugs.map((slug) => ({
+              id: `plugin:${slug}`,
+              name: slug,
+              scope: "plugin",
+              providers: [],
+              filePath: join(pluginRoot, "skills", slug, "SKILL.md"),
+            })),
+          });
+        }
+        throw new Error(`Unexpected bb call: ${args.join(" ")}`);
+      });
+
+      const kvMap = new Map<string, unknown>();
+      const kv: KvLike = {
+        async get<T>(key: string) { return kvMap.get(key) as T | undefined; },
+        async set(key, value) { kvMap.set(key, structuredClone(value)); },
+      };
+      const store = createHarnessStore(kv);
+      const service = createHarnessService({
+        store,
+        pluginDir: pluginRoot,
+        runBbJson,
+        localHostId: "host-local-1",
+      });
+
+      await service.profiles_update({
+        expectedRevision: 0,
+        patch: {
+          projects: {
+            proj_demo: {
+              skills: { always: ["side-findings"], byDomain: {} },
+            },
+          },
+        },
+      });
+
+      // Preview unit on real environment accepts draft extra skill present in the loaded catalog
+      const previewResult = await service.skills_resolve({
+        version: 1,
+        bbProjectId: "proj_demo",
+        environmentId: "env_demo",
+        units: [
+          {
+            unitKey: "preview:proj_demo",
+            role: "worker",
+            kind: "code",
+            tier: "T2",
+            domain: "general",
+            providerId: "generic",
+            isBug: false,
+            extraSkills: ["cross-review"],
+          },
+        ],
+      });
+
+      expect(runBbJson).toHaveBeenCalledWith(["environment", "show", "env_demo", "--json"]);
+      const previewUnit = previewResult.units[0];
+      expect(previewUnit && "skills" in previewUnit).toBe(true);
+      if (previewUnit && "skills" in previewUnit) {
+        const names = previewUnit.skills.map((s) => s.name);
+        expect(names).toContain("global-agent-guardrails");
+        expect(names).toContain("side-findings");
+        expect(names).toContain("tdd");
+        expect(names).toContain("cross-review");
+      }
+
+      // Normal (non-preview) unit on the same real environment keeps strict default-deny extraSkills policy
+      const normalResult = await service.skills_resolve({
+        version: 1,
+        bbProjectId: "proj_demo",
+        environmentId: "env_demo",
+        units: [
+          {
+            unitKey: "u1",
+            role: "worker",
+            kind: "code",
+            tier: "T2",
+            domain: "general",
+            providerId: "generic",
+            isBug: false,
+            extraSkills: ["cross-review"],
+          },
+        ],
+      });
+
+      const normalUnit = normalResult.units[0];
+      expect(normalUnit && "error" in normalUnit).toBe(true);
+      if (normalUnit && "error" in normalUnit) {
+        expect(normalUnit.error.code).toBe("skill_forbidden");
+      }
+    } finally {
+      await rm(dir, { recursive: true, force: true });
+    }
   });
 });

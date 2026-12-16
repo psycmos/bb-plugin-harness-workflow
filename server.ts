@@ -6778,15 +6778,8 @@ export function createHarnessService({
       const profiles = await store.readProfiles();
       const basePolicy = profileStoreToSkillPolicy(profiles);
       let catalogV1: SkillCatalogV1;
-      let policy = basePolicy;
       if (request.environmentId === "portable-package") {
         catalogV1 = (await buildPortableBundledCatalog(pluginDir, request.bbProjectId, request.environmentId)).catalog;
-        if (request.units.every((unit) => unit.unitKey.startsWith("preview:"))) {
-          policy = {
-            ...basePolicy,
-            allowedExtraSkills: catalogV1.skills.map((entry) => entry.id),
-          };
-        }
       } else {
         const catalogResult = await loadSkillCatalog({
           bbProjectId: request.bbProjectId,
@@ -6814,6 +6807,12 @@ export function createHarnessService({
           })),
         };
       }
+      const policy = request.units.every((unit) => unit.unitKey.startsWith("preview:"))
+        ? {
+            ...basePolicy,
+            allowedExtraSkills: catalogV1.skills.map((entry) => entry.id),
+          }
+        : basePolicy;
       return resolveSkillsV1(request, policy, catalogV1);
     },
   };
