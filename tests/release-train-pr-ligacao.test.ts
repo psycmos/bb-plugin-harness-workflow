@@ -21,7 +21,10 @@ import {
   type ReleaseTrainRepoConfig,
   type ReleaseTrainStore,
 } from "../src/release-train";
-import { createHarnessService } from "../server";
+import {
+  createHarnessService,
+  createProductionReleaseTrainTimerScheduler,
+} from "../server";
 import { createHarnessStore } from "../src/server/storage";
 import { runHarnessCli } from "../src/cli";
 import { ReleaseTrainCard, type TrainView } from "../src/ui/ReleaseTrainCard";
@@ -1135,5 +1138,264 @@ describe("BBP-142-PR-LIGACAO · PR source wiring, guards, runtime scenarios and 
     expect(evalAttested.action).toBe("executed");
     expect(evalAttested.delivery?.status).toBe("delivered");
     expect(evalAttested.delivery?.includedLotIds).toEqual(["lot-attested"]);
+  });
+
+  it("13. BBP-164 (a): scanPrSourcesOnce automatically invokes evaluateRepo after ingesting PRs", async () => {
+    const { repo, baseSha } = createRepoWithBareRemote("rt-bbp164-a-");
+    const storageDir = makeTempDir("rt-store-164a-");
+    const c1 = createCommitOnBranch(repo, baseSha, "pr-51", { "src/p51.ts": "export const p51 = 1;\n" }, "pr 51");
+    pushPrHeadToBare(repo, c1.headSha, 51);
+
+    const kv = makeMemoryKv();
+    const store = createHarnessStore(kv);
+    const svc = createHarnessService({
+      store,
+      storageDir,
+      prSourceDeps: {
+        fetchOpenPrs: async () => ({
+          prs: [makePr({ number: 51, headRefOid: c1.headSha, baseRefOid: baseSha })],
+          scanComplete: true,
+        }),
+        getPrChangedFiles: async () => [{ filename: "src/p51.ts", additions: 1, deletions: 0 }],
+        removePrLabel: async () => undefined,
+        commentOnPr: async () => undefined,
+      },
+    });
+
+    await svc.release_train_config_upsert({
+      projectId: "p1",
+      repo,
+      config: ReleaseTrainRepoConfigSchema.parse({
+        mode: "propose",
+        verifyCommand: { program: "node", args: ["-v"], timeoutMs: 10_000 },
+        window: { minLots: 1, maxLots: 4, maxWaitMinutes: 10, quiescenceSeconds: 0, dispatchOnRepoIdle: true },
+        prSource: { enabled: true },
+      }),
+    });
+
+    const scanRes = await svc.scanPrSourcesOnce({ projectId: "p1" });
+    expect(scanRes.results[0]?.ingestedCount).toBe(1);
+
+    // Without calling release_train_evaluate manually, propose mode must already have produced a proposal
+    const attention = await svc.attention_list({ status: "open" });
+    expect(attention.items.some((item) => item.kind === "decision" && item.dedupeKey?.includes("release-train"))).toBe(true);
+    const status = await svc.release_train_status({ projectId: "p1" });
+    expect(status.trains[0]?.lots.map((l) => l.id)).toEqual(["pr-51"]);
+    svc.stopPrSourceScanner();
+  });
+
+  it("14. BBP-164 (b): release_train_evaluate forces a prSource scan before evaluating even inside idleScanIntervalSec", async () => {
+    const { repo, baseSha } = createRepoWithBareRemote("rt-bbp164-b-");
+    const storageDir = makeTempDir("rt-store-164b-");
+    const c1 = createCommitOnBranch(repo, baseSha, "pr-52", { "src/p52.ts": "export const p52 = 2;\n" }, "pr 52");
+    pushPrHeadToBare(repo, c1.headSha, 52);
+
+    const nowVal = 1_700_100_000_000;
+    let availablePrs: OpenPullRequest[] = [];
+    const kv = makeMemoryKv();
+    const store = createHarnessStore(kv);
+    const svc = createHarnessService({
+      store,
+      storageDir,
+      now: () => nowVal,
+      prSourceDeps: {
+        fetchOpenPrs: async () => ({ prs: availablePrs, scanComplete: true }),
+        getPrChangedFiles: async () => [{ filename: "src/p52.ts", additions: 1, deletions: 0 }],
+        removePrLabel: async () => undefined,
+        commentOnPr: async () => undefined,
+      },
+    });
+
+    await svc.release_train_config_upsert({
+      projectId: "p1",
+      repo,
+      config: ReleaseTrainRepoConfigSchema.parse({
+        mode: "propose",
+        verifyCommand: { program: "node", args: ["-v"], timeoutMs: 10_000 },
+        window: { minLots: 1, maxLots: 4, maxWaitMinutes: 10, quiescenceSeconds: 0, dispatchOnRepoIdle: true },
+        prSource: { enabled: true, scanIntervalSec: 30, idleScanIntervalSec: 300 },
+      }),
+    });
+
+    // Initial scan with empty queue caches OID and enters 300s idle window
+    const initial = await svc.scanPrSourcesOnce({ projectId: "p1" });
+    expect(initial.results[0]?.ingestedCount).toBe(0);
+
+    // New PR arrives immediately (0ms elapsed -> normal scan short-circuits)
+    availablePrs = [makePr({ number: 52, headRefOid: c1.headSha, baseRefOid: baseSha })];
+    const idleScan = await svc.scanPrSourcesOnce({ projectId: "p1" });
+    expect(idleScan.results[0]?.shortCircuited).toBe(true);
+
+    // release_train_evaluate must force scan immediately and propose pr-52
+    const evalRes = await svc.release_train_evaluate({ projectId: "p1", repo, activeRepoRuns: 0 });
+    expect(evalRes.evaluated[0]?.action).toBe("proposed");
+    const status = await svc.release_train_status({ projectId: "p1" });
+    expect(status.trains[0]?.lots.map((l) => l.id)).toEqual(["pr-52"]);
+    svc.stopPrSourceScanner();
+  });
+
+  it("15. BBP-164 (c): createProductionReleaseTrainTimerScheduler schedules, replaces, cancels, fires wake callback and cleans up on dispose", async () => {
+    vi.useFakeTimers();
+    try {
+      let nowVal = 1_700_200_000_000;
+      const woken: string[] = [];
+      const scheduler = createProductionReleaseTrainTimerScheduler({
+        now: () => nowVal,
+        onWake: (repoKey) => {
+          woken.push(repoKey);
+        },
+      });
+
+      // Schedule and replace same repoKey -> only the newer wake fires
+      scheduler.scheduleOneShot(nowVal + 5_000, "repo-a");
+      expect(scheduler.pendingCount()).toBe(1);
+      scheduler.scheduleOneShot(nowVal + 10_000, "repo-a");
+      expect(scheduler.pendingCount()).toBe(1);
+
+      // Schedule second repoKey and cancel it explicitly
+      scheduler.scheduleOneShot(nowVal + 3_000, "repo-b");
+      expect(scheduler.pendingCount()).toBe(2);
+      scheduler.cancelOneShot("repo-b");
+      expect(scheduler.pendingCount()).toBe(1);
+
+      nowVal += 5_000;
+      await vi.advanceTimersByTimeAsync(5_000);
+      expect(woken).toEqual([]);
+
+      nowVal += 5_000;
+      await vi.advanceTimersByTimeAsync(5_000);
+      expect(woken).toEqual(["repo-a"]);
+      expect(scheduler.pendingCount()).toBe(0);
+
+      // Schedule and dispose before firing -> callback must not fire
+      scheduler.scheduleOneShot(nowVal + 4_000, "repo-c");
+      expect(scheduler.pendingCount()).toBe(1);
+      scheduler.dispose();
+      expect(scheduler.pendingCount()).toBe(0);
+
+      nowVal += 10_000;
+      await vi.advanceTimersByTimeAsync(10_000);
+      expect(woken).toEqual(["repo-a"]);
+
+      // Post-dispose scheduleOneShot is ignored
+      scheduler.scheduleOneShot(nowVal + 1_000, "repo-d");
+      expect(scheduler.pendingCount()).toBe(0);
+
+      // End-to-end integration with createHarnessService: quiescence timer wakes evaluateReleaseTrainByRepoKey
+      const { repo, baseSha } = createRepoWithBareRemote("rt-bbp164-c-");
+      const storageDir = makeTempDir("rt-store-164c-");
+      const c1 = createCommitOnBranch(repo, baseSha, "pr-54", { "src/p54.ts": "export const p54 = 4;\n" }, "pr 54");
+      pushPrHeadToBare(repo, c1.headSha, 54);
+      let svcEvalByRepoKey: ((repoKey: string) => Promise<void>) | null = null;
+      let resolveWake!: () => void;
+      const wakeDone = new Promise<void>((r) => { resolveWake = r; });
+      const liveScheduler = createProductionReleaseTrainTimerScheduler({
+        now: () => nowVal,
+        onWake: async (repoKey) => {
+          await svcEvalByRepoKey?.(repoKey);
+          resolveWake();
+        },
+      });
+      const svc = createHarnessService({
+        store: createHarnessStore(makeMemoryKv()),
+        storageDir,
+        now: () => nowVal,
+        releaseTrainTimerScheduler: liveScheduler,
+        prSourceDeps: {
+          fetchOpenPrs: async () => ({
+            prs: [makePr({ number: 54, headRefOid: c1.headSha, baseRefOid: baseSha })],
+            scanComplete: true,
+          }),
+          getPrChangedFiles: async () => [{ filename: "src/p54.ts", additions: 1, deletions: 0 }],
+          removePrLabel: async () => undefined,
+          commentOnPr: async () => undefined,
+        },
+      });
+      svcEvalByRepoKey = svc.evaluateReleaseTrainByRepoKey;
+      await svc.release_train_config_upsert({
+        projectId: "p1",
+        repo,
+        config: ReleaseTrainRepoConfigSchema.parse({
+          mode: "propose",
+          verifyCommand: { program: "node", args: ["-v"], timeoutMs: 10_000 },
+          window: { minLots: 2, maxLots: 4, maxWaitMinutes: 1, quiescenceSeconds: 0, dispatchOnRepoIdle: false },
+          prSource: { enabled: true },
+        }),
+      });
+      await svc.scanPrSourcesOnce({ projectId: "p1" });
+      expect(liveScheduler.pendingCount()).toBe(1);
+      const beforeWake = await svc.attention_list({ status: "open" });
+      expect(beforeWake.items.some((item) => item.kind === "decision" && item.dedupeKey?.includes("release-train"))).toBe(false);
+
+      nowVal += 60_000;
+      await vi.advanceTimersByTimeAsync(60_000);
+      await wakeDone;
+      const afterWake = await svc.attention_list({ status: "open" });
+      expect(afterWake.items.some((item) => item.kind === "decision" && item.dedupeKey?.includes("release-train"))).toBe(true);
+      liveScheduler.dispose();
+      svc.stopPrSourceScanner();
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("16. BBP-164 (d): records lastScanError in release_train_status on scan failure and clears it to null on next success", async () => {
+    const { repo, baseSha } = createRepoWithBareRemote("rt-bbp164-d-");
+    const storageDir = makeTempDir("rt-store-164d-");
+    const c1 = createCommitOnBranch(repo, baseSha, "pr-53", { "src/p53.ts": "export const p53 = 3;\n" }, "pr 53");
+    pushPrHeadToBare(repo, c1.headSha, 53);
+
+    let nowVal = 1_700_300_000_000;
+    let shouldFail = true;
+    const kv = makeMemoryKv();
+    const store = createHarnessStore(kv);
+    const svc = createHarnessService({
+      store,
+      storageDir,
+      now: () => nowVal,
+      prSourceDeps: {
+        fetchOpenPrs: async () => {
+          if (shouldFail) {
+            throw new Error("gh auth failed: token missing");
+          }
+          return {
+            prs: [makePr({ number: 53, headRefOid: c1.headSha, baseRefOid: baseSha })],
+            scanComplete: true,
+          };
+        },
+        getPrChangedFiles: async () => [{ filename: "src/p53.ts", additions: 1, deletions: 0 }],
+        removePrLabel: async () => undefined,
+        commentOnPr: async () => undefined,
+      },
+    });
+
+    await svc.release_train_config_upsert({
+      projectId: "p1",
+      repo,
+      config: ReleaseTrainRepoConfigSchema.parse({
+        mode: "propose",
+        verifyCommand: { program: "node", args: ["-v"], timeoutMs: 10_000 },
+        window: { minLots: 1, maxLots: 4, maxWaitMinutes: 10, quiescenceSeconds: 0, dispatchOnRepoIdle: true },
+        prSource: { enabled: true, scanIntervalSec: 30, idleScanIntervalSec: 300 },
+      }),
+    });
+
+    const failedScan = await svc.scanPrSourcesOnce({ projectId: "p1" });
+    expect(failedScan.results[0]?.error).toContain("gh auth failed: token missing");
+
+    const statusAfterError = await svc.release_train_status({ projectId: "p1" });
+    expect(statusAfterError.trains[0]?.lastScanError).toContain("gh auth failed: token missing");
+    expect(statusAfterError.trains[0]?.lastScanAtMs).toBe(nowVal);
+
+    // Next scan (even 1s later inside idleScanIntervalSec) must retry and clear lastScanError to null
+    nowVal += 1_000;
+    shouldFail = false;
+    const okScan = await svc.scanPrSourcesOnce({ projectId: "p1" });
+    expect(okScan.results[0]?.ingestedCount).toBe(1);
+
+    const statusAfterOk = await svc.release_train_status({ projectId: "p1" });
+    expect(statusAfterOk.trains[0]?.lastScanError).toBeNull();
+    expect(statusAfterOk.trains[0]?.lastScanAtMs).toBe(nowVal);
+    svc.stopPrSourceScanner();
   });
 });

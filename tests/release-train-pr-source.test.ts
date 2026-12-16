@@ -4,6 +4,7 @@ import type { GitCommandResult, GitRunner } from "../src/release-train/git-ops";
 import {
   RATE_LIMIT_BACKOFF_MS,
   buildOpenPrsGraphQlQuery,
+  classifyRequiredStatusOnHead,
   collectPrLots,
   computeAdaptiveScanDelayMs,
   matchesAnyRegex,
@@ -1028,5 +1029,138 @@ describe("collectPrLots deterministic admission, git fetch, renames, risk guards
     });
     expect(legacyRes.scanComplete).toBe(true);
     expect(legacyRes.stalePendingLotIds).toEqual(["pr-99"]);
+  });
+
+  it("defers PRs with pending/in-progress requiredStatus on exact head without eviction while preserving fail-closed evictions (BBP-164)", async () => {
+    const config = ReleaseTrainRepoConfigSchema.parse({ mode: "auto", prSource: { enabled: true } });
+
+    const pendingStates = ["QUEUED", "IN_PROGRESS", "PENDING", "WAITING", "EXPECTED", "REQUESTED"] as const;
+    for (const [idx, state] of pendingStates.entries()) {
+      const getPrChangedFiles = vi.fn(async () => [{ filename: "src/ok.ts" }]);
+      const res = await collectPrLots({
+        projectId: "demo-project",
+        repo: "/tmp/demo-repo",
+        config,
+        deps: {
+          fetchOpenPrs: async () => [
+            makePr({
+              number: 300 + idx,
+              statusRollupHeadOid: HEAD_SHA,
+              statusChecks: [{ name: "ci-green", state, conclusion: null }],
+            }),
+          ],
+          getPrChangedFiles,
+          gitRunner: makeGitRunner(),
+        },
+      });
+      expect(res.lots).toEqual([]);
+      expect(res.evictions).toEqual([]);
+      expect(getPrChangedFiles).not.toHaveBeenCalled();
+    }
+
+    // Pending check on a new head still marks an existing pending lot from an older head as stale, without evicting the PR.
+    const pendingWithOldLotRes = await collectPrLots({
+      projectId: "demo-project",
+      repo: "/tmp/demo-repo",
+      config,
+      existingPendingLots: [{ id: "pr-310", headSha: HEAD_SHA }],
+      deps: {
+        fetchOpenPrs: async () => [
+          makePr({
+            number: 310,
+            headRefOid: HEAD_SHA_2,
+            statusRollupHeadOid: HEAD_SHA_2,
+            statusChecks: [{ name: "ci-green", state: "IN_PROGRESS", conclusion: null }],
+          }),
+        ],
+        getPrChangedFiles: vi.fn(async () => [{ filename: "src/ok.ts" }]),
+        gitRunner: makeGitRunner(),
+      },
+    });
+    expect(pendingWithOldLotRes.lots).toEqual([]);
+    expect(pendingWithOldLotRes.evictions).toEqual([]);
+    expect(pendingWithOldLotRes.stalePendingLotIds).toEqual(["pr-310"]);
+
+    // Terminal failures, missing/invalid/stale statusRollupHeadOid, or absent required check still evict fail-closed.
+    const terminalFailCases: OpenPullRequest[] = [
+      makePr({
+        number: 320,
+        statusChecks: [{ name: "ci-green", state: "COMPLETED", conclusion: "FAILURE" }],
+      }),
+      makePr({
+        number: 321,
+        statusChecks: [{ name: "ci-green", state: "COMPLETED", conclusion: "CANCELLED" }],
+      }),
+      makePr({
+        number: 322,
+        statusChecks: [{ name: "ci-green", state: "COMPLETED", conclusion: "TIMED_OUT" }],
+      }),
+      makePr({
+        number: 323,
+        statusChecks: [{ name: "ci-green", state: "PENDING", conclusion: "FAILURE" }],
+      }),
+      makePr({
+        number: 324,
+        statusRollupHeadOid: BASE_SHA,
+        statusChecks: [{ name: "ci-green", state: "IN_PROGRESS", conclusion: null }],
+      }),
+      makePr({
+        number: 325,
+        statusRollupHeadOid: null,
+        statusChecks: [{ name: "ci-green", state: "PENDING", conclusion: null }],
+      }),
+      makePr({
+        number: 326,
+        statusChecks: [{ name: "other-check", state: "IN_PROGRESS", conclusion: null }],
+      }),
+    ];
+
+    for (const pr of terminalFailCases) {
+      const res = await collectPrLots({
+        projectId: "demo-project",
+        repo: "/tmp/demo-repo",
+        config,
+        deps: {
+          fetchOpenPrs: async () => [pr],
+          getPrChangedFiles: async () => [{ filename: "src/ok.ts" }],
+          gitRunner: makeGitRunner(),
+        },
+      });
+      expect(res.lots).toEqual([]);
+      expect(res.evictions).toHaveLength(1);
+      expect(res.evictions[0].reason).toBe("status-not-success");
+    }
+
+    // Direct classifier precedence: green > pending > failed.
+    expect(
+      classifyRequiredStatusOnHead(
+        makePr({
+          statusChecks: [
+            { name: "ci-green", state: "IN_PROGRESS", conclusion: null },
+            { name: "ci-green", state: "COMPLETED", conclusion: "SUCCESS" },
+          ],
+        }),
+        "ci-green",
+      ),
+    ).toBe("green");
+    expect(
+      classifyRequiredStatusOnHead(
+        makePr({
+          statusChecks: [
+            { name: "ci-green", state: "COMPLETED", conclusion: "FAILURE" },
+            { name: "ci-green", state: "QUEUED", conclusion: null },
+          ],
+        }),
+        "ci-green",
+      ),
+    ).toBe("pending");
+    expect(
+      classifyRequiredStatusOnHead(
+        makePr({
+          statusChecks: [{ name: "ci-green", state: "COMPLETED", conclusion: "ACTION_REQUIRED" }],
+        }),
+        "ci-green",
+      ),
+    ).toBe("failed");
   });
 });
