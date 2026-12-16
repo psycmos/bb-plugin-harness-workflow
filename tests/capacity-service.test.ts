@@ -1,4 +1,4 @@
-import { chmod, mkdtemp, open, rm, symlink, unlink, writeFile } from "node:fs/promises";
+import { chmod, mkdtemp, open, readdir, readFile, rm, symlink, unlink, utimes, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { describe, expect, it, vi } from "vitest";
@@ -454,6 +454,128 @@ describe("capacity-service: persistence, CAS, telemetry separation & fail-closed
     } finally {
       await rm(lockDir, { recursive: true, force: true });
     }
+  });
+
+  it("preserves lock ownership with a token so a stale holder releasing late never deletes the new holder's lock", async () => {
+    const lockDir = await mkdtemp(join(tmpdir(), "cap-lock-token-"));
+    try {
+      const lock = createFileInterprocessLock(lockDir, {
+        timeoutMs: 2_000,
+        staleMs: 1_000,
+        retryMs: 10,
+      });
+
+      const releaseOld = await lock.acquire("host_demo");
+      const files = await readdir(lockDir);
+      expect(files).toHaveLength(1);
+      const lockPath = join(lockDir, files[0]!);
+      const lockPayloadOld = JSON.parse(await readFile(lockPath, "utf8")) as { token?: unknown };
+      expect(typeof lockPayloadOld.token).toBe("string");
+      expect((lockPayloadOld.token as string).length).toBeGreaterThan(0);
+
+      // Force the lock file to look stale deterministically
+      const staleDate = new Date(Date.now() - 10_000);
+      await utimes(lockPath, staleDate, staleDate);
+
+      // New holder steals the stale lock
+      const releaseNew = await lock.acquire("host_demo");
+      try {
+        const lockPayloadNew = JSON.parse(await readFile(lockPath, "utf8")) as { token?: unknown };
+        expect(typeof lockPayloadNew.token).toBe("string");
+        expect(lockPayloadNew.token).not.toBe(lockPayloadOld.token);
+
+        // Old holder releases late: must NOT remove the new holder's lock
+        await releaseOld();
+
+        const afterOldRelease = JSON.parse(await readFile(lockPath, "utf8")) as { token?: unknown };
+        expect(afterOldRelease.token).toBe(lockPayloadNew.token);
+
+        // A third contender must still time out because the new holder still owns the lock
+        const contender = createFileInterprocessLock(lockDir, {
+          timeoutMs: 80,
+          staleMs: 60_000,
+          retryMs: 10,
+        });
+        await expect(contender.acquire("host_demo")).rejects.toMatchObject({ code: "lock_timeout" });
+      } finally {
+        await releaseNew();
+      }
+
+      // After the real owner releases, a subsequent acquire succeeds
+      const releaseAfter = await lock.acquire("host_demo");
+      await releaseAfter();
+    } finally {
+      await rm(lockDir, { recursive: true, force: true });
+    }
+  });
+
+  it("computes drain.complete fail-closed requiring complete BB and queue inventory and hostUsed <= targetCount", async () => {
+    const kv = memoryKv();
+    const store = createHarnessStore(kv);
+    const service = createCapacityService({ store, hostId: "host_demo", now: () => BASE_NOW });
+
+    // Enter draining mode targeting 1
+    await service.capacity_control({ expectedRevision: 0, action: "drain", targetCount: 1 });
+
+    // 1. Missing sample -> activeCount null, complete false
+    const noSample = await service.capacity_status(null);
+    expect(noSample.drain).toEqual({ activeCount: null, targetCount: 1, complete: false });
+
+    // 2. bb.complete: false -> activeCount null, complete false even if queue.running === 0
+    const bbIncompleteSample = makeHealthySample("host_demo", BASE_NOW - 500, "smp_bb_inc");
+    bbIncompleteSample.bb = { ...bbIncompleteSample.bb, hostUsed: 0, complete: false } as typeof bbIncompleteSample.bb;
+    await store.setCapacityTelemetry("host_demo", {
+      sample: bbIncompleteSample,
+      queue: { ready: 0, running: 0, held: 0, complete: true },
+      updatedAtMs: BASE_NOW - 500,
+    });
+    const bbIncompleteStatus = await service.capacity_status(null);
+    expect(bbIncompleteStatus.drain).toEqual({ activeCount: null, targetCount: 1, complete: false });
+
+    // 3. quality.bb !== "ok" -> activeCount null, complete false
+    const bbUnknownSample = makeHealthySample("host_demo", BASE_NOW - 400, "smp_bb_unk");
+    bbUnknownSample.bb.hostUsed = 0;
+    bbUnknownSample.quality.bb = "unknown";
+    await store.setCapacityTelemetry("host_demo", {
+      sample: bbUnknownSample,
+      queue: { ready: 0, running: 0, held: 0, complete: true },
+      updatedAtMs: BASE_NOW - 400,
+    });
+    const bbUnknownStatus = await service.capacity_status(null);
+    expect(bbUnknownStatus.drain).toEqual({ activeCount: null, targetCount: 1, complete: false });
+
+    // 4. queue.complete: false -> activeCount null, complete false even if bb.hostUsed === 0
+    const healthyZeroSample = makeHealthySample("host_demo", BASE_NOW - 300, "smp_q_inc");
+    healthyZeroSample.bb.hostUsed = 0;
+    await store.setCapacityTelemetry("host_demo", {
+      sample: healthyZeroSample,
+      queue: { ready: 0, running: 0, held: 0, complete: false },
+      updatedAtMs: BASE_NOW - 300,
+    });
+    const queueIncompleteStatus = await service.capacity_status(null);
+    expect(queueIncompleteStatus.drain).toEqual({ activeCount: null, targetCount: 1, complete: false });
+
+    // 5. hostUsed > targetCount (3 > 1) with queue.running === 0 -> activeCount 3, complete false
+    const hostBusySample = makeHealthySample("host_demo", BASE_NOW - 200, "smp_host_busy");
+    hostBusySample.bb.hostUsed = 3;
+    await store.setCapacityTelemetry("host_demo", {
+      sample: hostBusySample,
+      queue: { ready: 0, running: 0, held: 0, complete: true },
+      updatedAtMs: BASE_NOW - 200,
+    });
+    const hostBusyStatus = await service.capacity_status(null);
+    expect(hostBusyStatus.drain).toEqual({ activeCount: 3, targetCount: 1, complete: false });
+
+    // 6. hostUsed <= targetCount (1 <= 1) and queue.running <= targetCount -> activeCount 1, complete true
+    const hostReadySample = makeHealthySample("host_demo", BASE_NOW - 100, "smp_host_ok");
+    hostReadySample.bb.hostUsed = 1;
+    await store.setCapacityTelemetry("host_demo", {
+      sample: hostReadySample,
+      queue: { ready: 0, running: 0, held: 0, complete: true },
+      updatedAtMs: BASE_NOW - 100,
+    });
+    const hostReadyStatus = await service.capacity_status(null);
+    expect(hostReadyStatus.drain).toEqual({ activeCount: 1, targetCount: 1, complete: true });
   });
 });
 

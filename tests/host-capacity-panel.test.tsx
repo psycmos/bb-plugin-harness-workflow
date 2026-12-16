@@ -342,4 +342,37 @@ describe("HostCapacityPanel", () => {
     expect(saveBtn.disabled).toBe(true);
     expect(within(panel).getByRole("alert").textContent).toMatch(/no recovery margin/i);
   });
+
+  it("shows unknown drain state without synthesizing targetCount from local input when server omits status.drain", async () => {
+    const drainingWithoutServerDrain = makeStatus({
+      policy: { ...makeStatus().policy, mode: "draining" },
+      queue: { ready: 0, running: 0, held: 0, complete: true },
+      drain: undefined,
+    });
+    const { adapter, setCurrent } = createAdapter(drainingWithoutServerDrain);
+    const view = render(<HostCapacityPanel adapter={adapter} locale="en" />);
+    const panel = await view.findByTestId("host-capacity-panel");
+    await waitFor(() => expect(within(panel).getByTestId("drain-progress")).toBeTruthy());
+
+    // Change local drain target input to 5: must NOT appear as confirmed server target
+    const drainTargetInput = within(panel).getByRole<HTMLInputElement>("spinbutton", { name: /drain target/i });
+    fireEvent.change(drainTargetInput, { target: { value: "5" } });
+
+    const progress = within(panel).getByTestId("drain-progress");
+    expect(progress.textContent).toMatch(/unknown/i);
+    expect(progress.textContent).not.toMatch(/0\/5|confirmed zero/i);
+
+    // Even with running=3 and complete=true in queue, missing status.drain must stay unknown
+    setCurrent(makeStatus({
+      policy: { ...makeStatus().policy, mode: "draining" },
+      queue: { ready: 0, running: 3, held: 0, complete: true },
+      drain: undefined,
+    }));
+    fireEvent.click(within(panel).getByRole("button", { name: /reload/i }));
+    await waitFor(() => {
+      const updated = within(panel).getByTestId("drain-progress");
+      expect(updated.textContent).toMatch(/unknown/i);
+      expect(updated.textContent).not.toMatch(/3\/5/);
+    });
+  });
 });
