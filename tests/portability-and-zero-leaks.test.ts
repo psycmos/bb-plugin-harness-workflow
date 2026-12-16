@@ -4,6 +4,8 @@ import { join } from "node:path";
 import { describe, expect, it } from "vitest";
 import { parse } from "yaml";
 import { scanRepositoryForLeaks } from "../scripts/check-zero-leaks.mjs";
+import { createHarnessService, rpcContract } from "../server";
+import { createHarnessStore, type KvLike } from "../src/server/storage";
 import { harnessCliCommands } from "../src/cli";
 import { parsePlanContract, validatePlanContract } from "../src/engine/wave-selector";
 
@@ -71,6 +73,84 @@ describe("zero-leak gate", () => {
 
     // If dist/ is present in the workspace, it must also be 100% leak-free
     await assertDistLeakFreeIfPresent(root);
+  });
+
+  it("exposes capacity CLI/RPC without free-payload admission and keeps capacity modules, dist and public responses leak-free", async () => {
+    const capacityCmd = harnessCliCommands.find((cmd) => cmd.name === "capacity");
+    expect(capacityCmd?.usage).toContain("bb harness capacity status");
+    expect(capacityCmd?.usage).toContain("bb harness capacity update");
+    expect(capacityCmd?.usage).toContain("bb harness capacity drain");
+
+    const rpcNames = Object.keys(rpcContract);
+    expect(rpcNames).toEqual(expect.arrayContaining([
+      "capacity_status", "capacity_update", "capacity_control", "capacity_decide",
+    ]));
+    expect(rpcNames).not.toContain("capacity_admit");
+    expect(rpcNames).not.toContain("capacity_exec");
+
+    expect(await scanRepositoryForLeaks(join(root, "src/ui"))).toEqual([]);
+    await assertDistLeakFreeIfPresent(root);
+
+    // Scan serialized public responses from all 4 capacity RPCs for private/local leaks
+    const values = new Map<string, unknown>();
+    const kv: KvLike = {
+      async get<T>(key: string) { return values.get(key) as T | undefined; },
+      async set(key, value) { values.set(key, structuredClone(value)); },
+    };
+    const nowMs = 1_760_000_300_000;
+    const service = createHarnessService({
+      store: createHarnessStore(kv),
+      localHostId: "host-portable-1",
+      now: () => nowMs,
+      capacityDeps: {
+        readSample: async () => ({
+          sampleId: "smp_portable_1",
+          hostId: "host-portable-1",
+          observedAtMs: nowMs,
+          cpu: { load1: 1.0, cores: 8, ratio: 0.125 },
+          ram: { available: 12 * 1024 ** 3, total: 16 * 1024 ** 3 },
+          volumes: [{ id: "vol_portable", free: 200 * 1024 ** 3, total: 256 * 1024 ** 3 }],
+          pids: { current: 100, max: 4096 },
+          bb: { globalLimit: 22, hostLimit: 12, globalUsed: 1, hostUsed: 0 },
+          pools: [{ poolKey: "pool-generic", state: "green", usedPercent: 20, readyCount: 2, exhausted: false }],
+          quality: {
+            host: "ok", cpu: "ok", ram: "ok", volumes: "ok", pids: "ok",
+            bb: "ok", pools: "ok", cgroup: "ok", overall: "ok",
+          },
+          blocked: false,
+          blockingReasons: [],
+        }),
+      },
+    });
+    const statusRes = await service.capacity_status(null);
+    const updateRes = await service.capacity_update({ expectedRevision: 0, patch: { profile: "eco" } });
+    const controlRes = await service.capacity_control({ expectedRevision: 1, action: "pause" });
+    const decideRes = await service.capacity_decide({
+      version: 1,
+      hostId: "host-portable-1",
+      ledger: { epoch: 1, leases: [], tickets: [], claims: [] },
+      request: {
+        id: "req-1",
+        phase: "worker",
+        routes: [{ modelId: "provider-a/model-1", poolKey: "pool-generic", lab: "lab-a" }],
+        authorLabs: [],
+        dualReview: false,
+        units: [{ id: "u1", tier: "T2" }],
+      },
+    });
+    await service.disposeCapacityRuntime();
+
+    const responseFixtureDir = await mkdtemp(join(tmpdir(), "harness-capacity-resp-"));
+    try {
+      await writeFile(
+        join(responseFixtureDir, "responses.json"),
+        JSON.stringify({ statusRes, updateRes, controlRes, decideRes }, null, 2),
+        "utf8",
+      );
+      expect(await scanRepositoryForLeaks(responseFixtureDir)).toEqual([]);
+    } finally {
+      await rm(responseFixtureDir, { recursive: true, force: true });
+    }
   });
 
   it("skips cleanly when dist/ is absent and fails loudly when dist/ exists with a leak", async () => {

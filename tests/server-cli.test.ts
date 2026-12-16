@@ -873,7 +873,7 @@ it("returns an empty Crew mirror when the SDK is unbound, listing fails or Crew 
   }
 });
 
-it("registers 56 RPCs and one CLI with the SDK, honors defaults and broadcasts mutations", async () => {
+it("registers 60 RPCs and one CLI with the SDK, honors defaults and broadcasts mutations", async () => {
   const { bb, harness } = createFakePluginHost({ settings: { defaultLocale: "pt", defaultGuardMode: "enforce" } });
   const registerCli = vi.spyOn(bb.cli, "register");
   const onDispose = vi.spyOn(bb, "onDispose");
@@ -884,10 +884,11 @@ it("registers 56 RPCs and one CLI with the SDK, honors defaults and broadcasts m
       commands: expect.arrayContaining([
         expect.objectContaining({ name: "attention", usage: expect.stringContaining("bb harness attention clear") }),
         expect.objectContaining({ name: "release-train", usage: expect.stringContaining("bb harness release-train sync-local") }),
+        expect.objectContaining({ name: "capacity", usage: expect.stringContaining("bb harness capacity status") }),
       ]),
     }));
     expect(harness.registrations.rpcMethods).toEqual(Object.keys(rpcContract));
-    expect(harness.registrations.rpcMethods).toHaveLength(56);
+    expect(harness.registrations.rpcMethods).toHaveLength(60);
     expect(harness.registrations.settingsDescriptors).toEqual({
       defaultLocale: { type: "string", label: "Default language (en or pt)", default: "en" },
     });
@@ -6802,6 +6803,487 @@ describe("PR-RPC · profiles_get, profiles_update, skills_resolve, CLI v1 and di
       const secretCli = await runHarnessCli(["skills", "resolve", "--request-json", JSON.stringify({ note: secretToken }), "--json"], { service, pluginDir: pluginRoot });
       expect(secretCli.exitCode).toBe(1);
       expect(secretCli.stderr).not.toContain(secretToken);
+    } finally {
+      await rm(dir, { recursive: true, force: true });
+    }
+  });
+});
+
+describe("CP-WIRE · capacity server wiring, real scheduler, CLI/RPC and lifecycle", () => {
+  const healthySample = (hostId: string, nowMs: number, overrides: Record<string, unknown> = {}) => ({
+    sampleId: "smp_cpwire_001",
+    hostId,
+    observedAtMs: nowMs,
+    cpu: { load1: 1.5, cores: 8, ratio: 0.1875 },
+    ram: { available: 12 * 1024 ** 3, total: 16 * 1024 ** 3 },
+    volumes: [{ id: "vol_workspace", free: 180 * 1024 ** 3, total: 256 * 1024 ** 3 }],
+    pids: { current: 120, max: 4096 },
+    bb: { globalLimit: 22, hostLimit: 12, globalUsed: 2, hostUsed: 0 },
+    pools: [{ poolKey: "pool-alpha", state: "green" as const, usedPercent: 25, readyCount: 3, exhausted: false }],
+    quality: {
+      host: "ok" as const,
+      cpu: "ok" as const,
+      ram: "ok" as const,
+      volumes: "ok" as const,
+      pids: "ok" as const,
+      bb: "ok" as const,
+      pools: "ok" as const,
+      cgroup: "ok" as const,
+      overall: "ok" as const,
+    },
+    blocked: false,
+    blockingReasons: [],
+    ...overrides,
+  });
+
+  it("starts real server without test timer injection, defaults OFF/OFF, rejects invalid profile and handles consumer_unavailable", async () => {
+    const kv = memoryKv();
+    const store = createHarnessStore(kv);
+    const service = createHarnessService({ store, localHostId: "host-wire-1" });
+
+    // RPC contract exposes only the 4 capacity RPCs and never a free-payload admission RPC
+    expect(Object.keys(rpcContract)).toEqual(expect.arrayContaining([
+      "capacity_status", "capacity_update", "capacity_control", "capacity_decide",
+    ]));
+    expect(Object.keys(rpcContract)).not.toContain("capacity_admit");
+    expect(Object.keys(rpcContract)).not.toContain("capacity_exec");
+
+    // Initial state is OFF/OFF and ready
+    const initial = await service.capacity_status(null);
+    expect(initial.hostId).toBe("host-wire-1");
+    expect(initial.revision).toBe(0);
+    expect(initial.policy.pumpEnabled).toBe(false);
+    expect(initial.policy.autoPlanEnabled).toBe(false);
+    expect(initial.policy.mode).toBe("ready");
+
+    // Consumer absent -> consumer_unavailable without crashing
+    const startRes = await service.startCapacityRuntime({ wakeImmediately: true });
+    expect(startRes.started).toBe(false);
+    expect(startRes.reason).toBe("consumer_unavailable");
+    const wakeRes = await service.wakeCapacityRuntime("manual", { immediate: true });
+    expect(wakeRes.status).toBe("skipped");
+    expect(wakeRes.reason).toBe("consumer_unavailable");
+
+    // Invalid profile rejected cleanly via RPC and CLI, leaving storage untouched
+    await expect(service.capacity_update({
+      expectedRevision: 0,
+      patch: { profile: "ultra-invalid" as never },
+    })).rejects.toThrow();
+    const badCli = await runHarnessCli(
+      ["capacity", "update", "--expected-revision", "0", "--patch-json", JSON.stringify({ profile: "invalid-tier" }), "--json"],
+      { service },
+    );
+    expect(badCli.exitCode).toBe(1);
+    expect((await service.capacity_status(null)).revision).toBe(0);
+
+    await service.disposeCapacityRuntime();
+  });
+
+  it("wires plugin(bb) RPCs and onDispose lifecycle cleanly without injected timers", async () => {
+    const { bb, harness } = createFakePluginHost();
+    await plugin(bb);
+    try {
+      expect(harness.registrations.rpcMethods).toEqual(expect.arrayContaining([
+        "capacity_status", "capacity_update", "capacity_control", "capacity_decide",
+      ]));
+      const res = await harness.callRpc("capacity_status", null) as {
+        version: number;
+        policy: { pumpEnabled: boolean; autoPlanEnabled: boolean; mode: string };
+      };
+      expect(res.version).toBe(1);
+      expect(res.policy.pumpEnabled).toBe(false);
+      expect(res.policy.autoPlanEnabled).toBe(false);
+      expect(res.policy.mode).toBe("ready");
+    } finally {
+      await harness.dispose();
+    }
+  });
+
+  it("runs full CLI -> storage -> RPC -> reload flow, preserves switches on resume, blocks manual admissions on drain and requires complete inventory for drain zero", async () => {
+    const nowMs = 1_760_000_000_000;
+    const kv = memoryKv();
+    const store1 = createHarnessStore(kv);
+    let currentSample = healthySample("host-wire-2", nowMs, {
+      bb: { globalLimit: 22, hostLimit: 12, globalUsed: 3, hostUsed: 2 },
+    });
+    const service1 = createHarnessService({
+      store: store1,
+      localHostId: "host-wire-2",
+      now: () => nowMs,
+      capacityDeps: {
+        readSample: async () => currentSample,
+      },
+    });
+
+    // CLI status
+    const statusCli = await runHarnessCli(["capacity", "status", "--json"], { service: service1 });
+    expect(statusCli.exitCode, statusCli.stderr).toBe(0);
+    expect(JSON.parse(statusCli.stdout!).policy.pumpEnabled).toBe(false);
+
+    // CLI update enabling pump (pilot without autoPlan)
+    const updateCli = await runHarnessCli(
+      ["capacity", "update", "--expected-revision", "0", "--patch-json", JSON.stringify({ profile: "eco", maxWorkers: 8, pumpEnabled: true, autoPlanEnabled: false }), "--json"],
+      { service: service1 },
+    );
+    expect(updateCli.exitCode, updateCli.stderr).toBe(0);
+    const updated = JSON.parse(updateCli.stdout!);
+    expect(updated.revision).toBe(1);
+    expect(updated.policy.profile).toBe("eco");
+    expect(updated.policy.pumpEnabled).toBe(true);
+    expect(updated.policy.autoPlanEnabled).toBe(false);
+
+    // Pause -> resume preserves both switches
+    const pauseCli = await runHarnessCli(["capacity", "pause", "--expected-revision", "1", "--json"], { service: service1 });
+    expect(pauseCli.exitCode, pauseCli.stderr).toBe(0);
+    expect(JSON.parse(pauseCli.stdout!).policy.mode).toBe("paused");
+
+    const resumeCli = await runHarnessCli(["capacity", "resume", "--expected-revision", "2", "--json"], { service: service1 });
+    expect(resumeCli.exitCode, resumeCli.stderr).toBe(0);
+    const resumed = JSON.parse(resumeCli.stdout!);
+    expect(resumed.policy.mode).toBe("ready");
+    expect(resumed.policy.pumpEnabled).toBe(true);
+    expect(resumed.policy.autoPlanEnabled).toBe(false);
+
+    // Drain -> blocks manual Harness new-wave admissions while allowing review/rework
+    const drainCli = await runHarnessCli(["capacity", "drain", "--expected-revision", "3", "--target-count", "0", "--json"], { service: service1 });
+    expect(drainCli.exitCode, drainCli.stderr).toBe(0);
+    const draining = JSON.parse(drainCli.stdout!);
+    expect(draining.policy.mode).toBe("draining");
+    expect(draining.revision).toBe(4);
+    // hostUsed = 2 -> cannot confirm zero
+    expect(draining.drain?.complete).toBe(false);
+
+    // Manual new-wave dispatch blocked while draining
+    const manualNewWave = await service1.dispatch_prepare({
+      usedTokens: 1000,
+      modelContextWindow: 200_000,
+      manifest: {
+        taskKey: "CPW-1",
+        request: "New manual wave while draining",
+        operationKind: "new-wave",
+        units: [{
+          id: "u1",
+          title: "Unit 1",
+          kind: "code",
+          tier: "T2",
+          domain: "backend",
+          ownedPaths: ["src/a.ts"],
+          verifyCmd: "npm test",
+          prompt: "Do work",
+        }],
+      },
+    });
+    expect(manualNewWave.ready).toBe(false);
+    if (!manualNewWave.ready) {
+      expect(manualNewWave.blockedBy).toBe("capacity-draining");
+    }
+
+    // Review continuation is NOT blocked by draining
+    const reviewDispatch = await service1.dispatch_prepare({
+      usedTokens: 1000,
+      modelContextWindow: 200_000,
+      manifest: {
+        taskKey: "CPW-1",
+        request: "Review existing lot while draining",
+        operationKind: "review",
+        units: [{
+          id: "u-rev",
+          title: "Review unit",
+          kind: "readonly",
+          tier: "T2",
+          domain: "backend",
+          ownedPaths: ["src/a.ts"],
+          verifyCmd: "npm test",
+          prompt: "Review work",
+        }],
+      },
+    });
+    expect(reviewDispatch.ready).toBe(true);
+
+    // Incomplete inventory (bb.quality = unknown) must NEVER confirm zero even if hostUsed=0
+    currentSample = healthySample("host-wire-2", nowMs, {
+      bb: { globalLimit: 22, hostLimit: 12, globalUsed: 0, hostUsed: 0 },
+      quality: {
+        host: "ok", cpu: "ok", ram: "ok", volumes: "ok", pids: "ok",
+        bb: "unknown", pools: "ok", cgroup: "ok", overall: "blocked",
+      },
+      blocked: true,
+    });
+    const incompleteDrain = await service1.capacity_status(null);
+    expect(incompleteDrain.drain?.complete).toBe(false);
+
+    // Complete inventory + hostUsed=0 + queue.running=0 -> confirms drain complete
+    currentSample = healthySample("host-wire-2", nowMs, {
+      bb: { globalLimit: 22, hostLimit: 12, globalUsed: 0, hostUsed: 0 },
+    });
+    const completeDrain = await service1.capacity_status(null);
+    expect(completeDrain.drain?.complete).toBe(true);
+
+    // Simulate reload: fresh store + fresh service over the same KV
+    const service2 = createHarnessService({
+      store: createHarnessStore(kv),
+      localHostId: "host-wire-2",
+      now: () => nowMs,
+      capacityDeps: { readSample: async () => currentSample },
+    });
+    const reloaded = await service2.capacity_status(null);
+    expect(reloaded.revision).toBe(4);
+    expect(reloaded.policy.profile).toBe("eco");
+    expect(reloaded.policy.maxWorkers).toBe(8);
+    expect(reloaded.policy.mode).toBe("draining");
+    expect(reloaded.policy.pumpEnabled).toBe(true);
+    expect(reloaded.policy.autoPlanEnabled).toBe(false);
+
+    await service1.disposeCapacityRuntime();
+    await service2.disposeCapacityRuntime();
+  });
+
+  it("enforces optimistic revision conflict across two replicas during drain, idempotent legacy migration and pre-cutover cap 16", async () => {
+    const dir = await mkdtemp(join(tmpdir(), "cp-wire-replicas-"));
+    try {
+      const kv = memoryKv();
+      // Seed legacy executionPolicy with maxSlots=16 and intakeAutoLaunch=true
+      await kv.set("harness:team", {
+        activeTemplateId: DEFAULT_TEAM_TEMPLATES[0].id,
+        roleOverrides: {},
+        dualReview: false,
+        executionPolicy: { maxSlots: 16, intakeAutoLaunch: true },
+        cascadeRevision: 1,
+      });
+
+      const storeA = createHarnessStore(kv, undefined, { capacityLockDir: dir });
+      const storeB = createHarnessStore(kv, undefined, { capacityLockDir: dir });
+
+      // Pre-cutover client limited to 16 workers
+      const serviceA = createHarnessService({
+        store: storeA,
+        localHostId: "host-replica",
+        capacityDeps: { engineLimits: { maxWorkers: 16 } },
+      });
+      const serviceB = createHarnessService({
+        store: storeB,
+        localHostId: "host-replica",
+        capacityDeps: { engineLimits: { maxWorkers: 16 } },
+      });
+
+      // Repeated reads migrate idempotently without activating pump and clamp to pre-cutover limit 16
+      const read1 = await serviceA.capacity_status(null);
+      const read2 = await serviceB.capacity_status(null);
+      expect(read1.policy.maxWorkers).toBe(16);
+      expect(read1.policy.pumpEnabled).toBe(false);
+      expect(read1.policy.autoPlanEnabled).toBe(false);
+      expect(read1.revision).toBe(1);
+      expect(read2).toEqual(read1);
+
+      // Exceeding pre-cutover client limit 16 is rejected
+      await expect(serviceA.capacity_update({
+        expectedRevision: 1,
+        patch: { maxWorkers: 20 },
+      })).rejects.toMatchObject({ code: "engine_limit_exceeded" });
+
+      // Concurrent update vs drain on revision 1 -> exactly one wins, one fails with revision_conflict
+      const [resA, resB] = await Promise.allSettled([
+        serviceA.capacity_update({ expectedRevision: 1, patch: { maxWorkers: 12 } }),
+        serviceB.capacity_control({ expectedRevision: 1, action: "drain", targetCount: 0 }),
+      ]);
+      const fulfilled = [resA, resB].filter((r) => r.status === "fulfilled");
+      const rejected = [resA, resB].filter((r) => r.status === "rejected");
+      expect(fulfilled).toHaveLength(1);
+      expect(rejected).toHaveLength(1);
+      expect((rejected[0] as PromiseRejectedResult).reason).toMatchObject({ code: "revision_conflict" });
+
+      // Subsequent legacy team write never overwrites persisted capacity config
+      const beforeLegacy = await serviceA.capacity_status(null);
+      expect(beforeLegacy.revision).toBe(2);
+      await serviceA.team_set_execution_policy({ maxSlots: 12, intakeAutoLaunch: true });
+      const afterLegacy = await serviceA.capacity_status(null);
+      expect(afterLegacy.revision).toBe(2);
+      expect(afterLegacy.policy.pumpEnabled).toBe(false);
+
+      await serviceA.disposeCapacityRuntime();
+      await serviceB.disposeCapacityRuntime();
+    } finally {
+      await rm(dir, { recursive: true, force: true });
+    }
+  });
+
+  it("runs intake ticks only when pumpEnabled && mode=ready with FIFO order, pilot-without-plans, partial telemetry and synthetic multilingual names", async () => {
+    const dir = await mkdtemp(join(tmpdir(), "cp-wire-runtime-"));
+    try {
+      const repoDir = join(dir, "repo-alpha");
+      const execDir = join(dir, "exec");
+      const scriptPath = join(execDir, "capacity-consumer.mjs");
+      await mkdir(repoDir, { recursive: true });
+      await mkdir(execDir, { recursive: true });
+      await writeFile(scriptPath, "// stub\n", "utf8");
+
+      const nowMs = 1_760_000_100_000;
+      const kv = memoryKv();
+      const store = createHarnessStore(kv);
+      const admittedTasks: string[] = [];
+      const draftCalls: unknown[] = [];
+      let snapshotPolicyRevision = 0;
+
+      const service = createHarnessService({
+        store,
+        localHostId: "host-fifo",
+        now: () => nowMs,
+        listDiscoveredProjects: async () => ({
+          projects: [{ prefix: "SYN", name: "Projeto Águia · プロジェクト · Проект", bbProjectId: "syn-1", repo: repoDir }],
+          warnings: [],
+        }),
+        capacityDeps: {
+          readSample: async () => healthySample("host-fifo", nowMs, {
+            // Partial telemetry: cgroup unsupported on non-linux host, overall degraded (not blocked)
+            quality: {
+              host: "ok", cpu: "ok", ram: "ok", volumes: "ok", pids: "unsupported",
+              bb: "ok", pools: "ok", cgroup: "unsupported", overall: "degraded",
+            },
+            pids: { current: null, max: null },
+          }),
+          executor: {
+            id: "exec-fifo-1",
+            hostId: "host-fifo",
+            executablePath: process.execPath,
+            scriptPath,
+            protocolVersion: 1,
+            allowedRoots: [repoDir],
+            allowedExecutorRoots: [execDir],
+          },
+          commandRunner: async (req) => {
+            const env = JSON.parse(req.stdin) as { command: string; payload: Record<string, unknown> };
+            if (env.command === "snapshot") {
+              return {
+                exitCode: 0,
+                stderr: "",
+                stdout: JSON.stringify({
+                  version: 1,
+                  ok: true,
+                  command: "snapshot",
+                  hostId: "host-fifo",
+                  data: {
+                    snapshot: {
+                      version: 1,
+                      hostId: "host-fifo",
+                      policyRevision: snapshotPolicyRevision,
+                      epoch: 1,
+                      observedAtMs: nowMs,
+                      candidates: [
+                        {
+                          project: "Projeto Águia · プロジェクト · Проект",
+                          task: "SYN-101",
+                          repo: repoDir,
+                          wave: 1,
+                          targetRef: "refs/heads/main",
+                          baseSha: "a".repeat(40),
+                          planRef: {
+                            id: "plan-syn-101",
+                            planHash: "b".repeat(64),
+                            baseSha: "a".repeat(40),
+                            approved: true,
+                            approvalSource: "owner",
+                            approvalId: "apr-syn-101",
+                            updatedAtMs: nowMs - 1000,
+                          },
+                        },
+                        {
+                          project: "Projeto Águia · プロジェクト · Проект",
+                          task: "SYN-102",
+                          repo: repoDir,
+                          wave: 1,
+                          targetRef: "refs/heads/main",
+                          baseSha: "a".repeat(40),
+                          planRef: {
+                            id: "plan-syn-102",
+                            planHash: "c".repeat(64),
+                            baseSha: "a".repeat(40),
+                            approved: true,
+                            approvalSource: "owner",
+                            approvalId: "apr-syn-102",
+                            updatedAtMs: nowMs - 1000,
+                          },
+                        },
+                      ],
+                      pendingReviews: [],
+                      unplannedTasks: [
+                        {
+                          project: "Projeto Águia · プロジェクト · Проект",
+                          task: "SYN-103",
+                          repo: repoDir,
+                          baseSha: "a".repeat(40),
+                        },
+                      ],
+                    },
+                  },
+                }),
+              };
+            }
+            if (env.command === "admit") {
+              const intent = env.payload.intent as { task: string };
+              admittedTasks.push(intent.task);
+              return {
+                exitCode: 0,
+                stderr: "",
+                stdout: JSON.stringify({
+                  version: 1,
+                  ok: true,
+                  command: "admit",
+                  hostId: "host-fifo",
+                  data: { status: "acked", runId: `run-${intent.task}` },
+                }),
+              };
+            }
+            if (env.command === "draft") {
+              draftCalls.push(env.payload);
+              return {
+                exitCode: 0,
+                stderr: "",
+                stdout: JSON.stringify({
+                  version: 1,
+                  ok: true,
+                  command: "draft",
+                  hostId: "host-fifo",
+                  data: { status: "created" },
+                }),
+              };
+            }
+            return { exitCode: 1, stdout: "", stderr: "unexpected" };
+          },
+        },
+      });
+
+      // 1. Default OFF/OFF: wake must NOT admit anything or draft plans
+      const started = await service.startCapacityRuntime({ wakeImmediately: true });
+      expect(started.started).toBe(true);
+      expect(admittedTasks).toEqual([]);
+      expect(draftCalls).toEqual([]);
+
+      // 2. Enable pumpEnabled=true, keep autoPlanEnabled=false (pilot without plans)
+      await service.capacity_update({
+        expectedRevision: 0,
+        patch: { pumpEnabled: true, autoPlanEnabled: false },
+      });
+      snapshotPolicyRevision = 1;
+      const tickRes = await service.wakeCapacityRuntime("manual", { immediate: true });
+      expect(tickRes.admitted).toHaveLength(2);
+      expect(admittedTasks).toEqual(["SYN-101", "SYN-102"]);
+      expect(draftCalls).toEqual([]);
+
+      // 3. Pause suspends pump and drafts even if autoPlanEnabled is true
+      await service.capacity_update({
+        expectedRevision: 1,
+        patch: { autoPlanEnabled: true },
+      });
+      await service.capacity_control({
+        expectedRevision: 2,
+        action: "pause",
+      });
+      snapshotPolicyRevision = 3;
+      const pausedTick = await service.wakeCapacityRuntime("manual", { immediate: true });
+      expect(pausedTick.admitted).toEqual([]);
+      expect(draftCalls).toEqual([]);
+
+      await service.disposeCapacityRuntime();
     } finally {
       await rm(dir, { recursive: true, force: true });
     }
