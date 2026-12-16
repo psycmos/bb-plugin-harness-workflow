@@ -1155,4 +1155,63 @@ describe("resolveSkillsV1 — positive authorization and composition for extraSk
       expect(u.error.code).toBe("skill_forbidden");
     }
   });
+
+  it("keeps resolveSkillsV1 strictly independent of preview: unitKey while buildPreviewSkillPolicy widens only for explicit preview (BBP-154)", async () => {
+    const { buildPreviewSkillPolicy } = await import("../src/engine/skill-policy");
+    const catalog = makeCatalog("project-alpha", "env-alpha-ref");
+    const strictPolicy: SkillPolicyV1 = {
+      ...DEFAULT_SKILL_POLICY_V1,
+      forbiddenSkills: ["designs"],
+    };
+
+    const previewKeyRequest = {
+      version: 1 as const,
+      bbProjectId: "project-alpha",
+      environmentId: "env-alpha-ref",
+      units: [
+        {
+          unitKey: "preview:worker",
+          role: "worker" as const,
+          kind: "code" as const,
+          tier: "T2" as const,
+          domain: "backend",
+          providerId: "codex",
+          isBug: false,
+          extraSkills: ["retro"],
+        },
+      ],
+    };
+
+    // Strict resolution ignores the "preview:" prefix and rejects unauthorized extraSkills
+    const strictRes = resolveSkillsV1(previewKeyRequest, strictPolicy, catalog);
+    const strictUnit = strictRes.units[0];
+    expect("error" in strictUnit).toBe(true);
+    if ("error" in strictUnit) {
+      expect(strictUnit.error.code).toBe("skill_forbidden");
+    }
+
+    // Explicit preview policy allows catalog skills for draft preview...
+    const previewPolicy = buildPreviewSkillPolicy(strictPolicy, catalog);
+    const previewRes = resolveSkillsV1(previewKeyRequest, previewPolicy, catalog);
+    const previewUnit = previewRes.units[0];
+    expect("skills" in previewUnit).toBe(true);
+    if ("skills" in previewUnit) {
+      expect(previewUnit.skills.map((s) => s.name)).toContain("retro");
+    }
+
+    // ...while still honoring forbiddenSkills
+    const forbiddenPreviewRes = resolveSkillsV1(
+      {
+        ...previewKeyRequest,
+        units: [{ ...previewKeyRequest.units[0], extraSkills: ["designs"] }],
+      },
+      previewPolicy,
+      catalog,
+    );
+    const forbiddenUnit = forbiddenPreviewRes.units[0];
+    expect("error" in forbiddenUnit).toBe(true);
+    if ("error" in forbiddenUnit) {
+      expect(forbiddenUnit.error.code).toBe("skill_forbidden");
+    }
+  });
 });

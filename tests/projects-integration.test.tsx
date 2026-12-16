@@ -169,8 +169,8 @@ function makeIntegrationHarness(options: {
       };
       return { profiles: structuredClone(profiles) };
     });
-    rpc.skills_resolve = vi.fn((input: SkillsRequestV1): SkillsResultV1 => {
-      calls.push({ method: "skills_resolve", input });
+    rpc.skills_preview = vi.fn((input: SkillsRequestV1): SkillsResultV1 => {
+      calls.push({ method: "skills_preview", input });
       return {
         version: 1,
         bbProjectId: input.bbProjectId,
@@ -205,6 +205,28 @@ function makeIntegrationHarness(options: {
                 sha256: "f".repeat(64),
                 reason: "extra" as const,
               })),
+          ],
+        })),
+      };
+    });
+    rpc.skills_resolve = vi.fn((input: SkillsRequestV1): SkillsResultV1 => {
+      calls.push({ method: "skills_resolve", input });
+      return {
+        version: 1,
+        bbProjectId: input.bbProjectId,
+        revision: profiles.revision,
+        devServer: null,
+        units: input.units.map((unit) => ({
+          unitKey: unit.unitKey,
+          skills: [
+            {
+              id: "global-agent-guardrails",
+              name: "global-agent-guardrails",
+              scope: "plugin",
+              path: "/internal/should-never-appear-in-ui/SKILL.md",
+              sha256: "a".repeat(64),
+              reason: "provider:guard",
+            },
           ],
         })),
       };
@@ -246,12 +268,13 @@ describe("PR-RPC UI integration (ProjectsTab + TeamTemplatesTab + fail-open)", (
       });
     });
 
-    // Trigger 4-role preview via skills_resolve RPC
+    // Trigger 4-role preview via explicit skills_preview RPC (BBP-154)
     fireEvent.click(within(section).getByRole("button", { name: en.skillEditors.preview }));
     await waitFor(() => {
-      expect(harness.rpc.skills_resolve).toHaveBeenCalled();
+      expect(harness.rpc.skills_preview).toHaveBeenCalled();
     });
-    const resolveArg = harness.rpc.skills_resolve.mock.calls[0]![0] as SkillsRequestV1;
+    expect(harness.rpc.skills_resolve).not.toHaveBeenCalled();
+    const resolveArg = harness.rpc.skills_preview.mock.calls[0]![0] as SkillsRequestV1;
     expect(resolveArg.units.map((u) => u.role)).toEqual(["worker", "reviewer", "integrator", "planner"]);
 
     // Resolved list renders without leaking internal filesystem paths
@@ -345,9 +368,9 @@ describe("PR-RPC UI integration (ProjectsTab + TeamTemplatesTab + fail-open)", (
     fireEvent.click(within(teamSection).getByRole("button", { name: en.skillEditors.preview }));
 
     await waitFor(() => {
-      expect(harness.rpc.skills_resolve).toHaveBeenCalledTimes(1);
+      expect(harness.rpc.skills_preview).toHaveBeenCalledTimes(1);
     });
-    const roleResolveArg = harness.rpc.skills_resolve.mock.calls[0]![0] as SkillsRequestV1;
+    const roleResolveArg = harness.rpc.skills_preview.mock.calls[0]![0] as SkillsRequestV1;
     const workerUnit = roleResolveArg.units.find((u) => u.role === "worker");
     const reviewerUnit = roleResolveArg.units.find((u) => u.role === "reviewer");
     expect(workerUnit?.extraSkills).toEqual(["tdd", "side-findings"]);
@@ -368,9 +391,10 @@ describe("PR-RPC UI integration (ProjectsTab + TeamTemplatesTab + fail-open)", (
     fireEvent.click(within(projectSection).getByRole("button", { name: en.skillEditors.preview }));
 
     await waitFor(() => {
-      expect(harness.rpc.skills_resolve).toHaveBeenCalledTimes(2);
+      expect(harness.rpc.skills_preview).toHaveBeenCalledTimes(2);
     });
-    const projectResolveArg = harness.rpc.skills_resolve.mock.calls[1]![0] as SkillsRequestV1;
+    expect(harness.rpc.skills_resolve).not.toHaveBeenCalled();
+    const projectResolveArg = harness.rpc.skills_preview.mock.calls[1]![0] as SkillsRequestV1;
     expect(projectResolveArg.bbProjectId).toBe("alpha-project");
     expect(projectResolveArg.environmentId).toBe("portable-package");
     expect(projectResolveArg.units[0]?.extraSkills).toEqual(["side-findings", "tdd"]);
@@ -379,9 +403,9 @@ describe("PR-RPC UI integration (ProjectsTab + TeamTemplatesTab + fail-open)", (
     expect(harness.rpc.profiles_update).not.toHaveBeenCalled();
   });
 
-  it("exposes previewProject RPC failures in projectSkills.error and forwards explicit environmentId (BBP-145)", async () => {
+  it("exposes previewProject RPC failures in projectSkills.error and forwards explicit environmentId (BBP-145/BBP-154)", async () => {
     const harness = makeIntegrationHarness();
-    harness.rpc.skills_resolve = vi.fn(() => Promise.reject(new Error("Catalog unavailable for preview")));
+    harness.rpc.skills_preview = vi.fn(() => Promise.reject(new Error("Catalog unavailable for preview")));
 
     let latestProjectSkills: ReturnType<typeof useSkillProfiles>["projectSkills"];
     function Probe() {
@@ -418,13 +442,32 @@ describe("PR-RPC UI integration (ProjectsTab + TeamTemplatesTab + fail-open)", (
       expect(view.getByTestId("probe-error").textContent).toContain("Catalog unavailable for preview");
     });
 
-    expect(harness.rpc.skills_resolve).toHaveBeenCalledWith(
+    expect(harness.rpc.skills_preview).toHaveBeenCalledWith(
       expect.objectContaining({
         bbProjectId: "proj_demo",
         environmentId: "env_custom_1",
         units: [expect.objectContaining({ extraSkills: ["tdd"] })],
       }),
     );
+    expect(harness.rpc.skills_resolve).not.toHaveBeenCalled();
+  });
+
+  it("renders projectSkills.error inside ProjectsTab project-skills-section when preview or save fails (BBP-153)", async () => {
+    const harness = makeIntegrationHarness();
+    harness.rpc.skills_preview = vi.fn(() => Promise.reject(new Error("Project preview catalog offline")));
+    const view = await mountIntegration(harness.rpc);
+
+    fireEvent.click(view.getByTestId("tab-button-projects"));
+    const projectSection = await view.findByTestId("project-skills-section");
+    await waitFor(() => {
+      expect(within(projectSection).queryByText(en.skillEditors.unavailable)).toBeNull();
+    });
+
+    fireEvent.click(within(projectSection).getByRole("button", { name: en.skillEditors.preview }));
+
+    await waitFor(() => {
+      expect(within(projectSection).getByRole("alert").textContent).toContain("Project preview catalog offline");
+    });
   });
 
   it("resolves real project portable preview end-to-end via createHarnessService without calling bb environment show (BBP-145)", async () => {
@@ -452,7 +495,7 @@ describe("PR-RPC UI integration (ProjectsTab + TeamTemplatesTab + fail-open)", (
       },
     });
 
-    const resolved = await service.skills_resolve({
+    const resolved = await service.skills_preview({
       version: 1,
       bbProjectId: "proj_demo",
       environmentId: "portable-package",
@@ -568,8 +611,8 @@ describe("PR-RPC UI integration (ProjectsTab + TeamTemplatesTab + fail-open)", (
         },
       });
 
-      // Preview unit on real environment accepts draft extra skill present in the loaded catalog
-      const previewResult = await service.skills_resolve({
+      // Explicit skills_preview RPC accepts draft extra skill present in the loaded catalog
+      const previewResult = await service.skills_preview({
         version: 1,
         bbProjectId: "proj_demo",
         environmentId: "env_demo",
@@ -598,7 +641,32 @@ describe("PR-RPC UI integration (ProjectsTab + TeamTemplatesTab + fail-open)", (
         expect(names).toContain("cross-review");
       }
 
-      // Normal (non-preview) unit on the same real environment keeps strict default-deny extraSkills policy
+      // skills_resolve stays strict regardless of unitKey prefix ("preview:..." must NEVER widen policy)
+      const strictPreviewKeyResult = await service.skills_resolve({
+        version: 1,
+        bbProjectId: "proj_demo",
+        environmentId: "env_demo",
+        units: [
+          {
+            unitKey: "preview:proj_demo",
+            role: "worker",
+            kind: "code",
+            tier: "T2",
+            domain: "general",
+            providerId: "generic",
+            isBug: false,
+            extraSkills: ["cross-review"],
+          },
+        ],
+      });
+
+      const strictPreviewKeyUnit = strictPreviewKeyResult.units[0];
+      expect(strictPreviewKeyUnit && "error" in strictPreviewKeyUnit).toBe(true);
+      if (strictPreviewKeyUnit && "error" in strictPreviewKeyUnit) {
+        expect(strictPreviewKeyUnit.error.code).toBe("skill_forbidden");
+      }
+
+      // Normal (non-preview) unit on the same real environment also keeps strict default-deny extraSkills policy
       const normalResult = await service.skills_resolve({
         version: 1,
         bbProjectId: "proj_demo",
