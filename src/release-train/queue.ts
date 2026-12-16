@@ -1,8 +1,9 @@
 import { spawn, type ChildProcess } from "node:child_process";
 import { createHash, randomBytes } from "node:crypto";
-import { existsSync, mkdirSync, readFileSync, renameSync, unlinkSync, writeFileSync } from "node:fs";
-import { dirname, join, resolve } from "node:path";
+import { existsSync, lstatSync, mkdirSync, readFileSync, realpathSync, renameSync, unlinkSync, writeFileSync } from "node:fs";
+import { dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
 import {
+  checkUntrustedLotsWithoutVerify,
   executeTrainDelivery,
   type ExecutorDeps,
   type PullRequestDeliveryRef,
@@ -20,11 +21,14 @@ import {
   type TrainLotInput,
   type VerifyLotAttestationResult,
 } from "./git-ops";
+import type { PrLotSourceMetadata } from "./pr-source";
 import {
   createDefaultRepoConfig,
+  parseRepoReleaseTrainFile,
   resolveEffectiveRepoConfig,
   type ReleaseTrainMode,
   type ReleaseTrainRepoConfig,
+  type ReleaseTrainRepoFileConfig,
   type ReleaseTrainStore,
 } from "./schema";
 import {
@@ -115,6 +119,7 @@ export interface QueuedLot extends TrainLotInput {
   urgent?: boolean;
   mergeTreeOk?: boolean | null;
   attestation: VerifyLotAttestationResult;
+  source?: PrLotSourceMetadata;
 }
 
 export interface PendingTrainProposal {
@@ -209,6 +214,13 @@ export interface ReleaseTrainEngineOptions {
   attentionSink?: ReleaseTrainAttentionSink;
   timerScheduler?: ReleaseTrainTimerScheduler;
   leaseMs?: number;
+  onLotsEvictedByBisect?: (event: {
+    projectId: string;
+    repo: string;
+    trainId: string;
+    evictedLots: readonly QueuedLot[];
+    reason: string;
+  }) => Promise<void> | void;
 }
 
 export interface IngestLotInput {
@@ -228,6 +240,8 @@ export interface IngestLotInput {
     securityActive: readonly string[];
     pesado?: AttestedLotInput["pesado"];
     attestation?: AttestedLotInput["attestation"];
+    trusted?: boolean;
+    source?: PrLotSourceMetadata;
   };
   trustAnchor?: AttestationTrustAnchor;
 }
@@ -294,6 +308,7 @@ export interface ReleaseTrainStatusLot {
   risk: RiskClass;
   ageMinutes: number;
   mergeTreeOk: boolean | null;
+  source?: PrLotSourceMetadata;
 }
 
 export interface ReleaseTrainStatusGuard {
@@ -377,6 +392,93 @@ function readJsonIfExists<T>(filePath: string): T | null {
   } catch {
     return null;
   }
+}
+
+const NOTICE_PATH_TRAVERSAL_RE = /(?:^|[\\/])\.\.(?:$|[\\/])/;
+const NOTICE_CONTROL_CHAR_RE = /[\x00-\x1f\x7f]/;
+
+/**
+ * Loads `<repo>/.bb/release-train.json`.
+ * Returns `null` if the file does not exist (optional).
+ * Throws fail-closed if the file is malformed, violates schema, or escapes the repo via symlink.
+ */
+export function loadRepoReleaseTrainFile(repo: string): ReleaseTrainRepoFileConfig | null {
+  if (!repo || !repo.trim()) return null;
+  const filePath = join(repo, ".bb", "release-train.json");
+  if (!existsSync(filePath)) return null;
+  const realRepo = realpathSync(repo);
+  const realFile = realpathSync(filePath);
+  const rel = relative(realRepo, realFile);
+  if (!rel || rel === ".." || rel.startsWith(`..${sep}`) || isAbsolute(rel)) {
+    throw new Error("Refusing to load .bb/release-train.json outside repository root");
+  }
+  const raw = readFileSync(realFile, "utf8");
+  return parseRepoReleaseTrainFile(raw);
+}
+
+/**
+ * Atomically writes a post-merge notice file `<timestamp>-train-<trainId>.md`
+ * into an explicitly configured `postMergeNoticeDir`.
+ * Rejects path traversal, control characters, and symlinked target directories.
+ */
+export function writePostMergeNotice(params: {
+  noticeDir: string;
+  trainId: string;
+  projectId: string;
+  repo: string;
+  targetBranch: string;
+  compositeSha: string | null;
+  deliveredLots: readonly QueuedLot[];
+  deliveredAtMs: number;
+}): string {
+  const rawDir = params.noticeDir.trim();
+  if (!rawDir || NOTICE_PATH_TRAVERSAL_RE.test(rawDir) || NOTICE_CONTROL_CHAR_RE.test(rawDir)) {
+    throw new Error("Invalid postMergeNoticeDir: path traversal and control characters are forbidden");
+  }
+  const resolvedDir = resolve(rawDir);
+  if (existsSync(resolvedDir)) {
+    const stat = lstatSync(resolvedDir);
+    if (stat.isSymbolicLink() || !stat.isDirectory()) {
+      throw new Error("Refusing to write post-merge notice into symlink or non-directory postMergeNoticeDir");
+    }
+  } else {
+    // Ensure no existing ancestor prefix is a symlinked leaf being traversed maliciously
+    const parent = dirname(resolvedDir);
+    if (existsSync(parent) && lstatSync(parent).isSymbolicLink()) {
+      throw new Error("Refusing to create postMergeNoticeDir under a symbolic link");
+    }
+    mkdirSync(resolvedDir, { recursive: true });
+  }
+
+  const ts = new Date(params.deliveredAtMs)
+    .toISOString()
+    .replace(/[-:]/g, "")
+    .replace(/\.\d+Z$/, "Z");
+  const safeTrainId = params.trainId.replace(/[^A-Za-z0-9._-]/g, "_");
+  const fileName = `${ts}-train-${safeTrainId}.md`;
+  const targetPath = join(resolvedDir, fileName);
+  const tmpPath = join(resolvedDir, `.${fileName}.tmp.${process.pid}.${randomBytes(6).toString("hex")}`);
+
+  const lotLines = params.deliveredLots.map((lot) => {
+    const prRef = lot.source?.kind === "github-pr" ? ` (${lot.source.prUrl})` : "";
+    return `- ${lot.taskKey} (\`${lot.id}\`, head \`${lot.headSha.slice(0, 12)}\`)${prRef}`;
+  });
+  const body = [
+    `# Release train delivered: ${params.trainId}`,
+    "",
+    `- Project: \`${params.projectId}\``,
+    `- Branch: \`${params.targetBranch}\``,
+    `- Composite SHA: \`${params.compositeSha ?? "n/a"}\``,
+    `- Delivered at: ${new Date(params.deliveredAtMs).toISOString()}`,
+    "",
+    "## Delivered lots",
+    ...lotLines,
+    "",
+  ].join("\n");
+
+  writeFileSync(tmpPath, body, "utf8");
+  renameSync(tmpPath, targetPath);
+  return targetPath;
 }
 
 /**
@@ -725,10 +827,13 @@ export function createReleaseTrainEngine(options: ReleaseTrainEngineOptions) {
   async function resolveProjectConfig(
     projectId: string,
     repoFileConfig?: unknown,
+    repo?: string,
   ): Promise<{ config: ReleaseTrainRepoConfig; refusedOverrides: string[] }> {
     const store = await options.getConfig();
     const ownerCfg = store.projects[projectId] ?? createDefaultRepoConfig();
-    return resolveEffectiveRepoConfig(ownerCfg, repoFileConfig);
+    const effectiveRepoFile =
+      repoFileConfig !== undefined ? repoFileConfig : (repo ? loadRepoReleaseTrainFile(repo) : null);
+    return resolveEffectiveRepoConfig(ownerCfg, effectiveRepoFile);
   }
 
   function resolveRepoEntry(projectId: string, repo?: string, targetBranch?: string): {
@@ -753,6 +858,8 @@ export function createReleaseTrainEngine(options: ReleaseTrainEngineOptions) {
     if (explicitBaseSha && /^[0-9a-f]{40}$/i.test(explicitBaseSha)) {
       return explicitBaseSha.toLowerCase();
     }
+    // Best-effort fetch of remote targetBranch before resolving baseSha (C2-11).
+    gitRunner(repo, ["fetch", "--no-tags", remote, targetBranch]);
     for (const ref of [`refs/remotes/${remote}/${targetBranch}`, `refs/heads/${targetBranch}`, "HEAD"]) {
       const res = gitRunner(repo, ["rev-parse", "--verify", "--quiet", ref]);
       const sha = res.stdout.trim();
@@ -916,7 +1023,8 @@ export function createReleaseTrainEngine(options: ReleaseTrainEngineOptions) {
           pendingCount: state.pendingLots.length,
         };
       }
-      if (state.seenDigests.includes(input.lot.manifestDigest)) {
+      const existingByIdIndex = state.pendingLots.findIndex((lot) => lot.id === input.lot.id);
+      if (existingByIdIndex === -1 && state.seenDigests.includes(input.lot.manifestDigest)) {
         const stub: QueuedLot = {
           id: input.lot.id,
           taskKey: input.lot.taskKey,
@@ -932,6 +1040,7 @@ export function createReleaseTrainEngine(options: ReleaseTrainEngineOptions) {
           urgent: input.lot.urgent,
           mergeTreeOk: null,
           attestation: { trusted: false, canSkipIntermediateSuite: false, reasons: ["already-ingested"] },
+          ...(input.lot.source ? { source: input.lot.source } : {}),
         };
         return {
           ingested: false,
@@ -941,7 +1050,7 @@ export function createReleaseTrainEngine(options: ReleaseTrainEngineOptions) {
         };
       }
 
-      const attestation = verifyLotAttestationChain({
+      const rawAttestation = verifyLotAttestationChain({
         lot: {
           id: input.lot.id,
           taskKey: input.lot.taskKey,
@@ -954,13 +1063,26 @@ export function createReleaseTrainEngine(options: ReleaseTrainEngineOptions) {
           pesado: input.lot.pesado,
           attestation: input.lot.attestation,
         },
-        existingLots: state.pendingLots.map((existing) => ({
-          id: existing.id,
-          taskKey: existing.taskKey,
-          ownedPaths: existing.ownedPaths,
-        })),
+        existingLots: state.pendingLots
+          .filter((existing) => existing.id !== input.lot.id)
+          .map((existing) => ({
+            id: existing.id,
+            taskKey: existing.taskKey,
+            ownedPaths: existing.ownedPaths,
+          })),
         trustAnchor: input.trustAnchor,
       });
+
+      const forceUntrusted = input.lot.trusted === false || input.lot.source?.kind === "github-pr";
+      const attestation: VerifyLotAttestationResult = forceUntrusted
+        ? {
+            trusted: false,
+            canSkipIntermediateSuite: false,
+            reasons: rawAttestation.reasons.includes("untrusted-source")
+              ? rawAttestation.reasons
+              : [...rawAttestation.reasons, "untrusted-source"],
+          }
+        : rawAttestation;
 
       const queuedLot: QueuedLot = {
         id: input.lot.id,
@@ -977,9 +1099,18 @@ export function createReleaseTrainEngine(options: ReleaseTrainEngineOptions) {
         urgent: input.lot.urgent,
         mergeTreeOk: null,
         attestation,
+        ...(input.lot.source ? { source: input.lot.source } : {}),
       };
 
-      state.pendingLots.push(queuedLot);
+      if (existingByIdIndex >= 0) {
+        // Exact-SHA replacement (C2-8): replace stale pending lot for the same PR/id in place.
+        state.pendingLots[existingByIdIndex] = queuedLot;
+        if (state.pendingProposal?.lotIds.includes(input.lot.id)) {
+          state.pendingProposal = null;
+        }
+      } else {
+        state.pendingLots.push(queuedLot);
+      }
       state.seenDigests.push(input.lot.manifestDigest);
       if (state.seenDigests.length > 500) {
         state.seenDigests = state.seenDigests.slice(-500);
@@ -1002,6 +1133,7 @@ export function createReleaseTrainEngine(options: ReleaseTrainEngineOptions) {
     const { config, refusedOverrides } = await resolveProjectConfig(
       input.projectId,
       input.repoFileConfig,
+      input.repo,
     );
     const targetBranch = config.targetBranch;
     const repoKey = computeRepoTargetHash(input.repo, targetBranch);
@@ -1156,13 +1288,37 @@ export function createReleaseTrainEngine(options: ReleaseTrainEngineOptions) {
       }
 
       // config.mode === "auto"
+      const preflightBaseSha = resolveBaseSha(input.repo, targetBranch, config.remote, input.baseSha);
+      const untrustedGuard = checkUntrustedLotsWithoutVerify({
+        repo: input.repo,
+        baseSha: preflightBaseSha,
+        lots: batchLots,
+        config,
+        gitRunner,
+      });
+      if (untrustedGuard.blocked) {
+        lock.assertHeld();
+        await options.timerScheduler?.cancelOneShot(repoKey);
+        state.nextWakeAtMs = null;
+        state.runtimeState = "guard-blocked";
+        saveState(state, lock);
+        return {
+          action: "noop",
+          reason: untrustedGuard.reason ?? "untrusted-lot-without-verify-command",
+          decision,
+          trainId,
+          nextWakeAtMs: null,
+          refusedOverrides,
+        };
+      }
+
       lock.assertHeld();
       await options.timerScheduler?.cancelOneShot(repoKey);
       state.nextWakeAtMs = null;
       state.runtimeState = "verifying";
       saveState(state, lock);
 
-      const baseSha = resolveBaseSha(input.repo, targetBranch, config.remote, input.baseSha);
+      const baseSha = preflightBaseSha;
       const manifestPath = join(repoDir(input.repo, targetBranch), "manifests", `${trainId}.json`);
       lock.assertHeld();
       const delivery = await executeTrainDelivery({
@@ -1178,8 +1334,37 @@ export function createReleaseTrainEngine(options: ReleaseTrainEngineOptions) {
       });
 
       lock.assertHeld();
-      applyDeliveryOutcome(state, batchLots, config, delivery, nowMs());
+      const completedAtMs = nowMs();
+      applyDeliveryOutcome(state, batchLots, config, delivery, completedAtMs);
       saveState(state, lock);
+
+      if (delivery.status === "delivered" && config.prSource.postMergeNoticeDir) {
+        const includedSet = new Set(delivery.includedLotIds);
+        const deliveredLots = batchLots.filter((lot) => includedSet.has(lot.id));
+        writePostMergeNotice({
+          noticeDir: config.prSource.postMergeNoticeDir,
+          trainId,
+          projectId: input.projectId,
+          repo: input.repo,
+          targetBranch,
+          compositeSha: delivery.compositeSha,
+          deliveredLots,
+          deliveredAtMs: completedAtMs,
+        });
+      }
+      if (delivery.evictedLotIds.length > 0 && options.onLotsEvictedByBisect) {
+        const evictedSet = new Set(delivery.evictedLotIds);
+        const evictedLots = batchLots.filter((lot) => evictedSet.has(lot.id));
+        if (evictedLots.length > 0) {
+          await options.onLotsEvictedByBisect({
+            projectId: input.projectId,
+            repo: input.repo,
+            trainId,
+            evictedLots,
+            reason: "bisect-culprit",
+          });
+        }
+      }
 
       return {
         action: "executed",
@@ -1341,8 +1526,22 @@ export function createReleaseTrainEngine(options: ReleaseTrainEngineOptions) {
 
     const pendingIdSet = new Set(pending.lotIds);
     const deliveredLots = state.pendingLots.filter((lot) => pendingIdSet.has(lot.id));
-    recordConfirmedDelivery(state, deliveredLots, pending.strategy, localSync, nowMs());
+    const confirmedAtMs = nowMs();
+    recordConfirmedDelivery(state, deliveredLots, pending.strategy, localSync, confirmedAtMs);
     saveState(state, lock);
+
+    if (config.prSource.postMergeNoticeDir) {
+      writePostMergeNotice({
+        noticeDir: config.prSource.postMergeNoticeDir,
+        trainId: pending.trainId,
+        projectId: state.projectId,
+        repo: state.repo,
+        targetBranch: state.targetBranch,
+        compositeSha: pending.compositeSha,
+        deliveredLots,
+        deliveredAtMs: confirmedAtMs,
+      });
+    }
 
     return {
       confirmed: true,
@@ -1383,18 +1582,19 @@ export function createReleaseTrainEngine(options: ReleaseTrainEngineOptions) {
   }
 
   async function flushNow(input: FlushNowInput): Promise<TrainDeliveryResult> {
-    const { config } = await resolveProjectConfig(input.projectId, input.repoFileConfig);
-    const entry = resolveRepoEntry(input.projectId, input.repo, config.targetBranch);
-    const repoKey = computeRepoTargetHash(entry.repo, entry.targetBranch);
+    const entry = resolveRepoEntry(input.projectId, input.repo);
+    const { config } = await resolveProjectConfig(input.projectId, input.repoFileConfig, entry.repo);
+    const targetBranch = config.targetBranch;
+    const repoKey = computeRepoTargetHash(entry.repo, targetBranch);
 
-    return withRepoLock(entry.repo, entry.targetBranch, async (lock) => {
+    return withRepoLock(entry.repo, targetBranch, async (lock) => {
       lock.assertHeld();
       await options.timerScheduler?.cancelOneShot(repoKey);
       const state = loadOrInitState(
         input.projectId,
         entry.projectName,
         entry.repo,
-        entry.targetBranch,
+        targetBranch,
       );
 
       let batchLots = [...state.pendingLots];
@@ -1426,9 +1626,38 @@ export function createReleaseTrainEngine(options: ReleaseTrainEngineOptions) {
         };
       }
 
-      const trainId = computeDeterministicTrainId(entry.repo, entry.targetBranch, batchLots);
-      const baseSha = resolveBaseSha(entry.repo, entry.targetBranch, config.remote, input.baseSha);
-      const manifestPath = join(repoDir(entry.repo, entry.targetBranch), "manifests", `${trainId}.json`);
+      const trainId = computeDeterministicTrainId(entry.repo, targetBranch, batchLots);
+      const baseSha = resolveBaseSha(entry.repo, targetBranch, config.remote, input.baseSha);
+      const untrustedGuard = checkUntrustedLotsWithoutVerify({
+        repo: entry.repo,
+        baseSha,
+        lots: batchLots,
+        config,
+        gitRunner,
+      });
+      if (untrustedGuard.blocked) {
+        state.runtimeState = "guard-blocked";
+        saveState(state, lock);
+        return {
+          status: "failed",
+          executorKind: config.deliveryExecutor.kind,
+          trainId,
+          includedLotIds: [],
+          evictedLotIds: [],
+          deferredLotIds: [],
+          mainConflictLotIds: [],
+          compositeSha: null,
+          compositeTree: null,
+          trainRef: null,
+          localSync: null,
+          verifyAttempts: 0,
+          bisectionSteps: 0,
+          durationMs: 0,
+          error: untrustedGuard.reason ?? "untrusted-lot-without-verify-command",
+        };
+      }
+
+      const manifestPath = join(repoDir(entry.repo, targetBranch), "manifests", `${trainId}.json`);
       lock.assertHeld();
       const delivery = await executeTrainDelivery({
         projectId: input.projectId,
@@ -1443,8 +1672,38 @@ export function createReleaseTrainEngine(options: ReleaseTrainEngineOptions) {
       });
 
       lock.assertHeld();
-      applyDeliveryOutcome(state, batchLots, config, delivery, nowMs());
+      const completedAtMs = nowMs();
+      applyDeliveryOutcome(state, batchLots, config, delivery, completedAtMs);
       saveState(state, lock);
+
+      if (delivery.status === "delivered" && config.prSource.postMergeNoticeDir) {
+        const includedSet = new Set(delivery.includedLotIds);
+        const deliveredLots = batchLots.filter((lot) => includedSet.has(lot.id));
+        writePostMergeNotice({
+          noticeDir: config.prSource.postMergeNoticeDir,
+          trainId,
+          projectId: input.projectId,
+          repo: entry.repo,
+          targetBranch,
+          compositeSha: delivery.compositeSha,
+          deliveredLots,
+          deliveredAtMs: completedAtMs,
+        });
+      }
+      if (delivery.evictedLotIds.length > 0 && options.onLotsEvictedByBisect) {
+        const evictedSet = new Set(delivery.evictedLotIds);
+        const evictedLots = batchLots.filter((lot) => evictedSet.has(lot.id));
+        if (evictedLots.length > 0) {
+          await options.onLotsEvictedByBisect({
+            projectId: input.projectId,
+            repo: entry.repo,
+            trainId,
+            evictedLots,
+            reason: "bisect-culprit",
+          });
+        }
+      }
+
       return delivery;
     });
   }
@@ -1472,6 +1731,42 @@ export function createReleaseTrainEngine(options: ReleaseTrainEngineOptions) {
       state.paused = false;
       state.runtimeState = state.pendingLots.length > 0 ? "collecting" : "idle";
       saveState(state, lock);
+    });
+  }
+
+  async function evictStalePrLots(
+    projectId: string,
+    staleIds: readonly string[],
+    repo?: string,
+  ): Promise<{ evictedIds: string[]; remainingCount: number }> {
+    if (staleIds.length === 0) {
+      const status = await getStatus(projectId);
+      return { evictedIds: [], remainingCount: status.trains[0]?.collected ?? 0 };
+    }
+    const { config } = await resolveProjectConfig(projectId);
+    const entry = resolveRepoEntry(projectId, repo, config.targetBranch);
+    const staleSet = new Set(staleIds);
+    return withRepoLock(entry.repo, entry.targetBranch, (lock) => {
+      const state = loadOrInitState(projectId, entry.projectName, entry.repo, entry.targetBranch);
+      const evictedIds: string[] = [];
+      state.pendingLots = state.pendingLots.filter((lot) => {
+        if (staleSet.has(lot.id)) {
+          evictedIds.push(lot.id);
+          return false;
+        }
+        return true;
+      });
+      if (state.pendingProposal && state.pendingProposal.lotIds.some((id) => staleSet.has(id))) {
+        state.pendingProposal = null;
+      }
+      if (state.pendingLots.length === 0 && !state.paused) {
+        state.runtimeState = "idle";
+        state.nextWakeAtMs = null;
+      }
+      if (evictedIds.length > 0) {
+        saveState(state, lock);
+      }
+      return { evictedIds, remainingCount: state.pendingLots.length };
     });
   }
 
@@ -1590,6 +1885,7 @@ export function createReleaseTrainEngine(options: ReleaseTrainEngineOptions) {
           risk: primaryRiskClass(lot, cfg),
           ageMinutes: Math.max(0, Math.floor((now - lot.sealedAtMs) / 60_000)),
           mergeTreeOk: lot.mergeTreeOk ?? null,
+          ...(lot.source ? { source: lot.source } : {}),
         })),
         metrics: state.metrics,
         nextWakeAtMs: state.nextWakeAtMs,
@@ -1630,6 +1926,7 @@ export function createReleaseTrainEngine(options: ReleaseTrainEngineOptions) {
     confirmPendingDelivery,
     pauseRepo,
     resumeRepo,
+    evictStalePrLots,
     excludeLot,
     promoteLot,
     getStatus,

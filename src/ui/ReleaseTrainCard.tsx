@@ -5,6 +5,14 @@ export type TrainMode = "off" | "propose" | "auto";
 export type TrainState = "idle" | "collecting" | "verifying" | "bisecting" | "paused" | "guard-blocked";
 export type LotRisk = "tests-only" | "code-only" | "migration" | "t3-critical" | "urgent";
 
+export interface TrainLotSource {
+  kind: "github-pr";
+  prNumber: number;
+  prUrl: string;
+  prAuthor: string | null;
+  headRefName: string;
+}
+
 export interface TrainLot {
   id: string;
   taskKey: string;
@@ -12,6 +20,7 @@ export interface TrainLot {
   risk: LotRisk;
   ageMinutes: number;
   mergeTreeOk: boolean | null;
+  source?: TrainLotSource;
 }
 export interface TrainGuard {
   id: string;
@@ -47,6 +56,7 @@ export interface ReleaseTrainCardLabels {
   mergeOk: string;
   mergeFail: string;
   minutes: (n: number) => string;
+  prSourceBadge?: (prNumber: number) => string;
 }
 
 export const DEFAULT_RELEASE_TRAIN_CARD_LABELS: ReleaseTrainCardLabels = {
@@ -78,6 +88,7 @@ export const DEFAULT_RELEASE_TRAIN_CARD_LABELS: ReleaseTrainCardLabels = {
   mergeOk: "merge-tree ok",
   mergeFail: "merge-tree conflict",
   minutes: (n) => `${n} min`,
+  prSourceBadge: (n) => `PR #${n}`,
 };
 
 const riskTone: Record<LotRisk, Severity> = {
@@ -161,6 +172,11 @@ export function ReleaseTrainCard({
                     {train.lots.map((lot) => (
                       <li key={lot.id} className="flex min-w-0 flex-wrap items-center gap-2 text-xs">
                         <span className="font-medium">{lot.taskKey}</span>
+                        {lot.source?.kind === "github-pr" ? (
+                          <Badge tone="info">
+                            {labels.prSourceBadge ? labels.prSourceBadge(lot.source.prNumber) : `PR #${lot.source.prNumber}`}
+                          </Badge>
+                        ) : null}
                         <code className="text-muted-foreground">{lot.headSha.slice(0, 7)}</code>
                         <Badge tone={riskTone[lot.risk]}>{labels.risk[lot.risk]}</Badge>
                         <span className="text-muted-foreground">{labels.minutes(lot.ageMinutes)}</span>

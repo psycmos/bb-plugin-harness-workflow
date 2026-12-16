@@ -79,22 +79,32 @@ import {
 } from "./src/server/project-profiles";
 import {
   BlackoutWindowSchema,
+  buildOpenPrsGraphQlQuery,
+  collectPrLots,
   CommandSpecSchema,
   composeTrainInObjectStore,
+  computeAdaptiveScanDelayMs,
   computeRepoTargetHash,
   createDefaultRepoConfig,
   createReleaseTrainEngine,
   defaultGitRunner,
   DeliveryExecutorSchema,
   IntegrationStrategySchema,
+  loadRepoReleaseTrainFile,
   LotRiskClassSchema,
   planNextBisectionStep,
   PreMergeGuardSchema,
+  RATE_LIMIT_BACKOFF_MS,
   ReleaseTrainModeSchema,
   ReleaseTrainRepoConfigSchema,
+  resolveEffectiveRepoConfig,
   type BisectLot,
   type DeliveryExecutor,
   type ExecutorDeps,
+  type FetchOpenPrsResult,
+  type OpenPullRequest,
+  type PrChangedFile,
+  type QueuedLot,
   type ReleaseTrainRepoConfig,
   type ReleaseTrainStatusEntry,
   type ReleaseTrainTimerScheduler,
@@ -140,6 +150,13 @@ const MAX_ACTIVE_GRAPH_RUNS = 6;
 const MAX_OVERVIEW_RELEASE_TRAINS_BYTES = 4096;
 const MAX_RELEASE_TRAIN_MANIFEST_BYTES = 512 * 1024;
 const trainStateSchema = z.enum(["idle", "collecting", "verifying", "bisecting", "paused", "guard-blocked"]);
+const trainLotSourceSchema = z.object({
+  kind: z.literal("github-pr"),
+  prNumber: z.number().int().positive(),
+  prUrl: z.string(),
+  prAuthor: z.string().nullable(),
+  headRefName: z.string(),
+});
 const trainLotSchema = z.object({
   id: z.string(),
   taskKey: z.string(),
@@ -147,6 +164,7 @@ const trainLotSchema = z.object({
   risk: LotRiskClassSchema,
   ageMinutes: z.number(),
   mergeTreeOk: z.boolean().nullable(),
+  source: trainLotSourceSchema.optional(),
 });
 const trainGuardSchema = z.object({
   id: z.string(),
@@ -209,6 +227,10 @@ const trainProjectConfigSchema = z.strictObject({
   blackouts: z.string(),
   guards: z.string(),
   verifyCommand: z.string(),
+  prSourceEnabled: z.boolean().optional(),
+  prSourceLabel: z.string().optional(),
+  prSourceRequiredStatus: z.string().optional(),
+  prSourcePostMergeNoticeDir: z.string().optional(),
 });
 type TrainProjectConfigShape = z.infer<typeof trainProjectConfigSchema>;
 const trainSettingsProjectSchema = z.object({
@@ -1204,8 +1226,13 @@ export function createBbRuntimeProbe(bb: BbPluginApi): BbRuntimeProbe {
 }
 
 function resolvePluginDir() {
-  const entryDir = new URL(".", import.meta.url);
-  return fileURLToPath(entryDir.pathname.endsWith("/dist/") ? new URL("..", entryDir) : entryDir);
+  try {
+    const entryDir = new URL(".", import.meta.url);
+    if (entryDir.protocol !== "file:") return process.cwd();
+    return fileURLToPath(entryDir.pathname.endsWith("/dist/") ? new URL("..", entryDir) : entryDir);
+  } catch {
+    return process.cwd();
+  }
 }
 
 const liveContextSchema = z.object({
@@ -2595,6 +2622,177 @@ export function normalizeInteractionEvent(payload: unknown): InteractionLifecycl
   return { threadId, interactionId, status, question: joinQuestion(question.questions) };
 }
 
+export const PR_SCAN_TIMEOUT_MS = 20_000;
+
+const PR_RATE_LIMIT_RE = /(?:rate limit|secondary rate limit|too many requests|HTTP\s*(?:403|429))/i;
+
+export interface PrSourceRuntimeDeps {
+  fetchOpenPrs?: (params: {
+    repo: string;
+    targetBranch: string;
+    label: string;
+    signal?: AbortSignal;
+  }) => Promise<FetchOpenPrsResult> | FetchOpenPrsResult;
+  getPrChangedFiles?: (params: {
+    repo: string;
+    prNumber: number;
+    headSha: string;
+    signal?: AbortSignal;
+  }) => Promise<readonly PrChangedFile[]> | readonly PrChangedFile[];
+  removePrLabel?: (params: {
+    repo: string;
+    prNumber: number;
+    label: string;
+    signal?: AbortSignal;
+  }) => Promise<void> | void;
+  commentOnPr?: (params: {
+    repo: string;
+    prNumber: number;
+    body: string;
+    signal?: AbortSignal;
+  }) => Promise<void> | void;
+  getLocalTargetOid?: (repo: string, remote: string, targetBranch: string) => string | null;
+  scanTimeoutMs?: number;
+}
+
+export interface PrSourceScanProjectOutcome {
+  projectId: string;
+  repo: string;
+  scannedPrCount: number;
+  ingestedCount: number;
+  evictedCount: number;
+  staleEvictedCount: number;
+  shortCircuited: boolean;
+  rateLimited: boolean;
+  timedOut: boolean;
+  aborted: boolean;
+  nextDelayMs: number;
+  error?: string;
+}
+
+function runGhCommand(args: readonly string[], cwd: string, timeoutMs: number, signal?: AbortSignal): Promise<string> {
+  return new Promise((resolveOut, reject) => {
+    if (signal?.aborted) {
+      reject(Object.assign(new Error("AbortError: PR source command aborted"), { name: "AbortError" }));
+      return;
+    }
+    const child = execFile(
+      "gh",
+      [...args],
+      { cwd, timeout: timeoutMs, maxBuffer: 16 * 1024 * 1024, signal },
+      (error, stdout, stderr) => {
+        if (error) {
+          const msg = stderr?.trim() || error.message || "gh command failed";
+          reject(Object.assign(new Error(msg), { name: error.name, code: (error as NodeJS.ErrnoException).code }));
+        } else {
+          resolveOut(stdout);
+        }
+      },
+    );
+    void child;
+  });
+}
+
+function parseGitHubOwnerRepo(remoteUrl: string): { owner: string; name: string } | null {
+  const ssh = remoteUrl.match(/[:/]([^/:]+)\/([^/]+?)(?:\.git)?$/);
+  if (!ssh) return null;
+  return { owner: ssh[1], name: ssh[2] };
+}
+
+async function defaultFetchOpenPrsGraphQl(params: {
+  repo: string;
+  targetBranch: string;
+  label: string;
+  signal?: AbortSignal;
+  timeoutMs: number;
+  gitRunner: typeof defaultGitRunner;
+}): Promise<FetchOpenPrsResult> {
+  const remoteRes = params.gitRunner(params.repo, ["remote", "get-url", "origin"]);
+  if (remoteRes.status !== 0) {
+    return { prs: [], scanComplete: false };
+  }
+  const slug = parseGitHubOwnerRepo(remoteRes.stdout.trim());
+  if (!slug) return { prs: [], scanComplete: false };
+
+  const query = buildOpenPrsGraphQlQuery();
+  const prs: OpenPullRequest[] = [];
+  let cursor: string | null = null;
+  let hasNextPage = true;
+  let pages = 0;
+
+  while (hasNextPage && pages < 10) {
+    pages += 1;
+    const args = [
+      "api",
+      "graphql",
+      "-f",
+      `query=${query}`,
+      "-F",
+      `owner=${slug.owner}`,
+      "-F",
+      `name=${slug.name}`,
+      "-F",
+      `baseRefName=${params.targetBranch}`,
+      "-F",
+      `labels[]=${params.label}`,
+      "-F",
+      "first=50",
+    ];
+    if (cursor) args.push("-F", `after=${cursor}`);
+    const stdout = await runGhCommand(args, params.repo, params.timeoutMs, params.signal);
+    const parsed = JSON.parse(stdout) as {
+      data?: {
+        repository?: {
+          pullRequests?: {
+            pageInfo?: { hasNextPage?: boolean; endCursor?: string | null };
+            nodes?: Array<Record<string, unknown>>;
+          };
+        };
+      };
+    };
+    const conn = parsed.data?.repository?.pullRequests;
+    const nodes = conn?.nodes ?? [];
+    for (const node of nodes) {
+      const commits = ((node.commits as { nodes?: Array<{ commit?: { oid?: string; statusCheckRollup?: { state?: string; contexts?: { nodes?: Array<Record<string, unknown>> } } } }> })?.nodes ?? []);
+      const lastCommit = commits[0]?.commit;
+      const rollup = lastCommit?.statusCheckRollup;
+      const contexts = (rollup?.contexts?.nodes ?? []).map((c) => {
+        if (c.__typename === "StatusContext") {
+          return { name: String(c.context ?? ""), state: String(c.state ?? ""), conclusion: null };
+        }
+        return {
+          name: String(c.name ?? ""),
+          state: String(c.status ?? ""),
+          conclusion: c.conclusion != null ? String(c.conclusion) : null,
+        };
+      });
+      const labelNodes = ((node.labels as { nodes?: Array<{ name?: string }> })?.nodes ?? []);
+      prs.push({
+        number: Number(node.number),
+        title: typeof node.title === "string" ? node.title : undefined,
+        url: String(node.url ?? ""),
+        state: String(node.state ?? "OPEN"),
+        isDraft: Boolean(node.isDraft),
+        mergeable: String(node.mergeable ?? "UNKNOWN"),
+        headRefOid: String(node.headRefOid ?? ""),
+        baseRefOid: String(node.baseRefOid ?? ""),
+        baseRefName: String(node.baseRefName ?? ""),
+        headRefName: String(node.headRefName ?? ""),
+        authorAssociation: String(node.authorAssociation ?? "NONE"),
+        authorLogin: (node.author as { login?: string } | null)?.login ?? null,
+        labels: labelNodes.map((l) => String(l.name ?? "")).filter(Boolean),
+        statusRollupHeadOid: lastCommit?.oid ?? null,
+        statusRollupState: rollup?.state ?? null,
+        statusChecks: contexts,
+      });
+    }
+    hasNextPage = Boolean(conn?.pageInfo?.hasNextPage);
+    cursor = conn?.pageInfo?.endCursor ?? null;
+  }
+
+  return { prs, scanComplete: !hasNextPage, hasNextPage };
+}
+
 export function createHarnessService({
   store, probe = { listPlugins: async () => [] }, defaultLocale = "en",
   spawnThread = spawnBbThread, tellThread = tellBbThread, pluginDir = resolvePluginDir(),
@@ -2613,6 +2811,7 @@ export function createHarnessService({
   storageDir = null,
   releaseTrainDeps,
   releaseTrainTimerScheduler,
+  prSourceDeps,
   runBbJson: bbJsonRunner = runBbJson,
   skillCatalogFs,
   localHostId = process.env.BB_HOST_ID?.trim() || undefined,
@@ -2645,6 +2844,8 @@ export function createHarnessService({
   releaseTrainDeps?: ExecutorDeps;
   /** Optional one-shot timer scheduler for Release Train window wake-ups. */
   releaseTrainTimerScheduler?: ReleaseTrainTimerScheduler;
+  /** Optional injectable runtime dependencies for PR source polling and feedback. */
+  prSourceDeps?: PrSourceRuntimeDeps;
   /** Optional BB CLI JSON runner for contextual skill catalog discovery. */
   runBbJson?: (args: string[]) => Promise<string>;
   /** Optional filesystem reader for contextual skill catalog verification. */
@@ -2659,12 +2860,105 @@ export function createHarnessService({
   const releaseTrainStorageDir = storageDir?.trim() || join(tmpdir(), "bb-harness-release-train", randomUUID());
   const releaseTrainRepos = new Map<string, { repo: string; projectName?: string }>();
   const releaseTrainLotScopes = new Map<string, Map<string, string[]>>();
+  const prScanAbortController = new AbortController();
+  const prScanTimers = new Map<string, ReturnType<typeof setTimeout>>();
+  const prRateLimitedUntil = new Map<string, number>();
+  const prLastScanState = new Map<string, { targetOid: string | null; scannedAtMs: number; pendingCount: number }>();
+  const prFeedbackLedgerPath = join(releaseTrainStorageDir, "release-train", "pr-feedback-ledger.json");
+  const prScanTimeoutMs = prSourceDeps?.scanTimeoutMs ?? PR_SCAN_TIMEOUT_MS;
+  const rtGitRunner = releaseTrainDeps?.gitRunner ?? defaultGitRunner;
+
+  async function readPrFeedbackLedger(): Promise<Set<string>> {
+    try {
+      const raw = await readFile(prFeedbackLedgerPath, "utf8");
+      const parsed = JSON.parse(raw) as { keys?: unknown };
+      if (Array.isArray(parsed.keys)) {
+        return new Set(parsed.keys.filter((k): k is string => typeof k === "string"));
+      }
+    } catch {
+      // Ledger does not exist yet or is empty
+    }
+    return new Set();
+  }
+
+  async function writePrFeedbackLedger(keys: Set<string>): Promise<void> {
+    await mkdir(dirname(prFeedbackLedgerPath), { recursive: true });
+    const bounded = [...keys].slice(-2000);
+    const tmp = `${prFeedbackLedgerPath}.tmp.${process.pid}.${randomUUID().slice(0, 8)}`;
+    await writeFile(tmp, `${JSON.stringify({ version: 1, keys: bounded }, null, 2)}\n`, "utf8");
+    await rename(tmp, prFeedbackLedgerPath);
+  }
+
+  async function applyPrFeedbackOnce(params: {
+    projectId: string;
+    repo: string;
+    prNumber: number;
+    headSha: string;
+    reason: string;
+    detail: string;
+    label: string;
+    removeLabel: boolean;
+    comment: boolean;
+    signal?: AbortSignal;
+  }): Promise<boolean> {
+    const dedupeKey = `${params.projectId}:${params.prNumber}:${params.headSha.toLowerCase()}:${params.reason}`;
+    const ledger = await readPrFeedbackLedger();
+    if (ledger.has(dedupeKey)) return false;
+
+    const removeLabelFn = prSourceDeps?.removePrLabel ?? (async ({ repo, prNumber, label, signal }) => {
+      await runGhCommand(["pr", "edit", String(prNumber), "--remove-label", label], repo, prScanTimeoutMs, signal);
+    });
+    const commentOnPrFn = prSourceDeps?.commentOnPr ?? (async ({ repo, prNumber, body, signal }) => {
+      await runGhCommand(["pr", "comment", String(prNumber), "--body", body], repo, prScanTimeoutMs, signal);
+    });
+
+    if (params.removeLabel) {
+      await removeLabelFn({ repo: params.repo, prNumber: params.prNumber, label: params.label, signal: params.signal });
+    }
+    if (params.comment) {
+      const body = `Release train evicted PR #${params.prNumber} at \`${params.headSha.slice(0, 12)}\` (${params.reason}): ${params.detail}`;
+      await commentOnPrFn({ repo: params.repo, prNumber: params.prNumber, body, signal: params.signal });
+    }
+
+    ledger.add(dedupeKey);
+    await writePrFeedbackLedger(ledger);
+    return true;
+  }
+
   const releaseTrainEngine = createReleaseTrainEngine({
     storageDir: releaseTrainStorageDir,
     getConfig: () => store.getReleaseTrainConfig(),
     nowMs: now,
     deps: releaseTrainDeps,
     timerScheduler: releaseTrainTimerScheduler,
+    onLotsEvictedByBisect: async ({ projectId, repo, trainId, evictedLots, reason }) => {
+      const rtStore = await store.getReleaseTrainConfig();
+      const ownerCfg = rtStore.projects[projectId] ?? createDefaultRepoConfig();
+      let effectiveCfg = ownerCfg;
+      try {
+        effectiveCfg = resolveEffectiveRepoConfig(ownerCfg, loadRepoReleaseTrainFile(repo)).config;
+      } catch {
+        // Keep owner config if repo file cannot be read
+      }
+      for (const lot of evictedLots) {
+        const prNumber = lot.source?.kind === "github-pr"
+          ? lot.source.prNumber
+          : (/^pr-(\d+)$/.test(lot.id) ? Number(lot.id.slice(3)) : null);
+        if (prNumber === null) continue;
+        await applyPrFeedbackOnce({
+          projectId,
+          repo,
+          prNumber,
+          headSha: lot.headSha,
+          reason,
+          detail: `Failed composite verification in release train ${trainId}.`,
+          label: effectiveCfg.prSource.label,
+          removeLabel: effectiveCfg.prSource.removeLabelOnEviction,
+          comment: effectiveCfg.prSource.commentOnEviction,
+          signal: prScanAbortController.signal,
+        });
+      }
+    },
     attentionSink: {
       async publish(event) {
         await handlers.attention_add({
@@ -2679,6 +2973,314 @@ export function createHarnessService({
       },
     },
   });
+
+  function resolveLocalTargetOid(repo: string, remote: string, targetBranch: string): string | null {
+    if (prSourceDeps?.getLocalTargetOid) {
+      return prSourceDeps.getLocalTargetOid(repo, remote, targetBranch);
+    }
+    for (const ref of [`refs/remotes/${remote}/${targetBranch}`, `refs/heads/${targetBranch}`, "HEAD"]) {
+      const res = rtGitRunner(repo, ["rev-parse", "--verify", "--quiet", ref]);
+      const sha = res.stdout.trim();
+      if (res.status === 0 && /^[0-9a-f]{40}$/i.test(sha)) return sha.toLowerCase();
+    }
+    return null;
+  }
+
+  async function scanSingleProjectPrSource(
+    projectId: string,
+    repo: string,
+    ownerCfg: ReleaseTrainRepoConfig,
+    force = false,
+  ): Promise<PrSourceScanProjectOutcome> {
+    const currentNow = now();
+    const effective = resolveEffectiveRepoConfig(ownerCfg, loadRepoReleaseTrainFile(repo)).config;
+    const statusBefore = await releaseTrainEngine.getStatus(projectId).catch(() => null);
+    const existingPendingLots = (statusBefore?.trains[0]?.lots ?? []).map((lot) => ({
+      id: lot.id,
+      headSha: lot.headSha,
+      taskKey: lot.taskKey,
+    }));
+    const activeQueueCount = existingPendingLots.length;
+
+    if (!effective.prSource.enabled || effective.mode === "off" || effective.paused) {
+      return {
+        projectId,
+        repo,
+        scannedPrCount: 0,
+        ingestedCount: 0,
+        evictedCount: 0,
+        staleEvictedCount: 0,
+        shortCircuited: false,
+        rateLimited: false,
+        timedOut: false,
+        aborted: false,
+        nextDelayMs: computeAdaptiveScanDelayMs({ activeQueueCount, nowMs: currentNow, config: effective.prSource }),
+      };
+    }
+
+    const rateLimitedUntilMs = prRateLimitedUntil.get(projectId) ?? null;
+    if (rateLimitedUntilMs !== null && rateLimitedUntilMs > currentNow) {
+      return {
+        projectId,
+        repo,
+        scannedPrCount: 0,
+        ingestedCount: 0,
+        evictedCount: 0,
+        staleEvictedCount: 0,
+        shortCircuited: false,
+        rateLimited: true,
+        timedOut: false,
+        aborted: false,
+        nextDelayMs: computeAdaptiveScanDelayMs({
+          activeQueueCount,
+          rateLimitedUntilMs,
+          nowMs: currentNow,
+          config: effective.prSource,
+        }),
+      };
+    }
+
+    const localOid = resolveLocalTargetOid(repo, effective.remote, effective.targetBranch);
+    const prevScan = prLastScanState.get(projectId);
+    const idleWindowMs = effective.prSource.idleScanIntervalSec * 1000;
+    if (
+      !force &&
+      activeQueueCount === 0 &&
+      prevScan &&
+      prevScan.pendingCount === 0 &&
+      prevScan.targetOid !== null &&
+      localOid === prevScan.targetOid &&
+      currentNow - prevScan.scannedAtMs < idleWindowMs
+    ) {
+      return {
+        projectId,
+        repo,
+        scannedPrCount: 0,
+        ingestedCount: 0,
+        evictedCount: 0,
+        staleEvictedCount: 0,
+        shortCircuited: true,
+        rateLimited: false,
+        timedOut: false,
+        aborted: false,
+        nextDelayMs: computeAdaptiveScanDelayMs({ activeQueueCount: 0, nowMs: currentNow, config: effective.prSource }),
+      };
+    }
+
+    if (prScanAbortController.signal.aborted) {
+      return {
+        projectId,
+        repo,
+        scannedPrCount: 0,
+        ingestedCount: 0,
+        evictedCount: 0,
+        staleEvictedCount: 0,
+        shortCircuited: false,
+        rateLimited: false,
+        timedOut: false,
+        aborted: true,
+        nextDelayMs: computeAdaptiveScanDelayMs({ activeQueueCount, nowMs: currentNow, config: effective.prSource }),
+      };
+    }
+
+    const scanController = new AbortController();
+    let timedOut = false;
+    const onParentAbort = () => scanController.abort(prScanAbortController.signal.reason);
+    prScanAbortController.signal.addEventListener("abort", onParentAbort, { once: true });
+    const timeoutHandle = setTimeout(() => {
+      timedOut = true;
+      scanController.abort(new Error("PR source scan timed out"));
+    }, prScanTimeoutMs);
+    timeoutHandle.unref?.();
+
+    try {
+      const fetchOpenPrs = prSourceDeps?.fetchOpenPrs ?? ((p) =>
+        defaultFetchOpenPrsGraphQl({ ...p, timeoutMs: prScanTimeoutMs, gitRunner: rtGitRunner }));
+      const getPrChangedFiles = prSourceDeps?.getPrChangedFiles ?? (async ({ repo: r, prNumber, signal }) => {
+        const remoteRes = rtGitRunner(r, ["remote", "get-url", "origin"]);
+        const slug = remoteRes.status === 0 ? parseGitHubOwnerRepo(remoteRes.stdout.trim()) : null;
+        if (!slug) return [];
+        const stdout = await runGhCommand(
+          ["api", "--paginate", `repos/${slug.owner}/${slug.name}/pulls/${prNumber}/files`],
+          r,
+          prScanTimeoutMs,
+          signal,
+        );
+        const files = JSON.parse(stdout) as Array<Record<string, unknown>>;
+        return files.map((f) => ({
+          filename: String(f.filename ?? ""),
+          previousFilename: typeof f.previous_filename === "string" ? f.previous_filename : null,
+          status: typeof f.status === "string" ? f.status : undefined,
+          additions: typeof f.additions === "number" ? f.additions : 0,
+          deletions: typeof f.deletions === "number" ? f.deletions : 0,
+        }));
+      });
+
+      const collected = await collectPrLots({
+        projectId,
+        projectName: releaseTrainRepos.get(projectId)?.projectName ?? projectId,
+        repo,
+        config: effective,
+        existingPendingLots,
+        deps: {
+          fetchOpenPrs,
+          getPrChangedFiles,
+          gitRunner: rtGitRunner,
+          nowMs: now,
+          signal: scanController.signal,
+        },
+      });
+
+      let ingestedCount = 0;
+      for (const lotInput of collected.lots) {
+        const res = await releaseTrainEngine.ingestLot(lotInput);
+        if (res.ingested) ingestedCount += 1;
+      }
+
+      let staleEvictedCount = 0;
+      if (collected.stalePendingLotIds.length > 0) {
+        const staleRes = await releaseTrainEngine.evictStalePrLots(projectId, collected.stalePendingLotIds, repo);
+        staleEvictedCount = staleRes.evictedIds.length;
+      }
+
+      for (const eviction of collected.evictions) {
+        await applyPrFeedbackOnce({
+          projectId,
+          repo,
+          prNumber: eviction.prNumber,
+          headSha: eviction.headSha,
+          reason: eviction.reason,
+          detail: eviction.detail,
+          label: eviction.label,
+          removeLabel: eviction.removeLabel,
+          comment: eviction.comment,
+          signal: scanController.signal,
+        });
+      }
+
+      const statusAfter = await releaseTrainEngine.getStatus(projectId).catch(() => null);
+      const nextPendingCount = statusAfter?.trains[0]?.collected ?? activeQueueCount;
+      prLastScanState.set(projectId, {
+        targetOid: localOid,
+        scannedAtMs: now(),
+        pendingCount: nextPendingCount,
+      });
+
+      return {
+        projectId,
+        repo,
+        scannedPrCount: collected.scannedPrCount,
+        ingestedCount,
+        evictedCount: collected.evictions.length,
+        staleEvictedCount,
+        shortCircuited: false,
+        rateLimited: false,
+        timedOut: false,
+        aborted: false,
+        nextDelayMs: computeAdaptiveScanDelayMs({
+          activeQueueCount: nextPendingCount,
+          nowMs: now(),
+          config: effective.prSource,
+        }),
+      };
+    } catch (error) {
+      const message = error instanceof Error ? error.message : String(error);
+      const isRateLimit = PR_RATE_LIMIT_RE.test(message);
+      if (isRateLimit) {
+        const until = now() + RATE_LIMIT_BACKOFF_MS;
+        prRateLimitedUntil.set(projectId, until);
+        return {
+          projectId,
+          repo,
+          scannedPrCount: 0,
+          ingestedCount: 0,
+          evictedCount: 0,
+          staleEvictedCount: 0,
+          shortCircuited: false,
+          rateLimited: true,
+          timedOut: false,
+          aborted: false,
+          nextDelayMs: computeAdaptiveScanDelayMs({
+            activeQueueCount,
+            rateLimitedUntilMs: until,
+            nowMs: now(),
+            config: effective.prSource,
+          }),
+          error: message,
+        };
+      }
+      const isAborted = prScanAbortController.signal.aborted && !timedOut;
+      return {
+        projectId,
+        repo,
+        scannedPrCount: 0,
+        ingestedCount: 0,
+        evictedCount: 0,
+        staleEvictedCount: 0,
+        shortCircuited: false,
+        rateLimited: false,
+        timedOut,
+        aborted: isAborted,
+        nextDelayMs: computeAdaptiveScanDelayMs({
+          activeQueueCount,
+          nowMs: now(),
+          config: effective.prSource,
+        }),
+        error: message,
+      };
+    } finally {
+      clearTimeout(timeoutHandle);
+      prScanAbortController.signal.removeEventListener("abort", onParentAbort);
+    }
+  }
+
+  async function scanPrSourcesOnce(opts?: { projectId?: string; force?: boolean }): Promise<{
+    results: PrSourceScanProjectOutcome[];
+  }> {
+    const rtStore = await store.getReleaseTrainConfig();
+    const projectIds = opts?.projectId ? [opts.projectId] : Object.keys(rtStore.projects);
+    const results: PrSourceScanProjectOutcome[] = [];
+    for (const pid of projectIds) {
+      const ownerCfg = rtStore.projects[pid];
+      if (!ownerCfg) continue;
+      const repo = await resolveKnownRepoForProject(pid);
+      if (!repo) continue;
+      const outcome = await scanSingleProjectPrSource(pid, repo, ownerCfg, Boolean(opts?.force));
+      results.push(outcome);
+    }
+    return { results };
+  }
+
+  function stopPrSourceScanner(): void {
+    if (!prScanAbortController.signal.aborted) {
+      prScanAbortController.abort(new Error("Release train PR scanner stopped"));
+    }
+    for (const timer of prScanTimers.values()) {
+      clearTimeout(timer);
+    }
+    prScanTimers.clear();
+  }
+
+  function startPrSourceScanner(): void {
+    if (prScanAbortController.signal.aborted) return;
+    const scheduleNext = (delayMs: number) => {
+      if (prScanAbortController.signal.aborted) return;
+      const existing = prScanTimers.get("__all__");
+      if (existing) clearTimeout(existing);
+      const timer = setTimeout(async () => {
+        prScanTimers.delete("__all__");
+        if (prScanAbortController.signal.aborted) return;
+        const { results } = await scanPrSourcesOnce().catch(() => ({ results: [] as PrSourceScanProjectOutcome[] }));
+        const nextDelay = results.length > 0
+          ? Math.min(...results.map((r) => r.nextDelayMs))
+          : 300_000;
+        scheduleNext(Math.max(1_000, nextDelay));
+      }, Math.max(1_000, delayMs));
+      timer.unref?.();
+      prScanTimers.set("__all__", timer);
+    };
+    scheduleNext(30_000);
+  }
 
   function repoConfigToUiConfig(cfg: ReleaseTrainRepoConfig): TrainProjectConfigShape {
     return {
@@ -2705,6 +3307,10 @@ export function createHarnessService({
         .join("\n"),
       guards: cfg.preMergeGuards.map((g) => [g.id, g.program, ...g.args].join(" ")).join("\n"),
       verifyCommand: cfg.verifyCommand ? [cfg.verifyCommand.program, ...cfg.verifyCommand.args].join(" ") : "",
+      prSourceEnabled: cfg.prSource.enabled,
+      prSourceLabel: cfg.prSource.label,
+      prSourceRequiredStatus: cfg.prSource.requiredStatus,
+      prSourcePostMergeNoticeDir: cfg.prSource.postMergeNoticeDir ?? "",
     };
   }
 
@@ -2802,6 +3408,17 @@ export function createHarnessService({
       preMergeGuards,
       blackoutWindows,
       verifyCommand,
+      prSource: {
+        ...base.prSource,
+        ...(ui.prSourceEnabled !== undefined ? { enabled: ui.prSourceEnabled } : {}),
+        ...(ui.prSourceLabel !== undefined && ui.prSourceLabel.trim() ? { label: ui.prSourceLabel.trim() } : {}),
+        ...(ui.prSourceRequiredStatus !== undefined && ui.prSourceRequiredStatus.trim()
+          ? { requiredStatus: ui.prSourceRequiredStatus.trim() }
+          : {}),
+        ...(ui.prSourcePostMergeNoticeDir !== undefined
+          ? { postMergeNoticeDir: ui.prSourcePostMergeNoticeDir.trim() || null }
+          : {}),
+      },
     });
   }
 
@@ -5709,6 +6326,9 @@ export function createHarnessService({
       const repoConfig: ReleaseTrainRepoConfig = "deliveryExecutor" in parsed.config
         ? ReleaseTrainRepoConfigSchema.parse(parsed.config)
         : uiConfigToRepoConfig(parsed.config, current.projects[parsed.projectId]);
+      if (repoConfig.prSource.enabled && repoConfig.verifyCommand === null && !repoConfig.prSource.skipVerifyIfUpToDate) {
+        throw new Error("Cannot enable prSource without a configured verifyCommand (untrusted-lot-without-verify-command).");
+      }
       await store.upsertReleaseTrainProjectConfig(parsed.projectId, repoConfig, parsed.expectedRevision);
       if (parsed.repo) {
         releaseTrainRepos.set(parsed.projectId, {
@@ -6213,7 +6833,17 @@ export function createHarnessService({
     };
   }
 
-  return { ...handlers, checkGuard, diagnostics, purgeMappedRoleOverrides, isWaveChildThread, setInteractionEventsState };
+  return {
+    ...handlers,
+    checkGuard,
+    diagnostics,
+    purgeMappedRoleOverrides,
+    isWaveChildThread,
+    setInteractionEventsState,
+    scanPrSourcesOnce,
+    startPrSourceScanner,
+    stopPrSourceScanner,
+  };
 }
 
 export function resolveDefaultReleaseTrainStorageDir(env: NodeJS.ProcessEnv = process.env): string | undefined {
@@ -6238,7 +6868,9 @@ export default async function plugin(bb: BbPluginApi) {
   const promptRoots = (process.env.BB_HARNESS_PROMPT_ROOTS ?? join(homedir(), "handoffs"))
     .split(delimiter).map((root) => root.trim()).filter(isAbsolute);
   const {
-    checkGuard, diagnostics, purgeMappedRoleOverrides, isWaveChildThread, setInteractionEventsState, ...handlers
+    checkGuard, diagnostics, purgeMappedRoleOverrides, isWaveChildThread, setInteractionEventsState,
+    scanPrSourcesOnce: _scanPrSourcesOnce, startPrSourceScanner, stopPrSourceScanner,
+    ...handlers
   } = createHarnessService({
     store, pluginDir, probe: createBbRuntimeProbe(bb), defaultLocale: localeSchema.safeParse(defaultLocale).data,
     readThreadContext: readBbThreadContext, archiveThread: archiveBbThread,
@@ -6381,8 +7013,12 @@ export default async function plugin(bb: BbPluginApi) {
     rendersHelp: true,
     run: (argv, context) => runHarnessCli(argv, { service, ...context, pluginDir }),
   });
+  if (!process.env.VITEST) {
+    startPrSourceScanner();
+  }
   bb.onDispose(async () => {
     active = false;
+    stopPrSourceScanner();
     try { await unsubscribe(); } catch { /* Optional host subscription. */ }
   });
 }

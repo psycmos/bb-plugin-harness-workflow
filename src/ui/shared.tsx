@@ -1133,6 +1133,7 @@ export function buildReleaseTrainCardLabels(m: Messages, locale?: Locale): Relea
     mergeOk: rt.lot.mergeTreeOk,
     mergeFail: rt.lot.mergeTreeFail,
     minutes: (n) => `${n} min`,
+    prSourceBadge: (n) => rt.lot.prSourceBadge.replace("{number}", String(n)),
   };
 }
 
@@ -1194,6 +1195,12 @@ export function buildReleaseTrainSettingsLabels(m: Messages, locale: Locale): Re
     guards: rt.fields.guardCommand,
     blackouts: rt.fields.blackoutRange,
     verifyCommand: rt.fields.verifyCommand,
+    prSourceSection: rt.sections.prSource,
+    prSourceEnabled: rt.fields.prSourceEnabled,
+    prSourceLabel: rt.fields.prSourceLabel,
+    prSourceRequiredStatus: rt.fields.prSourceRequiredStatus,
+    prSourcePostMergeNoticeDir: rt.fields.prSourcePostMergeNoticeDir,
+    prSourceRequiresVerify: rt.fields.prSourceRequiresVerify,
     save: rt.actions.saveProject,
     reset: rt.actions.resetProject,
     standalone: rt.standalone,
