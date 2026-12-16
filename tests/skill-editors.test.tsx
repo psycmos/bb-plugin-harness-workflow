@@ -77,6 +77,33 @@ describe("RoleSkillsEditor", () => {
     expect(p.onSave).toHaveBeenLastCalledWith(["global:tdd", "global:review", "project:tdd"], 4);
   });
 
+  it("releases a saved role draft once persisted data matches so a later external update does not reappear as stale", () => {
+    const p = baseRole();
+    const { rerender } = render(<RoleSkillsEditor {...p} />);
+    fireEvent.click(screen.getAllByRole("checkbox")[2]!);
+    fireEvent.click(screen.getByRole("button", { name: en.skillEditors.save }));
+    expect(p.onSave).toHaveBeenLastCalledWith(["global:tdd", "global:review"], 3);
+
+    // Server confirms the save with incremented revision and matching selection
+    rerender(<RoleSkillsEditor {...p} revision={4} selected={["global:tdd", "global:review"]} />);
+    // Later external update changes data and increments revision again
+    rerender(<RoleSkillsEditor {...p} revision={5} selected={["global:tdd", "project:tdd"]} />);
+
+    expect(screen.queryByRole("alert")).toBeNull();
+    expect((screen.getAllByRole("checkbox") as HTMLInputElement[]).map((b) => b.checked)).toEqual([true, true, false]);
+    expect((screen.getByRole("button", { name: en.skillEditors.save }) as HTMLButtonElement).disabled).toBe(true);
+  });
+
+  it("preserves an unsaved role draft and flags stale after an external update", () => {
+    const p = baseRole();
+    const { rerender } = render(<RoleSkillsEditor {...p} />);
+    fireEvent.click(screen.getAllByRole("checkbox")[2]!);
+    rerender(<RoleSkillsEditor {...p} revision={4} selected={["global:tdd", "project:tdd"]} />);
+    expect(screen.getByRole("alert").textContent).toContain(en.skillEditors.stale);
+    expect((screen.getAllByRole("checkbox") as HTMLInputElement[]).map((b) => b.checked)).toEqual([true, false, true]);
+    expect((screen.getByRole("button", { name: en.skillEditors.save }) as HTMLButtonElement).disabled).toBe(true);
+  });
+
   it("shows empty and unavailable states", () => {
     const { rerender } = render(<RoleSkillsEditor {...baseRole()} available={[]} selected={[]} />);
     expect(screen.getByText(en.skillEditors.noSkills)).toBeTruthy();
@@ -141,6 +168,35 @@ describe("ProjectSkillsEditor", () => {
     expect(screen.queryByRole("alert")).toBeNull();
     fireEvent.click(screen.getByRole("button", { name: en.skillEditors.save }));
     expect((p.onSave as ReturnType<typeof vi.fn>).mock.calls.at(-1)![1]).toBe(8);
+  });
+
+  it("releases a saved project draft once persisted data matches so a later external update does not reappear as stale", () => {
+    const p = proj();
+    const { rerender } = render(<ProjectSkillsEditor {...p} />);
+    fireEvent.change(screen.getByLabelText(en.skillEditors.program), { target: { value: "bun" } });
+    fireEvent.click(screen.getAllByRole("checkbox")[0]!);
+    fireEvent.click(screen.getByRole("button", { name: en.skillEditors.save }));
+
+    // Server confirms save
+    rerender(<ProjectSkillsEditor {...p} data={{ projectId: "p1", revision: 8, selected: ["global:tdd"], env: { program: "bun", args: ["a.js", "--x"] } }} />);
+    // External update changes project data
+    rerender(<ProjectSkillsEditor {...p} data={{ projectId: "p1", revision: 9, selected: ["global:review"], env: { program: "deno", args: ["c.js"] } }} />);
+
+    expect(screen.queryByRole("alert")).toBeNull();
+    expect((screen.getByLabelText(en.skillEditors.program) as HTMLInputElement).value).toBe("deno");
+    expect((screen.getByLabelText(en.skillEditors.args) as HTMLTextAreaElement).value).toBe("c.js");
+    expect((screen.getAllByRole("checkbox") as HTMLInputElement[]).map((b) => b.checked)).toEqual([false, false, true]);
+    expect((screen.getByRole("button", { name: en.skillEditors.save }) as HTMLButtonElement).disabled).toBe(true);
+  });
+
+  it("preserves an unsaved project draft and flags stale after an external update", () => {
+    const p = proj();
+    const { rerender } = render(<ProjectSkillsEditor {...p} />);
+    fireEvent.change(screen.getByLabelText(en.skillEditors.program), { target: { value: "bun" } });
+    rerender(<ProjectSkillsEditor {...p} data={{ projectId: "p1", revision: 8, selected: [], env: { program: "deno", args: ["c.js"] } }} />);
+    expect(screen.getByRole("alert").textContent).toContain(en.skillEditors.stale);
+    expect((screen.getByLabelText(en.skillEditors.program) as HTMLInputElement).value).toBe("bun");
+    expect((screen.getByRole("button", { name: en.skillEditors.save }) as HTMLButtonElement).disabled).toBe(true);
   });
 
   it("ignores a slow read of the previous project", () => {

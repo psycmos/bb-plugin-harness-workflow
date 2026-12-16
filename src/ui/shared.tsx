@@ -47,7 +47,7 @@ import type {
 } from "./ReleaseTrainSettings";
 import type { ProfilePatch, ProfileStoreV1 } from "../server/project-profiles";
 import type { PublicSkillEntry } from "../server/skill-catalog";
-import type { SkillPolicyRoleKey, SkillsRequestV1, SkillsResultV1 } from "../engine/skill-policy";
+import { SkillRefSchema, type SkillPolicyRoleKey, type SkillsRequestV1, type SkillsResultV1 } from "../engine/skill-policy";
 import type { ProjectDraft, ProjectSkillsData, ResolvedSkill, SkillOption } from "./SkillEditors";
 import { Card, CardContent, CardHeader, CardTitle } from "../../components/ui/card";
 import { Button } from "../../components/ui/button";
@@ -1150,6 +1150,19 @@ function mapResolvedUnitToUi(unit: SkillsResultV1["units"][number]): ResolvedSki
   }));
 }
 
+function sanitizePreviewExtraSkills(values: readonly string[]): string[] {
+  const seen = new Set<string>();
+  const out: string[] = [];
+  for (const raw of values) {
+    const candidate = raw.trim();
+    if (!candidate || seen.has(candidate)) continue;
+    if (!SkillRefSchema.safeParse(candidate).success) continue;
+    seen.add(candidate);
+    out.push(candidate);
+  }
+  return out;
+}
+
 /**
  * Fail-open hook wiring `profiles_get`, `profiles_update` and `skills_resolve`
  * to both `TeamTemplatesTab` (role skills) and `ProjectsTab` (project skills).
@@ -1258,9 +1271,10 @@ export function useSkillProfiles() {
     });
   }, [profiles, runProfileMutation]);
 
-  const previewRoles = useCallback((_role: string, _draft: string[]) => {
+  const previewRoles = useCallback((role: string, draft: string[]) => {
     setBusy(true);
     setError(null);
+    const draftExtraSkills = sanitizePreviewExtraSkills(draft);
     const request: SkillsRequestV1 = {
       version: 1,
       bbProjectId: "portable-package",
@@ -1273,7 +1287,7 @@ export function useSkillProfiles() {
         domain: "general",
         providerId: "generic",
         isBug: false,
-        extraSkills: [],
+        extraSkills: r === role ? draftExtraSkills : [],
       })),
     };
     Promise.resolve()
@@ -1294,15 +1308,17 @@ export function useSkillProfiles() {
       .finally(() => setBusy(false));
   }, [rpc]);
 
-  const previewProject = useCallback((projectId: string, _draft: ProjectDraft) => {
+  const previewProject = useCallback((projectId: string, draft: ProjectDraft, environmentId?: string) => {
     const trimmedId = projectId.trim();
     if (!trimmedId) return;
+    const trimmedEnvId = environmentId?.trim();
     setBusy(true);
     setError(null);
+    const draftExtraSkills = sanitizePreviewExtraSkills(draft.selected);
     const request: SkillsRequestV1 = {
       version: 1,
       bbProjectId: trimmedId,
-      environmentId: "portable-package",
+      environmentId: trimmedEnvId || "portable-package",
       units: [
         {
           unitKey: `preview:${trimmedId}`,
@@ -1312,7 +1328,7 @@ export function useSkillProfiles() {
           domain: "general",
           providerId: "generic",
           isBug: false,
-          extraSkills: [],
+          extraSkills: draftExtraSkills,
         },
       ],
     };
@@ -1372,10 +1388,11 @@ export function useSkillProfiles() {
       resolvedByProjectId,
       unavailable,
       busy,
+      error,
       onSave: saveProjectSkills,
       onPreview: previewProject,
     };
-  }, [unavailable, profiles, dataByProjectId, availableSkills, resolvedByProjectId, busy, saveProjectSkills, previewProject]);
+  }, [unavailable, profiles, dataByProjectId, availableSkills, resolvedByProjectId, busy, error, saveProjectSkills, previewProject]);
 
   return {
     profiles,
