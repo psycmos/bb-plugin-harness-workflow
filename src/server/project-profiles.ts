@@ -5,7 +5,26 @@ export const PROFILES_KEY = "harness:profiles";
 export const PORT_PLACEHOLDER = "{{port}}";
 
 /** Programs the owner-approved dev-server adapter may launch: bare names only, never paths. */
-export const APPROVED_DEV_SERVER_PROGRAMS = ["npm", "pnpm", "yarn", "bun", "node", "npx"] as const;
+export const APPROVED_DEV_SERVER_PROGRAMS = ["npm", "pnpm", "yarn", "bun"] as const;
+/** Script names the adapter may run: plain package.json script identifiers, never option-like. */
+const SCRIPT_RE = /^[A-Za-z0-9][A-Za-z0-9:_-]{0,63}$/;
+/**
+ * Complete argument shapes of the approved adapter, per program. Anything else
+ * (node/npx/exec/dlx/x/install, extra flags, reordering) is outside the contract.
+ * `S` = script name slot, `P` = standalone port placeholder.
+ */
+const ADAPTER_SHAPES: Record<(typeof APPROVED_DEV_SERVER_PROGRAMS)[number], readonly string[]> = {
+  npm: ["run", "S", "--", "--port", "P"],
+  pnpm: ["run", "S", "--", "--port", "P"],
+  yarn: ["run", "S", "--port", "P"],
+  bun: ["run", "S", "--port", "P"],
+};
+function matchesAdapterShape(program: string, args: readonly string[]): boolean {
+  const shape = (ADAPTER_SHAPES as Record<string, readonly string[] | undefined>)[program];
+  if (!shape || shape.length !== args.length) return false;
+  return shape.every((slot, i) =>
+    slot === "S" ? SCRIPT_RE.test(args[i]) : slot === "P" ? args[i] === PORT_PLACEHOLDER : args[i] === slot);
+}
 const INLINE_FLAGS = new Set(["-e", "--eval", "-p", "--print", "-c", "--call", "--import", "--require", "-r"]);
 const ARG_RE = /^[A-Za-z0-9_.:=@%+,/{}-]+$/;
 const hasTraversal = (value: string) => /(?:^|[\\/])\.\.(?:$|[\\/])/.test(value);
@@ -24,6 +43,9 @@ export const DevServerSchema = z.strictObject({
   const { program, args } = server.start;
   if (!(APPROVED_DEV_SERVER_PROGRAMS as readonly string[]).includes(program)) {
     issue(["start", "program"], "Program is not part of the approved dev-server adapter");
+  }
+  else if (!matchesAdapterShape(program, args)) {
+    issue(["start", "args"], "Arguments do not match the approved dev-server adapter contract");
   }
   const ports = args.filter((arg) => arg.includes(PORT_PLACEHOLDER));
   if (ports.length !== 1 || ports[0] !== PORT_PLACEHOLDER) {

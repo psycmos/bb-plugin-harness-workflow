@@ -99,6 +99,32 @@ describe("devServer validation", () => {
     expect(ok(server({ start: { program: "curl", args: ["{{port}}"] } }))).toBe(false);
     expect(ok(server({ start: { program: "npm", args: ["run", "../x", "{{port}}"] } }))).toBe(false);
   });
+  it("enforces the full adapter contract: package-manager script runner only", () => {
+    const P = "{{port}}";
+    const start = (program: string, args: string[]) => server({ start: { program, args } });
+    // Approved shapes per runner.
+    expect(ok(start("npm", ["run", "dev", "--", "--port", P]))).toBe(true);
+    expect(ok(start("pnpm", ["run", "dev:web", "--", "--port", P]))).toBe(true);
+    expect(ok(start("yarn", ["run", "dev", "--port", P]))).toBe(true);
+    expect(ok(start("bun", ["run", "dev", "--port", P]))).toBe(true);
+    // Arbitrary code launchers and subcommands are not part of the adapter.
+    expect(ok(start("node", ["server.js", "--port", P]))).toBe(false);
+    expect(ok(start("node", ["--port", P]))).toBe(false);
+    expect(ok(start("npx", ["some-pkg", "--port", P]))).toBe(false);
+    expect(ok(start("npm", ["exec", "evil", "--", "--port", P]))).toBe(false);
+    expect(ok(start("npm", ["install", "evil", "--port", P]))).toBe(false);
+    expect(ok(start("npm", ["x", "--port", P]))).toBe(false);
+    expect(ok(start("pnpm", ["dlx", "evil", "--port", P]))).toBe(false);
+    expect(ok(start("bun", ["x", "evil", "--port", P]))).toBe(false);
+    // Extra or reordered arguments, option-like scripts and flag injection.
+    expect(ok(start("npm", ["run", "dev", "--", "--port", P, "--host", "0.0.0.0"]))).toBe(false);
+    expect(ok(start("npm", ["run", "dev", "--", "--host", "0.0.0.0", "--port", P]))).toBe(false);
+    expect(ok(start("npm", ["run", "--prefix", "/x", "dev", "--", "--port", P]))).toBe(false);
+    expect(ok(start("npm", ["run", "-ddd", "--", "--port", P]))).toBe(false);
+    expect(ok(start("npm", ["run", "dev", "--port", P]))).toBe(false);
+    expect(ok(start("yarn", ["run", "dev", "--", "--port", P]))).toBe(false);
+    expect(ok(start("npm", ["run", "dev", "--", "--port", P, "--"]))).toBe(false);
+  });
   it("requires exactly one standalone {{port}} argument", () => {
     expect(ok(server({ start: { program: "npm", args: ["run", "dev"] } }))).toBe(false);
     expect(ok(server({ start: { program: "npm", args: ["{{port}}", "{{port}}"] } }))).toBe(false);
