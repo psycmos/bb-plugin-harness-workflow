@@ -12,6 +12,7 @@ import {
 } from "./shared";
 
 const keys = executionPolicyFields.keyof().options;
+const GUARD_MANAGED_KEYS = new Set<string>(["maxSlots", "intakeAutoLaunch"]);
 
 export function ParametersTab() {
   const { m, locale } = useHarness();
@@ -42,12 +43,15 @@ export function ParametersTab() {
                     const field = executionPolicyFields.shape[key];
                     const inputId = `${id}-${key}`;
                     const error = editor.errors[key];
+                    const guardManaged = GUARD_MANAGED_KEYS.has(key);
                     const description = [unit ? `${inputId}-unit` : null, error ? `${inputId}-error` : null]
                       .filter(Boolean).join(" ") || undefined;
                     return (
-                      <div key={key} className="min-w-0 rounded-md border border-border p-3">
+                      <div key={key} className="min-w-0 rounded-md border border-border p-3" data-testid={guardManaged ? `guard-managed-${key}` : undefined}>
                         <InfoDisclosure label={label}
-                          heading={<label htmlFor={inputId} className="text-sm font-medium">{label}</label>}>
+                          heading={guardManaged
+                            ? <span className="text-sm font-medium">{label}</span>
+                            : <label htmlFor={inputId} className="text-sm font-medium">{label}</label>}>
                           <dl className="space-y-2">
                             {([
                               ["contract", t("Contract", "Contrato")],
@@ -60,7 +64,19 @@ export function ParametersTab() {
                           </dl>
                         </InfoDisclosure>
                         {unit ? <p id={`${inputId}-unit`} className="mb-1 text-xs text-muted-foreground">{unit}</p> : null}
-                        {typeof value === "boolean" ? (
+                        {guardManaged ? (
+                          <div className="flex flex-wrap items-center justify-between gap-2 rounded-md border border-dashed border-border bg-muted/30 px-2.5 py-2 text-xs text-muted-foreground">
+                            <span>{m.capacityAndGuard.movedToGuardNotice}</span>
+                            <Button
+                              type="button"
+                              size="sm"
+                              variant="outline"
+                              onClick={() => document.getElementById("tab-guard")?.click()}
+                            >
+                              {m.capacityAndGuard.openCapacityGuard}
+                            </Button>
+                          </div>
+                        ) : typeof value === "boolean" ? (
                           <input id={inputId} disabled={editor.disabled} type="checkbox" role="switch" className="size-4 accent-primary"
                             checked={value} aria-describedby={description}
                             onChange={(event) => editor.edit(key, event.currentTarget.checked)} />
