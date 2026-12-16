@@ -1,4 +1,4 @@
-import { useId, useState } from "react";
+import { useEffect, useId, useState } from "react";
 import { en } from "../i18n/en";
 import type { SkillEditorsMessages } from "../i18n/types";
 
@@ -90,6 +90,15 @@ export function RoleSkillsEditor({ role, revision, available, selected, resolved
   const current = draft?.selected ?? [...selected];
   const dirty = draft !== undefined && !sameList(draft.selected, selected);
   const stale = dirty && draft.baseRevision !== revision;
+  useEffect(() => {
+    if (draft !== undefined && !dirty) {
+      setDrafts((d) => {
+        if (!(role in d)) return d;
+        const { [role]: _drop, ...rest } = d;
+        return rest;
+      });
+    }
+  }, [role, draft, dirty]);
   const disabled = unavailable || busy;
   const edit = (next: string[]) => setDrafts((d) => ({ ...d, [role]: { selected: next, baseRevision: dirty ? d[role]!.baseRevision : revision } }));
   const cancel = () => setDrafts((d) => { const { [role]: _drop, ...rest } = d; return rest; });
@@ -139,14 +148,28 @@ export function ProjectSkillsEditor({ projectId, data, available, resolved, unav
   const [drafts, setDrafts] = useState<Record<string, ProjectDraftState>>({});
   const programId = useId();
   const argsId = useId();
-  if (data === null || data.projectId !== projectId) {
+  const hasMatchingData = data !== null && data.projectId === projectId;
+  const saved: ProjectDraft | null = hasMatchingData ? { selected: data.selected, env: data.env } : null;
+  const state = drafts[projectId];
+  const dirty = saved !== null && state !== undefined && (
+    !sameList(state.draft.selected, saved.selected)
+    || state.draft.env.program !== saved.env.program
+    || !sameList(state.draft.env.args, saved.env.args)
+  );
+  useEffect(() => {
+    if (saved !== null && state !== undefined && !dirty) {
+      setDrafts((d) => {
+        if (!(projectId in d)) return d;
+        const { [projectId]: _drop, ...rest } = d;
+        return rest;
+      });
+    }
+  }, [projectId, hasMatchingData, state, dirty]);
+  if (!hasMatchingData || saved === null) {
     return <section aria-label={labels.projectTitle}><p role="status">{labels.loading}</p></section>;
   }
-  const saved: ProjectDraft = { selected: data.selected, env: data.env };
-  const state = drafts[projectId];
   const current = state?.draft ?? saved;
-  const dirty = state !== undefined && (!sameList(state.draft.selected, saved.selected) || state.draft.env.program !== saved.env.program || !sameList(state.draft.env.args, saved.env.args));
-  const stale = dirty && state.baseRevision !== data.revision;
+  const stale = dirty && state!.baseRevision !== data.revision;
   const problems = envHealth(current.env, labels);
   const disabled = unavailable || busy;
   const edit = (next: ProjectDraft) => setDrafts((d) => ({ ...d, [projectId]: { draft: next, baseRevision: dirty ? d[projectId]!.baseRevision : data.revision } }));

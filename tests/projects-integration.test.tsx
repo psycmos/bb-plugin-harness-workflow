@@ -1,7 +1,13 @@
 // @vitest-environment jsdom
+import { mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { cleanup, fireEvent, waitFor, within } from "@testing-library/react";
 import { loadPluginApp, renderSlot } from "@get-bb/plugin-sdk/testing/app";
+import { createHarnessService } from "../server";
+import { createHarnessStore, type KvLike } from "../src/server/storage";
+import { HarnessProvider, useSkillProfiles } from "../src/ui/shared";
 import { DEFAULT_EXECUTION_POLICY } from "../src/engine/model-catalog";
 import {
   DEFAULT_MODELS,
@@ -189,6 +195,16 @@ function makeIntegrationHarness(options: {
               sha256: "b".repeat(64),
               reason: "role:always",
             },
+            ...unit.extraSkills
+              .filter((skillId) => skillId !== "global-agent-guardrails" && skillId !== (unit.role === "planner" ? "plan-wave" : "tdd"))
+              .map((skillId) => ({
+                id: skillId,
+                name: skillId,
+                scope: "plugin",
+                path: `/internal/should-never-appear-in-ui/extra/${skillId}/SKILL.md`,
+                sha256: "f".repeat(64),
+                reason: "extra" as const,
+              })),
           ],
         })),
       };
@@ -311,5 +327,303 @@ describe("PR-RPC UI integration (ProjectsTab + TeamTemplatesTab + fail-open)", (
     await waitFor(() => {
       expect(within(section).getByRole("alert").textContent).toMatch(/revision conflict/i);
     });
+  });
+
+  it("passes unsaved draft skills as extraSkills in previewRoles and previewProject before saving (BBP-147)", async () => {
+    const harness = makeIntegrationHarness();
+    const view = await mountIntegration(harness.rpc);
+
+    // 1. Role preview with unsaved draft
+    fireEvent.click(view.getByTestId("tab-button-team"));
+    const teamSection = await view.findByTestId("team-role-skills-section");
+    await waitFor(() => {
+      expect(within(teamSection).queryByText(en.skillEditors.unavailable)).toBeNull();
+    });
+
+    const sideFindingsBox = within(teamSection).getByLabelText(/side-findings/i) as HTMLInputElement;
+    fireEvent.click(sideFindingsBox);
+    fireEvent.click(within(teamSection).getByRole("button", { name: en.skillEditors.preview }));
+
+    await waitFor(() => {
+      expect(harness.rpc.skills_resolve).toHaveBeenCalledTimes(1);
+    });
+    const roleResolveArg = harness.rpc.skills_resolve.mock.calls[0]![0] as SkillsRequestV1;
+    const workerUnit = roleResolveArg.units.find((u) => u.role === "worker");
+    const reviewerUnit = roleResolveArg.units.find((u) => u.role === "reviewer");
+    expect(workerUnit?.extraSkills).toEqual(["tdd", "side-findings"]);
+    expect(reviewerUnit?.extraSkills).toEqual([]);
+    const teamResolvedList = within(teamSection).getByRole("list", { name: en.skillEditors.effective });
+    expect(teamResolvedList.textContent).toContain("side-findings");
+    expect(harness.rpc.profiles_update).not.toHaveBeenCalled();
+
+    // 2. Project preview with unsaved draft
+    fireEvent.click(view.getByTestId("tab-button-projects"));
+    const projectSection = await view.findByTestId("project-skills-section");
+    await waitFor(() => {
+      expect(within(projectSection).queryByText(en.skillEditors.unavailable)).toBeNull();
+    });
+
+    const tddBox = within(projectSection).getByLabelText(/^tdd/i) as HTMLInputElement;
+    fireEvent.click(tddBox);
+    fireEvent.click(within(projectSection).getByRole("button", { name: en.skillEditors.preview }));
+
+    await waitFor(() => {
+      expect(harness.rpc.skills_resolve).toHaveBeenCalledTimes(2);
+    });
+    const projectResolveArg = harness.rpc.skills_resolve.mock.calls[1]![0] as SkillsRequestV1;
+    expect(projectResolveArg.bbProjectId).toBe("alpha-project");
+    expect(projectResolveArg.environmentId).toBe("portable-package");
+    expect(projectResolveArg.units[0]?.extraSkills).toEqual(["side-findings", "tdd"]);
+    const projectResolvedList = within(projectSection).getByRole("list", { name: en.skillEditors.effective });
+    expect(projectResolvedList.textContent).toContain("tdd");
+    expect(harness.rpc.profiles_update).not.toHaveBeenCalled();
+  });
+
+  it("exposes previewProject RPC failures in projectSkills.error and forwards explicit environmentId (BBP-145)", async () => {
+    const harness = makeIntegrationHarness();
+    harness.rpc.skills_resolve = vi.fn(() => Promise.reject(new Error("Catalog unavailable for preview")));
+
+    let latestProjectSkills: ReturnType<typeof useSkillProfiles>["projectSkills"];
+    function Probe() {
+      const hook = useSkillProfiles();
+      latestProjectSkills = hook.projectSkills;
+      return <div data-testid="probe-error">{hook.projectSkills?.error ?? ""}</div>;
+    }
+
+    const view = renderSlot(
+      {
+        id: "probe-skills",
+        title: "Probe",
+        component: () => (
+          <HarnessProvider>
+            <Probe />
+          </HarnessProvider>
+        ),
+      } as never,
+      {} as never,
+      { rpc: harness.rpc as never },
+    );
+
+    await waitFor(() => {
+      expect(latestProjectSkills).toBeDefined();
+    });
+
+    latestProjectSkills!.onPreview(
+      "proj_demo",
+      { selected: ["tdd", "tdd", "../bad"], env: { program: "", args: [] } },
+      "env_custom_1",
+    );
+
+    await waitFor(() => {
+      expect(view.getByTestId("probe-error").textContent).toContain("Catalog unavailable for preview");
+    });
+
+    expect(harness.rpc.skills_resolve).toHaveBeenCalledWith(
+      expect.objectContaining({
+        bbProjectId: "proj_demo",
+        environmentId: "env_custom_1",
+        units: [expect.objectContaining({ extraSkills: ["tdd"] })],
+      }),
+    );
+  });
+
+  it("resolves real project portable preview end-to-end via createHarnessService without calling bb environment show (BBP-145)", async () => {
+    const kvMap = new Map<string, unknown>();
+    const kv: KvLike = {
+      async get<T>(key: string) { return kvMap.get(key) as T | undefined; },
+      async set(key, value) { kvMap.set(key, structuredClone(value)); },
+    };
+    const store = createHarnessStore(kv);
+    const bbJsonSpy = vi.fn(() => Promise.reject(new Error("bb environment show should not be called for portable-package")));
+    const service = createHarnessService({
+      store,
+      pluginDir: process.cwd(),
+      runBbJson: bbJsonSpy,
+    });
+
+    await service.profiles_update({
+      expectedRevision: 0,
+      patch: {
+        projects: {
+          proj_demo: {
+            skills: { always: ["side-findings"], byDomain: {} },
+          },
+        },
+      },
+    });
+
+    const resolved = await service.skills_resolve({
+      version: 1,
+      bbProjectId: "proj_demo",
+      environmentId: "portable-package",
+      units: [
+        {
+          unitKey: "preview:proj_demo",
+          role: "worker",
+          kind: "code",
+          tier: "T2",
+          domain: "general",
+          providerId: "generic",
+          isBug: false,
+          extraSkills: ["tdd"],
+        },
+      ],
+    });
+
+    expect(bbJsonSpy).not.toHaveBeenCalled();
+    expect(resolved.bbProjectId).toBe("proj_demo");
+    const unit = resolved.units[0];
+    expect(unit && "skills" in unit).toBe(true);
+    if (unit && "skills" in unit) {
+      const names = unit.skills.map((s) => s.name);
+      expect(names).toContain("global-agent-guardrails");
+      expect(names).toContain("side-findings");
+      expect(names).toContain("tdd");
+    }
+
+    // Non-portable environmentId remains strict and fails closed via loadSkillCatalog / bbJsonRunner
+    await expect(
+      service.skills_resolve({
+        version: 1,
+        bbProjectId: "proj_demo",
+        environmentId: "env_real_1",
+        units: [
+          {
+            unitKey: "preview:proj_demo",
+            role: "worker",
+            kind: "code",
+            tier: "T2",
+            domain: "general",
+            providerId: "generic",
+            isBug: false,
+            extraSkills: [],
+          },
+        ],
+      }),
+    ).rejects.toThrow();
+    expect(bbJsonSpy).toHaveBeenCalled();
+  });
+
+  it("allows draft extraSkills from a valid real-environment catalog during preview while keeping normal resolution strict (BBP-145/BBP-147)", async () => {
+    const dir = await mkdtemp(join(tmpdir(), "harness-real-env-preview-"));
+    try {
+      const envRoot = join(dir, "env-demo");
+      const pluginRoot = join(dir, "plugin");
+      await mkdir(envRoot, { recursive: true });
+      const slugs = ["global-agent-guardrails", "side-findings", "tdd", "cross-review"] as const;
+      for (const slug of slugs) {
+        await mkdir(join(pluginRoot, "skills", slug), { recursive: true });
+        await writeFile(
+          join(pluginRoot, "skills", slug, "SKILL.md"),
+          `---\nname: ${slug}\ndescription: Bundled ${slug}\n---\n# ${slug}\n`,
+          "utf8",
+        );
+      }
+
+      const runBbJson = vi.fn(async (args: string[]) => {
+        if (args[0] === "environment" && args[1] === "show" && args[2] === "env_demo") {
+          return JSON.stringify({
+            id: "env_demo",
+            projectId: "proj_demo",
+            hostId: "host-local-1",
+            path: envRoot,
+            status: "ready",
+          });
+        }
+        if (args[0] === "skill" && args[1] === "list") {
+          return JSON.stringify({
+            skills: slugs.map((slug) => ({
+              id: `plugin:${slug}`,
+              name: slug,
+              scope: "plugin",
+              providers: [],
+              filePath: join(pluginRoot, "skills", slug, "SKILL.md"),
+            })),
+          });
+        }
+        throw new Error(`Unexpected bb call: ${args.join(" ")}`);
+      });
+
+      const kvMap = new Map<string, unknown>();
+      const kv: KvLike = {
+        async get<T>(key: string) { return kvMap.get(key) as T | undefined; },
+        async set(key, value) { kvMap.set(key, structuredClone(value)); },
+      };
+      const store = createHarnessStore(kv);
+      const service = createHarnessService({
+        store,
+        pluginDir: pluginRoot,
+        runBbJson,
+        localHostId: "host-local-1",
+      });
+
+      await service.profiles_update({
+        expectedRevision: 0,
+        patch: {
+          projects: {
+            proj_demo: {
+              skills: { always: ["side-findings"], byDomain: {} },
+            },
+          },
+        },
+      });
+
+      // Preview unit on real environment accepts draft extra skill present in the loaded catalog
+      const previewResult = await service.skills_resolve({
+        version: 1,
+        bbProjectId: "proj_demo",
+        environmentId: "env_demo",
+        units: [
+          {
+            unitKey: "preview:proj_demo",
+            role: "worker",
+            kind: "code",
+            tier: "T2",
+            domain: "general",
+            providerId: "generic",
+            isBug: false,
+            extraSkills: ["cross-review"],
+          },
+        ],
+      });
+
+      expect(runBbJson).toHaveBeenCalledWith(["environment", "show", "env_demo", "--json"]);
+      const previewUnit = previewResult.units[0];
+      expect(previewUnit && "skills" in previewUnit).toBe(true);
+      if (previewUnit && "skills" in previewUnit) {
+        const names = previewUnit.skills.map((s) => s.name);
+        expect(names).toContain("global-agent-guardrails");
+        expect(names).toContain("side-findings");
+        expect(names).toContain("tdd");
+        expect(names).toContain("cross-review");
+      }
+
+      // Normal (non-preview) unit on the same real environment keeps strict default-deny extraSkills policy
+      const normalResult = await service.skills_resolve({
+        version: 1,
+        bbProjectId: "proj_demo",
+        environmentId: "env_demo",
+        units: [
+          {
+            unitKey: "u1",
+            role: "worker",
+            kind: "code",
+            tier: "T2",
+            domain: "general",
+            providerId: "generic",
+            isBug: false,
+            extraSkills: ["cross-review"],
+          },
+        ],
+      });
+
+      const normalUnit = normalResult.units[0];
+      expect(normalUnit && "error" in normalUnit).toBe(true);
+      if (normalUnit && "error" in normalUnit) {
+        expect(normalUnit.error.code).toBe("skill_forbidden");
+      }
+    } finally {
+      await rm(dir, { recursive: true, force: true });
+    }
   });
 });
