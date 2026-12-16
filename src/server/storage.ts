@@ -34,8 +34,9 @@ import {
   type ReleaseTrainStore,
 } from "../release-train/schema";
 import {
-  applyProfilePatch, createDefaultProfileStore, createProfileStoreSchemas,
+  applyProfilePatch, createDefaultProfileStore,
   ProfileRevisionConflictError, ProfileStoreInvalidError, PROFILES_KEY,
+  sanitizeProfilesForRuntime, StoredProfileStoreV1Schema,
   type DevServerCommandAdapter, type ProfilePatch, type ProfileStoreV1,
 } from "./project-profiles";
 
@@ -585,7 +586,6 @@ export interface HarnessStoreOptions {
 }
 
 export function createHarnessStore(kv: KvLike, onChanged?: (topic: string) => void, options?: HarnessStoreOptions) {
-  const profileSchemas = createProfileStoreSchemas(options?.devServerAdapter);
   const capacityLock: CapacityLockAdapter | undefined = options?.capacityLock
     ?? (options?.capacityLockDir
       ? createFileInterprocessLock(options.capacityLockDir, {
@@ -806,24 +806,27 @@ export function createHarnessStore(kv: KvLike, onChanged?: (topic: string) => vo
     getReleaseTrainConfig,
     setReleaseTrainConfig,
     async readProfiles(): Promise<ProfileStoreV1> {
-      const parsed = profileSchemas.ProfileStoreV1Schema.safeParse(await kv.get(PROFILES_KEY));
-      return parsed.success ? parsed.data : createDefaultProfileStore();
+      const parsed = StoredProfileStoreV1Schema.safeParse(await kv.get(PROFILES_KEY));
+      return parsed.success
+        ? sanitizeProfilesForRuntime(parsed.data, options?.devServerAdapter)
+        : createDefaultProfileStore();
     },
     updateProfiles(expectedRevision: number, patch: ProfilePatch): Promise<ProfileStoreV1> {
       const prev = profileWriteQueues.get(kv) ?? Promise.resolve();
       const run = prev.then(async () => {
         const raw = await kv.get(PROFILES_KEY);
-        const parsed = profileSchemas.ProfileStoreV1Schema.safeParse(raw);
+        const parsed = StoredProfileStoreV1Schema.safeParse(raw);
         if (raw !== undefined && !parsed.success) throw new ProfileStoreInvalidError();
         const current = parsed.success ? parsed.data : createDefaultProfileStore();
         if (current.revision !== expectedRevision) throw new ProfileRevisionConflictError(expectedRevision, current.revision);
-        const next = profileSchemas.ProfileStoreV1Schema.parse({
+        const next = StoredProfileStoreV1Schema.parse({
           ...applyProfilePatch(current, patch, options?.devServerAdapter),
           revision: current.revision + 1,
         });
         const bytes = Buffer.byteLength(JSON.stringify(next), "utf8");
         if (bytes > KV_VALUE_LIMIT) throw new Error(`Profile store exceeds KV value limit (${bytes} > ${KV_VALUE_LIMIT} bytes).`);
-        return write(PROFILES_KEY, "profiles", next);
+        await write(PROFILES_KEY, "profiles", next);
+        return sanitizeProfilesForRuntime(next, options?.devServerAdapter);
       });
       profileWriteQueues.set(kv, run.then(() => undefined, () => undefined));
       return run;

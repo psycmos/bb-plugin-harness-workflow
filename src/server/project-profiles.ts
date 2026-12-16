@@ -88,15 +88,49 @@ export const ProfileRolesSchema = z.strictObject({
   worker: idList, reviewer: idList, integrator: idList, planner: idList,
 });
 
+/** Structural devServer validation independent of runtime adapter authorization. */
+export const StoredDevServerSchema = z.strictObject({
+  mode: z.literal("shared-singleton"),
+  start: CommandSpecSchema,
+  healthPath: z.string().max(256),
+  visualProof: z.literal("composite-gate"),
+  domains: z.array(idSchema).max(64),
+}).superRefine((server, ctx) => {
+  const issue = (path: (string | number)[], message: string) => ctx.addIssue({ code: "custom", path, message });
+  const { program, args } = server.start;
+  if (/[\\/\s]/.test(program)) {
+    issue(["start", "program"], "Program must be a bare executable name without path separators or whitespace");
+  }
+  const ports = args.filter((arg) => arg.includes(PORT_PLACEHOLDER));
+  if (ports.length !== 1 || ports[0] !== PORT_PLACEHOLDER) {
+    issue(["start", "args"], `Exactly one standalone ${PORT_PLACEHOLDER} argument is required`);
+  }
+  args.forEach((arg, index) => {
+    if (!isSafeAdapterArg(arg)) {
+      issue(["start", "args", index], "Argument is not allowed by the approved dev-server adapter");
+    }
+  });
+  const path = server.healthPath;
+  if (!path.startsWith("/") || path.startsWith("//") || /[?#\\\s\0-\x1f]/.test(path) || hasTraversal(path)) {
+    issue(["healthPath"], "healthPath must be a relative path without authority, query or fragment");
+  }
+});
+
+export const StoredProjectProfileSchema = z.strictObject({
+  skills: z.strictObject({ always: idList, byDomain: z.record(idSchema, idList) }),
+  devServer: StoredDevServerSchema.optional(),
+});
+
+export const StoredProfileStoreV1Schema = z.strictObject({
+  version: z.literal(1),
+  revision: z.int().min(0),
+  roles: ProfileRolesSchema,
+  projects: z.record(idSchema, StoredProjectProfileSchema),
+});
+
 export function createDevServerSchema(adapter?: DevServerCommandAdapter) {
   const validAdapter = isValidDevServerAdapter(adapter) ? adapter : undefined;
-  return z.strictObject({
-    mode: z.literal("shared-singleton"),
-    start: CommandSpecSchema,
-    healthPath: z.string().max(256),
-    visualProof: z.literal("composite-gate"),
-    domains: z.array(idSchema).max(64),
-  }).superRefine((server, ctx) => {
+  return StoredDevServerSchema.superRefine((server, ctx) => {
     const issue = (path: (string | number)[], message: string) => ctx.addIssue({ code: "custom", path, message });
     const { program, args } = server.start;
     if (!validAdapter) {
@@ -105,19 +139,6 @@ export function createDevServerSchema(adapter?: DevServerCommandAdapter) {
       issue(["start", "program"], "Program is not part of the approved dev-server adapter");
     } else if (!validAdapter.grammars.some((g) => matchesAdapterGrammar(g, program, args))) {
       issue(["start", "args"], "Arguments do not match the approved dev-server adapter grammar");
-    }
-    const ports = args.filter((arg) => arg.includes(PORT_PLACEHOLDER));
-    if (ports.length !== 1 || ports[0] !== PORT_PLACEHOLDER) {
-      issue(["start", "args"], `Exactly one standalone ${PORT_PLACEHOLDER} argument is required`);
-    }
-    args.forEach((arg, index) => {
-      if (!isSafeAdapterArg(arg)) {
-        issue(["start", "args", index], "Argument is not allowed by the approved dev-server adapter");
-      }
-    });
-    const path = server.healthPath;
-    if (!path.startsWith("/") || path.startsWith("//") || /[?#\\\s\0-\x1f]/.test(path) || hasTraversal(path)) {
-      issue(["healthPath"], "healthPath must be a relative path without authority, query or fragment");
     }
   });
 }
@@ -181,16 +202,61 @@ export class ProfileStoreInvalidError extends Error {
   }
 }
 
+/**
+ * Returns a runtime view of stored profiles preserving revision, roles and skills,
+ * keeping devServer only when authorized by the currently bound adapter (fail-closed).
+ */
+export function sanitizeProfilesForRuntime(
+  stored: ProfileStoreV1,
+  adapter?: DevServerCommandAdapter,
+): ProfileStoreV1 {
+  const devServerSchema = createDevServerSchema(adapter);
+  const projects: ProfileStoreV1["projects"] = {};
+  for (const [id, profile] of Object.entries(stored.projects)) {
+    const skills = { always: [...profile.skills.always], byDomain: structuredClone(profile.skills.byDomain) };
+    if (profile.devServer !== undefined && devServerSchema.safeParse(profile.devServer).success) {
+      projects[id] = { skills, devServer: structuredClone(profile.devServer) };
+    } else {
+      projects[id] = { skills };
+    }
+  }
+  return {
+    version: stored.version,
+    revision: stored.revision,
+    roles: {
+      worker: [...stored.roles.worker],
+      reviewer: [...stored.roles.reviewer],
+      integrator: [...stored.roles.integrator],
+      planner: [...stored.roles.planner],
+    },
+    projects,
+  };
+}
+
 export function applyProfilePatch(
   current: ProfileStoreV1,
   patchInput: ProfilePatch,
   adapter?: DevServerCommandAdapter,
 ): ProfileStoreV1 {
-  const patch = createProfileStoreSchemas(adapter).ProfilePatchSchema.parse(patchInput);
+  const schemas = createProfileStoreSchemas(adapter);
+  const patch = schemas.ProfilePatchSchema.parse(patchInput);
   const projects = { ...current.projects };
   for (const [id, profile] of Object.entries(patch.projects ?? {})) {
-    if (profile === null) delete projects[id];
-    else projects[id] = profile;
+    if (profile === null) {
+      delete projects[id];
+      continue;
+    }
+    const existingDevServer = current.projects[id]?.devServer;
+    if (
+      profile.devServer === undefined
+      && existingDevServer !== undefined
+      && !schemas.DevServerSchema.safeParse(existingDevServer).success
+    ) {
+      // Preserve structurally valid stored devServer while hidden from the caller (adapter absent or changed).
+      projects[id] = { ...profile, devServer: existingDevServer };
+    } else {
+      projects[id] = profile;
+    }
   }
   return {
     ...current,
