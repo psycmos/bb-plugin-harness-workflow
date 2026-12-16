@@ -109,6 +109,37 @@ import {
   type ReleaseTrainStatusEntry,
   type ReleaseTrainTimerScheduler,
 } from "./src/release-train";
+import {
+  CapacityPolicyV1Schema,
+  type CapacitySample as PolicyCapacitySample,
+} from "./src/engine/capacity-policy";
+import {
+  CapacityControlInputSchema,
+  CapacityDecideInputSchema,
+  CapacityStatusInputSchema,
+  CapacityUpdateInputSchema,
+  createCapacityService,
+  type CapacityEngineLimits,
+} from "./src/server/capacity-service";
+import {
+  createCapacityRuntime,
+  createServerOneShotTimerScheduler,
+  type CapacityCommandRunner,
+  type CapacityCursorStore,
+  type CapacityRuntimeDeps,
+  type CapacityRuntimeStartOptions,
+  type NativeEventBus,
+  type RegisteredConsumerExecutor,
+} from "./src/server/capacity-runtime";
+import {
+  readCapacitySample,
+  type AuthorizedRootInput,
+  type CapacitySample as SensorCapacitySample,
+  type CapacitySensorsDeps,
+} from "./src/server/capacity-sensors";
+import { SafeHostIdSchema } from "./src/server/storage";
+import type { IntakeTimerScheduler, IntakeWakeReason } from "./src/server/intake-tick";
+import type { CapacityStatusResponse } from "./src/ui/shared";
 
 const integrationSchema = z.object({
   id: z.enum(["crew", "firstmate-crew", "account-pool-balanced", "graph-studio"]),
@@ -407,7 +438,7 @@ const preparedDispatchSchema = z.discriminatedUnion("ready", [
   z.object({
     ...preparedFields,
     ready: z.literal(false),
-    blockedBy: DispatchBlockedReasonSchema,
+    blockedBy: z.union([DispatchBlockedReasonSchema, z.literal("capacity-draining")]),
     reason: z.string(),
     triage: DispatchTriageRecordSchema.nullable(),
   }),
@@ -486,6 +517,131 @@ function parseSpawnedThreadId(response: string | { stdout: string }) {
 const spawnedUnitSchema = z.object({ unitId: z.string(), threadId: z.string() });
 const spawnFailureSchema = z.object({
   unitId: z.string(), error: z.string(), code: z.literal("untracked-spawn").optional(),
+});
+
+const capacitySignalQualitySchema = z.enum(["ok", "unsupported", "unknown"]);
+const capacityPoolPhaseCapSchema = z.object({
+  poolKey: z.string(),
+  usedPercent: z.number().nullable(),
+  readyAccounts: z.number(),
+  workerCap: z.number().nullable().optional(),
+  reviewCap: z.number().nullable().optional(),
+  continuationCap: z.number().nullable().optional(),
+  quality: capacitySignalQualitySchema.optional(),
+});
+const capacityVolumeSampleSchema = z.object({
+  id: z.string(),
+  free: z.number().nullable(),
+  total: z.number().nullable(),
+  quality: capacitySignalQualitySchema.optional(),
+});
+const capacitySampleViewSchema = z.object({
+  sampleId: z.string().optional(),
+  hostId: z.string().optional(),
+  observedAtMs: z.number().nullable(),
+  cpu: z.object({
+    load1: z.number().nullable(),
+    cores: z.number().nullable(),
+    ratio: z.number().nullable(),
+    quality: capacitySignalQualitySchema.optional(),
+  }),
+  ram: z.object({
+    available: z.number().nullable(),
+    total: z.number().nullable(),
+    quality: capacitySignalQualitySchema.optional(),
+  }),
+  volumes: z.array(capacityVolumeSampleSchema),
+  pids: z.object({
+    current: z.number().nullable(),
+    max: z.number().nullable(),
+    quality: capacitySignalQualitySchema.optional(),
+  }),
+  bb: z.object({
+    globalLimit: z.number().nullable(),
+    hostLimit: z.number().nullable(),
+    globalUsed: z.number().nullable(),
+    hostUsed: z.number().nullable(),
+    complete: z.boolean().optional(),
+    quality: capacitySignalQualitySchema.optional(),
+  }),
+  pools: z.array(capacityPoolPhaseCapSchema),
+  quality: z.union([
+    capacitySignalQualitySchema,
+    z.object({
+      overall: capacitySignalQualitySchema,
+      cpu: capacitySignalQualitySchema.optional(),
+      ram: capacitySignalQualitySchema.optional(),
+      disk: capacitySignalQualitySchema.optional(),
+      pids: capacitySignalQualitySchema.optional(),
+      bb: capacitySignalQualitySchema.optional(),
+      pools: capacitySignalQualitySchema.optional(),
+    }),
+  ]),
+});
+const capacityQueueItemSchema = z.object({
+  id: z.string(),
+  phase: z.enum(["worker", "review", "continuation"]).optional(),
+  reason: z.string().optional(),
+  poolKey: z.string().optional(),
+});
+const capacityQueueSummarySchema = z.object({
+  ready: z.number(),
+  running: z.number(),
+  held: z.number(),
+  complete: z.boolean().optional(),
+  heldByReason: z.record(z.string(), z.number()).optional(),
+  items: z.object({
+    ready: z.array(capacityQueueItemSchema).optional(),
+    running: z.array(capacityQueueItemSchema).optional(),
+    held: z.array(capacityQueueItemSchema).optional(),
+  }).optional(),
+});
+const capacityDecisionViewSchema = z.object({
+  epoch: z.number(),
+  grants: z.union([z.number(), z.array(z.unknown()).readonly()]),
+  held: z.union([z.number(), z.array(z.unknown()).readonly()]),
+  reason: z.string().nullable(),
+  expiresAtMs: z.number().nullable(),
+});
+const capacityDrainProgressSchema = z.object({
+  activeCount: z.number().nullable(),
+  targetCount: z.number(),
+  complete: z.boolean(),
+});
+const capacityStatusResponseSchema = z.object({
+  version: z.literal(1),
+  hostId: z.string(),
+  revision: z.number().int().min(0),
+  policy: CapacityPolicyV1Schema,
+  sample: capacitySampleViewSchema.nullable(),
+  limits: z.object({
+    maxRuns: z.number(),
+    maxWorkers: z.number(),
+    poolCaps: z.record(
+      z.string(),
+      z.union([
+        z.number(),
+        z.object({
+          worker: z.number().optional(),
+          review: z.number().optional(),
+          continuation: z.number().optional(),
+        }),
+      ]),
+    ),
+  }),
+  queue: capacityQueueSummarySchema,
+  decision: capacityDecisionViewSchema.nullable(),
+  drain: capacityDrainProgressSchema.optional(),
+});
+const capacityDecideResultSchema = z.object({
+  version: z.literal(1),
+  hostId: z.string(),
+  revision: z.number().int().min(0),
+  epoch: z.number().int().min(0),
+  grants: z.array(z.unknown()),
+  held: z.array(z.unknown()),
+  reason: z.string(),
+  expiresAtMs: z.number().nullable(),
 });
 
 export const rpcContract = defineRpcContract({
@@ -967,6 +1123,22 @@ export const rpcContract = defineRpcContract({
   skills_resolve: {
     input: SkillsRequestV1Schema,
     output: SkillsResultV1Schema,
+  },
+  capacity_status: {
+    input: CapacityStatusInputSchema,
+    output: capacityStatusResponseSchema,
+  },
+  capacity_update: {
+    input: CapacityUpdateInputSchema,
+    output: capacityStatusResponseSchema,
+  },
+  capacity_control: {
+    input: CapacityControlInputSchema,
+    output: capacityStatusResponseSchema,
+  },
+  capacity_decide: {
+    input: CapacityDecideInputSchema,
+    output: capacityDecideResultSchema,
   },
 });
 
@@ -2793,6 +2965,119 @@ async function defaultFetchOpenPrsGraphQl(params: {
   return { prs, scanComplete: !hasNextPage, hasNextPage };
 }
 
+export interface HarnessCapacityDeps {
+  hostId?: string;
+  authorizedHostIds?: readonly string[];
+  engineLimits?: Partial<CapacityEngineLimits>;
+  maxSampleAgeMs?: number;
+  readSample?: (hostId: string) => Promise<SensorCapacitySample | null>;
+  sensorsDeps?: CapacitySensorsDeps;
+  authorizedRoots?: readonly AuthorizedRootInput[];
+  executor?: RegisteredConsumerExecutor | null;
+  resolveExecutor?: (hostId: string) => RegisteredConsumerExecutor | null | Promise<RegisteredConsumerExecutor | null>;
+  commandRunner?: CapacityCommandRunner;
+  timerScheduler?: IntakeTimerScheduler;
+  events?: NativeEventBus | null;
+  cursorStore?: CapacityCursorStore | null;
+  decide?: CapacityRuntimeDeps["decide"];
+  claimIntent?: CapacityRuntimeDeps["claimIntent"];
+  ackIntent?: CapacityRuntimeDeps["ackIntent"];
+  markClaimUncertain?: CapacityRuntimeDeps["markClaimUncertain"];
+  reconcileClaims?: CapacityRuntimeDeps["reconcileClaims"];
+  debounceMs?: number;
+  maxDebounceMs?: number;
+  pollIntervalMs?: number;
+  minPollIntervalMs?: number;
+  maxPollIntervalMs?: number;
+  maxSnapshotAgeMs?: number;
+  maxClockSkewMs?: number;
+  maxPlanAgeMs?: number;
+  commandTimeoutMs?: number;
+  maxResponseBytes?: number;
+  eligibleLabel?: string;
+  onSecurityRejection?: (reason: string, detail: Record<string, unknown>) => void;
+  onError?: (error: unknown, phase: string) => void;
+}
+
+function resolveSafeCapacityHostId(raw?: string | null): string {
+  const trimmed = raw?.trim();
+  if (trimmed && SafeHostIdSchema.safeParse(trimmed).success) {
+    return trimmed;
+  }
+  return "local-host";
+}
+
+function toPolicyCapacitySample(sample: SensorCapacitySample): PolicyCapacitySample {
+  const cpu =
+    sample.cpu &&
+    typeof sample.cpu.load1 === "number" &&
+    typeof sample.cpu.cores === "number" &&
+    typeof sample.cpu.ratio === "number"
+      ? { load1: sample.cpu.load1, cores: sample.cpu.cores, ratio: sample.cpu.ratio }
+      : null;
+  const ram =
+    sample.ram &&
+    typeof sample.ram.available === "number" &&
+    typeof sample.ram.total === "number"
+      ? { available: sample.ram.available, total: sample.ram.total }
+      : null;
+  const pids =
+    sample.pids &&
+    typeof sample.pids.current === "number" &&
+    typeof sample.pids.max === "number"
+      ? { current: sample.pids.current, max: sample.pids.max }
+      : null;
+  const volumes = Array.isArray(sample.volumes)
+    ? sample.volumes.filter(
+        (v) => v && typeof v.id === "string" && typeof v.free === "number" && typeof v.total === "number",
+      )
+    : [];
+  return {
+    sampleId: sample.sampleId,
+    hostId: sample.hostId,
+    observedAtMs: sample.observedAtMs,
+    cpu,
+    ram,
+    volumes,
+    pids,
+    bb: sample.bb ?? null,
+    pools: sample.pools,
+    quality: sample.quality
+      ? {
+          cpu: sample.quality.cpu,
+          ram: sample.quality.ram,
+          disk: sample.quality.volumes,
+          pids: sample.quality.pids,
+          bb: sample.quality.bb,
+        }
+      : undefined,
+  };
+}
+
+function normalizeCapacityDrainProgress(response: CapacityStatusResponse): CapacityStatusResponse {
+  if (!response.drain) return response;
+  const inventoryComplete = Boolean(
+    response.sample !== null &&
+    response.sample.bb.complete === true &&
+    response.queue.complete !== false,
+  );
+  const observedHostUsed = typeof response.sample?.bb.hostUsed === "number"
+    ? response.sample.bb.hostUsed
+    : null;
+  const activeCount = inventoryComplete
+    ? Math.max(response.queue.running, observedHostUsed ?? 0)
+    : null;
+  const complete = inventoryComplete && activeCount !== null && activeCount <= response.drain.targetCount;
+  return {
+    ...response,
+    drain: {
+      activeCount,
+      targetCount: response.drain.targetCount,
+      complete,
+    },
+  };
+}
+
 export function createHarnessService({
   store, probe = { listPlugins: async () => [] }, defaultLocale = "en",
   spawnThread = spawnBbThread, tellThread = tellBbThread, pluginDir = resolvePluginDir(),
@@ -2817,6 +3102,7 @@ export function createHarnessService({
   localHostId = process.env.BB_HOST_ID?.trim() || undefined,
   skillCatalogAuthorizedRoots,
   skillCatalogHomeDir,
+  capacityDeps,
 }: {
   store: ReturnType<typeof createHarnessStore>;
   probe?: BbRuntimeProbe;
@@ -2856,6 +3142,8 @@ export function createHarnessService({
   skillCatalogAuthorizedRoots?: AuthorizedSkillRoots;
   /** Optional home directory override for contextual skill catalog discovery. */
   skillCatalogHomeDir?: string;
+  /** Optional host capacity service & runtime dependencies. */
+  capacityDeps?: HarnessCapacityDeps;
 }) {
   const releaseTrainStorageDir = storageDir?.trim() || join(tmpdir(), "bb-harness-release-train", randomUUID());
   const releaseTrainRepos = new Map<string, { repo: string; projectName?: string }>();
@@ -2867,6 +3155,118 @@ export function createHarnessService({
   const prFeedbackLedgerPath = join(releaseTrainStorageDir, "release-train", "pr-feedback-ledger.json");
   const prScanTimeoutMs = prSourceDeps?.scanTimeoutMs ?? PR_SCAN_TIMEOUT_MS;
   const rtGitRunner = releaseTrainDeps?.gitRunner ?? defaultGitRunner;
+  const capacityHostId = resolveSafeCapacityHostId(capacityDeps?.hostId ?? localHostId);
+
+  async function resolveCapacityAuthorizedRoots(): Promise<AuthorizedRootInput[]> {
+    const roots: AuthorizedRootInput[] = [];
+    const seen = new Set<string>();
+    const addRoot = (entry: AuthorizedRootInput | null | undefined) => {
+      if (!entry) return;
+      const p = typeof entry === "string" ? entry.trim() : entry.path.trim();
+      if (!p || !isAbsolute(p) || seen.has(p)) return;
+      seen.add(p);
+      roots.push(typeof entry === "string" ? p : { ...entry, path: p });
+    };
+    for (const root of capacityDeps?.authorizedRoots ?? []) {
+      addRoot(root);
+    }
+    for (const info of releaseTrainRepos.values()) {
+      addRoot(info.repo);
+    }
+    try {
+      const team = await store.getTeam();
+      for (const proj of Object.values(team.discoveryProjects ?? {})) {
+        addRoot(proj.repo);
+      }
+    } catch {
+      // Best-effort team root lookup
+    }
+    try {
+      const discovered = await listDiscoveredProjects();
+      for (const proj of discovered.projects ?? []) {
+        addRoot(proj.repo);
+      }
+    } catch {
+      // Best-effort BB project discovery lookup
+    }
+    return roots;
+  }
+
+  const readCapacitySampleForHost = capacityDeps?.readSample
+    ? capacityDeps.readSample
+    : capacityDeps?.sensorsDeps
+      ? async (hostId: string) => {
+          const roots = await resolveCapacityAuthorizedRoots();
+          return readCapacitySample({ hostId, roots, now }, capacityDeps.sensorsDeps!);
+        }
+      : undefined;
+
+  const capacityService = createCapacityService({
+    store,
+    hostId: capacityHostId,
+    authorizedHostIds: capacityDeps?.authorizedHostIds,
+    engineLimits: capacityDeps?.engineLimits,
+    maxSampleAgeMs: capacityDeps?.maxSampleAgeMs,
+    now,
+    readSample: readCapacitySampleForHost,
+  });
+
+  const capacityTimerScheduler: IntakeTimerScheduler =
+    capacityDeps?.timerScheduler ?? createServerOneShotTimerScheduler();
+
+  const capacityRuntime = createCapacityRuntime({
+    hostId: capacityHostId,
+    executor: capacityDeps?.executor,
+    resolveExecutor: capacityDeps?.resolveExecutor,
+    readPolicy: async (hostId) => {
+      const legacy = await store.getStoredLegacyExecutionPolicy().catch(() => null);
+      const { record } = await store.getCapacityConfig(hostId, legacy);
+      return {
+        version: 1 as const,
+        revision: record.policy.revision,
+        mode: record.policy.mode,
+        pumpEnabled: record.policy.pumpEnabled,
+        autoPlanEnabled: record.policy.autoPlanEnabled,
+      };
+    },
+    readFullCapacityPolicy: async (hostId) => {
+      const legacy = await store.getStoredLegacyExecutionPolicy().catch(() => null);
+      const { record } = await store.getCapacityConfig(hostId, legacy);
+      return record.policy;
+    },
+    readCapacitySample: async (hostId) => {
+      const sensorSample = readCapacitySampleForHost
+        ? await readCapacitySampleForHost(hostId)
+        : (await store.getCapacityTelemetry(hostId))?.sample ?? null;
+      if (!sensorSample || typeof sensorSample !== "object" || !("sampleId" in sensorSample)) {
+        return null;
+      }
+      return toPolicyCapacitySample(sensorSample as SensorCapacitySample);
+    },
+    timerScheduler: capacityTimerScheduler,
+    commandRunner: capacityDeps?.commandRunner,
+    events: capacityDeps?.events,
+    cursorStore: capacityDeps?.cursorStore,
+    decide: capacityDeps?.decide,
+    claimIntent: capacityDeps?.claimIntent,
+    ackIntent: capacityDeps?.ackIntent,
+    markClaimUncertain: capacityDeps?.markClaimUncertain,
+    reconcileClaims: capacityDeps?.reconcileClaims,
+    debounceMs: capacityDeps?.debounceMs,
+    maxDebounceMs: capacityDeps?.maxDebounceMs,
+    pollIntervalMs: capacityDeps?.pollIntervalMs,
+    minPollIntervalMs: capacityDeps?.minPollIntervalMs,
+    maxPollIntervalMs: capacityDeps?.maxPollIntervalMs,
+    maxSnapshotAgeMs: capacityDeps?.maxSnapshotAgeMs,
+    maxClockSkewMs: capacityDeps?.maxClockSkewMs,
+    maxPlanAgeMs: capacityDeps?.maxPlanAgeMs,
+    commandTimeoutMs: capacityDeps?.commandTimeoutMs,
+    maxResponseBytes: capacityDeps?.maxResponseBytes,
+    eligibleLabel: capacityDeps?.eligibleLabel,
+    nowMs: now,
+    onSecurityRejection: capacityDeps?.onSecurityRejection,
+    onError: capacityDeps?.onError,
+  });
 
   async function readPrFeedbackLedger(): Promise<Set<string>> {
     try {
@@ -4699,6 +5099,27 @@ export function createHarnessService({
       ]);
       const pendingVisits = (await Promise.all(pendingEntries.map(resolvePendingTaskVisit)))
         .flatMap(({ visit }) => visit ? [visit] : []);
+      if (manifest.operationKind === "new-wave") {
+        const legacyPolicy = await store.getStoredLegacyExecutionPolicy().catch(() => null);
+        const capCfg = await store.getCapacityConfig(capacityHostId, legacyPolicy).catch(() => null);
+        if (capCfg?.record.policy.mode === "draining") {
+          const reason = "Host capacity is draining: new manual and automatic admissions are blocked until drain completes or mode is resumed.";
+          return {
+            prepared: {
+              ready: false as const,
+              blockedBy: "capacity-draining" as const,
+              reason,
+              contextDecision: null,
+              triage: null,
+              validation: null,
+              excludedProviders: normalizeExcludedProviders(manifest.excludeProviders),
+              warnings: [reason],
+            },
+            receipt: null,
+            overrideApprovalId: null,
+          };
+        }
+      }
       const snapshot = await contextSnapshot(metrics, config, true);
       const evaluation = snapshot && evaluateContextBudget(snapshot, config, {
         operationKind: manifest.operationKind, overrideReason: manifest.overrideContextLimit,
@@ -6815,6 +7236,21 @@ export function createHarnessService({
         : basePolicy;
       return resolveSkillsV1(request, policy, catalogV1);
     },
+    async capacity_status(input: RpcInput<"capacity_status">) {
+      const response = await capacityService.capacity_status(input);
+      return normalizeCapacityDrainProgress(response);
+    },
+    async capacity_update(input: RpcInput<"capacity_update">) {
+      const response = await capacityService.capacity_update(input);
+      return normalizeCapacityDrainProgress(response);
+    },
+    async capacity_control(input: RpcInput<"capacity_control">) {
+      const response = await capacityService.capacity_control(input);
+      return normalizeCapacityDrainProgress(response);
+    },
+    async capacity_decide(input: RpcInput<"capacity_decide">) {
+      return capacityService.capacity_decide(input);
+    },
   };
 
   async function diagnostics() {
@@ -6849,6 +7285,11 @@ export function createHarnessService({
     scanPrSourcesOnce,
     startPrSourceScanner,
     stopPrSourceScanner,
+    startCapacityRuntime: (options?: CapacityRuntimeStartOptions) => capacityRuntime.start(options),
+    disposeCapacityRuntime: () => capacityRuntime.dispose(),
+    wakeCapacityRuntime: (reason?: IntakeWakeReason, options?: { readonly immediate?: boolean }) =>
+      capacityRuntime.wake(reason, options),
+    capacityHostId,
   };
 }
 
@@ -6876,6 +7317,8 @@ export default async function plugin(bb: BbPluginApi) {
   const {
     checkGuard, diagnostics, purgeMappedRoleOverrides, isWaveChildThread, setInteractionEventsState,
     scanPrSourcesOnce: _scanPrSourcesOnce, startPrSourceScanner, stopPrSourceScanner,
+    startCapacityRuntime, disposeCapacityRuntime, wakeCapacityRuntime: _wakeCapacityRuntime,
+    capacityHostId: _capacityHostId,
     ...handlers
   } = createHarnessService({
     store, pluginDir, probe: createBbRuntimeProbe(bb), defaultLocale: localeSchema.safeParse(defaultLocale).data,
@@ -7021,10 +7464,12 @@ export default async function plugin(bb: BbPluginApi) {
   });
   if (!process.env.VITEST) {
     startPrSourceScanner();
+    void startCapacityRuntime({ wakeImmediately: false }).catch(() => undefined);
   }
   bb.onDispose(async () => {
     active = false;
     stopPrSourceScanner();
+    await disposeCapacityRuntime();
     try { await unsubscribe(); } catch { /* Optional host subscription. */ }
   });
 }

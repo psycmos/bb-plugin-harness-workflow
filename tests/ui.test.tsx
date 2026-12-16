@@ -15,7 +15,8 @@ import { en } from "../src/i18n/en";
 import { pt } from "../src/i18n/pt";
 import { DEFAULT_EXECUTION_POLICY } from "../src/engine/model-catalog";
 import { TeamRoleSkillsSection } from "../src/ui/TeamTemplatesTab";
-import { rpcContract } from "../server";
+import { createHarnessService, rpcContract } from "../server";
+import { createHarnessStore, type KvLike } from "../src/server/storage";
 import { seedCascades, type Cascades } from "../src/engine/cascade";
 import { H4_SCHEDULING_DEFAULTS } from "../src/engine/catalog-data";
 import { loadPluginApp, renderSlot } from "@get-bb/plugin-sdk/testing/app";
@@ -185,6 +186,7 @@ function createBackend(options: {
   catalog?: { state: string; error: string | null };
   pendingCatalogOverrides?: Array<{ role: OverrideRoleId; modelId: string }>;
   applyTemplatePendingCatalogOverrides?: Array<{ role: OverrideRoleId; modelId: string }>;
+  capacityService?: Pick<ReturnType<typeof createHarnessService>, "capacity_status" | "capacity_update" | "capacity_control">;
 } = {}) {
   let locale: "en" | "pt" = options.locale ?? "en";
   let watchdogConfig = { ...DEFAULT_WATCHDOG_CONFIG };
@@ -454,6 +456,11 @@ function createBackend(options: {
       attentionItems = attentionItems.filter((entry) => entry.status === "open");
       return { removed, summary: attentionSummary() };
     }),
+    ...(options.capacityService ? {
+      capacity_status: vi.fn((input: { hostId?: string } | null) => options.capacityService!.capacity_status(input)),
+      capacity_update: vi.fn((input: never) => options.capacityService!.capacity_update(input)),
+      capacity_control: vi.fn((input: never) => options.capacityService!.capacity_control(input)),
+    } : {}),
   } as Record<string, ReturnType<typeof vi.fn> & ((input: never) => unknown)>;
   const track = Object.fromEntries(
     Object.entries(rpc).map(([method, handler]) => [
@@ -1666,6 +1673,81 @@ describe("Capacity & Guard", () => {
     const card = within(panel).getByTestId("pool-standalone");
     expect(within(card).getByText("Standalone")).toBeInTheDocument();
     expect(within(card).getByText(/works without account-pool-balanced/)).toBeInTheDocument();
+  });
+
+  it("wires HostCapacityPanel inside CapacityGuardTab to server RPCs with 6 tabs, partial telemetry, ready/paused/draining modes and revision conflict on drain", async () => {
+    const values = new Map<string, unknown>();
+    const kv: KvLike = {
+      async get<T>(key: string) { return values.get(key) as T | undefined; },
+      async set(key, value) { values.set(key, structuredClone(value)); },
+    };
+    const nowMs = 1_760_000_200_000;
+    const capacityService = createHarnessService({
+      store: createHarnessStore(kv),
+      localHostId: "host-ui-wire",
+      now: () => nowMs,
+      capacityDeps: {
+        readSample: async () => ({
+          sampleId: "smp_ui_wire_1",
+          hostId: "host-ui-wire",
+          observedAtMs: nowMs,
+          cpu: { load1: 1.2, cores: 8, ratio: 0.15 },
+          ram: { available: 10 * 1024 ** 3, total: 16 * 1024 ** 3 },
+          volumes: [{ id: "vol_ui", free: 120 * 1024 ** 3, total: 256 * 1024 ** 3 }],
+          pids: { current: null, max: null },
+          bb: { globalLimit: 22, hostLimit: 12, globalUsed: 2, hostUsed: 1 },
+          pools: [{ poolKey: "pool-main", state: "green", usedPercent: 30, readyCount: 2, exhausted: false }],
+          quality: {
+            host: "ok",
+            cpu: "ok",
+            ram: "ok",
+            volumes: "ok",
+            pids: "unsupported",
+            bb: "ok",
+            pools: "ok",
+            cgroup: "unsupported",
+            overall: "degraded",
+          },
+          blocked: false,
+          blockingReasons: [],
+        }),
+      },
+    });
+
+    const backend = createBackend({ capacityService });
+    const view = await mount(backend);
+
+    // No 7th tab: HostCapacityPanel lives inside Capacity & Guard
+    expect(view.getAllByRole("tab")).toHaveLength(6);
+
+    openTab(view, "guard");
+    const tabPanel = view.getByRole("tabpanel");
+    const capPanel = within(tabPanel).getByTestId("host-capacity-panel");
+
+    // Loads from server RPC with hostId, r0, Ready mode and partial telemetry (Unsupported badge for PIDs)
+    const pauseButton = await within(capPanel).findByRole("button", { name: en.hostCapacity.pauseIngestion });
+    expect(within(capPanel).getByText("host-ui-wire")).toBeInTheDocument();
+    expect(within(capPanel).getByText("r0")).toBeInTheDocument();
+    expect(within(capPanel).getAllByText(en.hostCapacity.modes.ready).length).toBeGreaterThan(0);
+    expect(within(capPanel).getAllByText(en.hostCapacity.quality.unsupported).length).toBeGreaterThan(0);
+
+    // Pause via UI control button -> r1 + Paused mode
+    fireEvent.click(pauseButton);
+    await waitFor(() => expect(within(capPanel).getByText("r1")).toBeInTheDocument());
+    expect(within(capPanel).getByText(en.hostCapacity.modes.paused)).toBeInTheDocument();
+
+    // Concurrent drain happens on the server behind the UI's back (r1 -> r2, mode=draining)
+    await capacityService.capacity_control({ expectedRevision: 1, action: "drain", targetCount: 0 });
+
+    // UI still holds r1 and tries to save a profile patch -> triggers revision_conflict alert, then reload fetches r2 (Draining)
+    fireEvent.click(within(capPanel).getByRole("radio", { name: en.hostCapacity.profiles.eco }));
+    fireEvent.click(within(capPanel).getByRole("button", { name: en.common.save }));
+    await waitFor(() => expect(within(capPanel).getByRole("alert")).toHaveTextContent(en.hostCapacity.revisionConflict));
+    fireEvent.click(within(capPanel).getByRole("button", { name: en.hostCapacity.reload }));
+    await waitFor(() => expect(within(capPanel).getByText("r2")).toBeInTheDocument());
+    expect(within(capPanel).getByText(en.hostCapacity.modes.draining)).toBeInTheDocument();
+
+    await capacityService.disposeCapacityRuntime();
   });
 });
 
