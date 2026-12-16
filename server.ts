@@ -6776,9 +6776,9 @@ export function createHarnessService({
     async skills_resolve(input: RpcInput<"skills_resolve">) {
       const request = SkillsRequestV1Schema.parse(input);
       const profiles = await store.readProfiles();
-      const policy = profileStoreToSkillPolicy(profiles);
+      const basePolicy = profileStoreToSkillPolicy(profiles);
       let catalogV1: SkillCatalogV1;
-      if (request.bbProjectId === "portable-package" && request.environmentId === "portable-package") {
+      if (request.environmentId === "portable-package") {
         catalogV1 = (await buildPortableBundledCatalog(pluginDir, request.bbProjectId, request.environmentId)).catalog;
       } else {
         const catalogResult = await loadSkillCatalog({
@@ -6807,6 +6807,12 @@ export function createHarnessService({
           })),
         };
       }
+      const policy = request.units.every((unit) => unit.unitKey.startsWith("preview:"))
+        ? {
+            ...basePolicy,
+            allowedExtraSkills: catalogV1.skills.map((entry) => entry.id),
+          }
+        : basePolicy;
       return resolveSkillsV1(request, policy, catalogV1);
     },
   };
