@@ -374,14 +374,14 @@ export type CapacityReasonCode =
 export type CapacitySeverity = "normal" | "pressure" | "critical";
 
 export interface CapacitySampleCpu {
-  load1: number;
-  cores: number;
-  ratio: number;
+  load1: number | null;
+  cores: number | null;
+  ratio: number | null;
 }
 
 export interface CapacitySampleRam {
-  available: number;
-  total: number;
+  available: number | null;
+  total: number | null;
 }
 
 export interface CapacitySampleVolume {
@@ -391,8 +391,8 @@ export interface CapacitySampleVolume {
 }
 
 export interface CapacitySamplePids {
-  current: number;
-  max: number;
+  current: number | null;
+  max: number | null;
 }
 
 export interface CapacitySampleBb {
@@ -403,11 +403,16 @@ export interface CapacitySampleBb {
 }
 
 export interface CapacitySampleQuality {
+  host?: CapacitySensorQuality;
   cpu?: CapacitySensorQuality;
   ram?: CapacitySensorQuality;
   disk?: CapacitySensorQuality;
+  volumes?: CapacitySensorQuality;
   pids?: CapacitySensorQuality;
   bb?: CapacitySensorQuality;
+  pools?: CapacitySensorQuality;
+  cgroup?: CapacitySensorQuality;
+  overall?: "ok" | "degraded" | "blocked";
 }
 
 export interface CapacitySample {
@@ -421,6 +426,8 @@ export interface CapacitySample {
   bb?: CapacitySampleBb | null;
   pools?: unknown;
   quality?: CapacitySampleQuality;
+  blocked?: boolean;
+  blockingReasons?: readonly string[];
 }
 
 export const ResourceHysteresisStateSchema = z.strictObject({
@@ -773,7 +780,10 @@ export function decideCapacity(
       resource: "cpu",
       severity: "critical",
       reason: "invalid_sample",
-      observedValue: Number.isFinite(sample.cpu.ratio) ? normalizePct(sample.cpu.ratio * 100) : null,
+      observedValue:
+        typeof sample.cpu.ratio === "number" && Number.isFinite(sample.cpu.ratio)
+          ? normalizePct(sample.cpu.ratio * 100)
+          : null,
       limitValue: validPolicy.targetPct,
       recoverValue: cpuRecoverPct,
       unit: "pct",
@@ -866,7 +876,16 @@ export function decideCapacity(
   }
 
   // 3. Disk volumes evaluation (independent state per volume)
-  const diskQuality = quality.disk ?? (Array.isArray(sample.volumes) && sample.volumes.length > 0 ? "ok" : "unknown");
+  // Accept both quality.disk and quality.volumes; fail closed to disk_unknown if either is not "ok".
+  const hasVolumes = Array.isArray(sample.volumes) && sample.volumes.length > 0;
+  const rawDiskQuality = quality.disk;
+  const rawVolumesQuality = quality.volumes;
+  const diskQuality: CapacitySensorQuality =
+    rawDiskQuality !== undefined && rawDiskQuality !== "ok"
+      ? rawDiskQuality
+      : rawVolumesQuality !== undefined && rawVolumesQuality !== "ok"
+        ? rawVolumesQuality
+        : rawDiskQuality ?? rawVolumesQuality ?? (hasVolumes ? "ok" : "unknown");
   if (diskQuality !== "ok" || !Array.isArray(sample.volumes) || sample.volumes.length === 0) {
     signals.push({
       resource: "disk",
@@ -1075,6 +1094,22 @@ export function decideCapacity(
         });
       }
     }
+  }
+
+  // 6. Honor sample-level blocked status fail-closed when no critical signal was already raised.
+  if (
+    (sample.blocked === true || quality.overall === "blocked") &&
+    !signals.some((signal) => signal.severity === "critical")
+  ) {
+    signals.push({
+      resource: "disk",
+      severity: "critical",
+      reason: "disk_unknown",
+      observedValue: null,
+      limitValue: null,
+      recoverValue: null,
+      unit: "bytes",
+    });
   }
 
   const limitingFactor = selectLimitingFactor(signals);

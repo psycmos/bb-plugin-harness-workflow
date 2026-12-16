@@ -1,4 +1,5 @@
 import { describe, expect, it } from "vitest";
+import { readCapacitySample } from "../src/server/capacity-sensors";
 import {
   CAPACITY_GIB_BYTES,
   CAPACITY_PRESETS,
@@ -742,5 +743,111 @@ describe("decideCapacity — multiple volumes, state isolation, critical failure
     expect(drainingDecision.allowContinuations).toBe(true);
     expect(drainingDecision.killActive).toBe(false);
     expect(drainingDecision.budget).toEqual({ maxRuns: 0, maxWorkers: 0, slotsPerReadyAccount: 2 });
+  });
+
+  it("maps quality.volumes, honors sample.blocked / quality.overall==='blocked', and fails closed when readCapacitySample has 1 EACCES root + 1 valid volume (BBP-151)", async () => {
+    const policy = applyCapacityPolicyPatch(createDefaultCapacityPolicy(), { pumpEnabled: true });
+
+    // 1. quality.volumes === "unknown" with non-empty volumes array must fail closed as disk_unknown
+    const volumesUnknown = decideCapacity(
+      policy,
+      healthySample({
+        quality: { cpu: "ok", ram: "ok", volumes: "unknown", pids: "ok", bb: "ok" },
+      }),
+    );
+    expect(volumesUnknown.severity).toBe("critical");
+    expect(volumesUnknown.reason).toBe("disk_unknown");
+    expect(volumesUnknown.allowNewEntries).toBe(false);
+
+    // 2. quality.disk === "ok" + quality.volumes === "unknown" must still fail closed as disk_unknown
+    const mixedDiskVolumes = decideCapacity(
+      policy,
+      healthySample({
+        quality: { cpu: "ok", ram: "ok", disk: "ok", volumes: "unknown", pids: "ok", bb: "ok" },
+      }),
+    );
+    expect(mixedDiskVolumes.severity).toBe("critical");
+    expect(mixedDiskVolumes.reason).toBe("disk_unknown");
+    expect(mixedDiskVolumes.allowNewEntries).toBe(false);
+
+    // 3. sample.blocked === true or quality.overall === "blocked" must fail closed even if individual resources look ok
+    const overallBlocked = decideCapacity(
+      policy,
+      healthySample({
+        quality: { cpu: "ok", ram: "ok", disk: "ok", volumes: "ok", pids: "ok", bb: "ok", overall: "blocked" },
+      }),
+    );
+    expect(overallBlocked.severity).toBe("critical");
+    expect(overallBlocked.reason).toBe("disk_unknown");
+    expect(overallBlocked.allowNewEntries).toBe(false);
+
+    const sampleBlockedFlag = decideCapacity(
+      policy,
+      {
+        ...healthySample(),
+        blocked: true,
+      },
+    );
+    expect(sampleBlockedFlag.severity).toBe("critical");
+    expect(sampleBlockedFlag.reason).toBe("disk_unknown");
+    expect(sampleBlockedFlag.allowNewEntries).toBe(false);
+
+    // 4. End-to-end integration: readCapacitySample -> decideCapacity with 1 EACCES root + 1 valid volume
+    const eacces = Object.assign(new Error("permission denied"), { code: "EACCES" });
+    const sensorSample = await readCapacitySample(
+      {
+        hostId: "host-a",
+        roots: ["/srv/restricted-root", "/srv/valid-root"],
+        now: () => 50_000,
+      },
+      {
+        localHostId: "host-a",
+        platform: "linux",
+        os: {
+          loadavg: () => [0.8, 0.7, 0.6],
+          cpus: () => [{}, {}, {}, {}],
+          availableParallelism: () => 4,
+          freemem: () => 24 * GIB,
+          totalmem: () => 32 * GIB,
+        },
+        fs: {
+          readFileSync: (p) => {
+            if (p === "/proc/meminfo") {
+              return `MemTotal:       ${32 * 1024 * 1024} kB\nMemAvailable:   ${24 * 1024 * 1024} kB\n`;
+            }
+            if (p === "/proc/self/cgroup") return "0::/\n";
+            if (p === "/sys/fs/cgroup/pids.current") return "20\n";
+            if (p === "/sys/fs/cgroup/pids.max") return "1000\n";
+            if (p === "/sys/fs/cgroup/cpu.max") return "max 100000\n";
+            if (p === "/sys/fs/cgroup/memory.max") return "max\n";
+            throw Object.assign(new Error("not found"), { code: "ENOENT" });
+          },
+          realpathSync: (p) => {
+            if (p === "/srv/restricted-root") throw eacces;
+            return p;
+          },
+          statSync: () => ({ dev: 2049n }),
+          statfsSync: () => ({ bavail: 200n * 1024n * 256n, blocks: 500n * 1024n * 256n, bsize: 4096n }),
+        },
+        readConcurrencyLimitStatus: async () => ({
+          globalLimit: 22,
+          hosts: [{ id: "host-a", effectiveLimit: 12, status: "online" }],
+        }),
+        listThreadsPage: async () => ({ threads: [], nextCursor: null }),
+        readPools: async () => [{ poolKey: "pool-a", state: "green", usedPercent: 10, readyCount: 2, exhausted: false }],
+      },
+    );
+
+    expect(sensorSample.volumes).toHaveLength(1);
+    expect(sensorSample.quality.volumes).toBe("unknown");
+    expect(sensorSample.quality.overall).toBe("blocked");
+    expect(sensorSample.blocked).toBe(true);
+    expect(sensorSample.blockingReasons).toContain("eacces");
+
+    const decision = decideCapacity(policy, sensorSample);
+    expect(decision.severity).toBe("critical");
+    expect(decision.reason).toBe("disk_unknown");
+    expect(decision.allowNewEntries).toBe(false);
+    expect(decision.allowAutomation).toBe(false);
   });
 });
