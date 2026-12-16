@@ -6,6 +6,7 @@ import { Button } from "../../components/ui/button";
 import { Checkbox } from "../../components/ui/checkbox";
 import { Icon } from "../../components/ui/icon";
 import { cn } from "../../lib/utils";
+import { HostCapacityPanel } from "./HostCapacityPanel";
 import {
   Badge,
   EmptyState,
@@ -254,6 +255,7 @@ export function CapacityGuardTab() {
       data-testid="tab-guard"
       className="flex h-full min-h-0 flex-1 flex-col gap-4 overflow-y-auto"
     >
+      <HostCapacityPanel />
       <div className="grid min-h-0 flex-1 grid-cols-1 gap-4 lg:grid-cols-12">
         <div className="flex min-w-0 flex-col gap-4 lg:col-span-7 lg:@max-4xl:col-span-full">
           <Panel

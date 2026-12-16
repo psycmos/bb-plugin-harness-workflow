@@ -302,6 +302,155 @@ export interface ProfilesUpdateResult {
   profiles: ProfileStoreV1;
 }
 
+export type CapacityProfileId = "eco" | "balanced" | "turbo" | "custom";
+export type CapacityMode = "ready" | "paused" | "draining";
+export type CapacitySignalQuality = "ok" | "unsupported" | "unknown";
+
+export interface CapacityFloor {
+  pct: number;
+  gib: number;
+}
+
+export interface CapacityHysteresis {
+  gapPct: number;
+  recoverSamples: number;
+}
+
+export interface CapacityPolicyView {
+  version: 1;
+  revision: number;
+  profile: CapacityProfileId;
+  targetPct: number;
+  ramFloor: CapacityFloor;
+  diskFloor: CapacityFloor;
+  pidMaxPct: number;
+  maxRuns: number;
+  maxWorkers: number;
+  slotsPerReadyAccount: number;
+  hysteresis: CapacityHysteresis;
+  pumpEnabled: boolean;
+  autoPlanEnabled: boolean;
+  mode: CapacityMode;
+}
+
+export interface CapacityVolumeSample {
+  id: string;
+  free: number | null;
+  total: number | null;
+  quality?: CapacitySignalQuality;
+}
+
+export interface CapacityPoolPhaseCap {
+  poolKey: string;
+  usedPercent: number | null;
+  readyAccounts: number;
+  workerCap?: number | null;
+  reviewCap?: number | null;
+  continuationCap?: number | null;
+  quality?: CapacitySignalQuality;
+}
+
+export interface CapacitySampleView {
+  sampleId?: string;
+  hostId?: string;
+  observedAtMs: number | null;
+  cpu: { load1: number | null; cores: number | null; ratio: number | null; quality?: CapacitySignalQuality };
+  ram: { available: number | null; total: number | null; quality?: CapacitySignalQuality };
+  volumes: CapacityVolumeSample[];
+  pids: { current: number | null; max: number | null; quality?: CapacitySignalQuality };
+  bb: {
+    globalLimit: number | null;
+    hostLimit: number | null;
+    globalUsed: number | null;
+    hostUsed: number | null;
+    complete?: boolean;
+    quality?: CapacitySignalQuality;
+  };
+  pools: CapacityPoolPhaseCap[];
+  quality: CapacitySignalQuality | {
+    overall: CapacitySignalQuality;
+    cpu?: CapacitySignalQuality;
+    ram?: CapacitySignalQuality;
+    disk?: CapacitySignalQuality;
+    pids?: CapacitySignalQuality;
+    bb?: CapacitySignalQuality;
+    pools?: CapacitySignalQuality;
+  };
+}
+
+export interface CapacityQueueItem {
+  id: string;
+  phase?: "worker" | "review" | "continuation";
+  reason?: string;
+  poolKey?: string;
+}
+
+export interface CapacityQueueSummary {
+  ready: number;
+  running: number;
+  held: number;
+  complete?: boolean;
+  heldByReason?: Record<string, number>;
+  items?: {
+    ready?: CapacityQueueItem[];
+    running?: CapacityQueueItem[];
+    held?: CapacityQueueItem[];
+  };
+}
+
+export interface CapacityDecisionView {
+  epoch: number;
+  grants: number | readonly unknown[];
+  held: number | readonly unknown[];
+  reason: string | null;
+  expiresAtMs: number | null;
+}
+
+export interface CapacityDrainProgress {
+  activeCount: number | null;
+  targetCount: number;
+  complete: boolean;
+}
+
+export interface CapacityStatusResponse {
+  version: 1;
+  hostId: string;
+  revision: number;
+  policy: CapacityPolicyView;
+  sample: CapacitySampleView | null;
+  limits: {
+    maxRuns: number;
+    maxWorkers: number;
+    poolCaps: Record<string, { worker?: number; review?: number; continuation?: number } | number>;
+  };
+  queue: CapacityQueueSummary;
+  decision: CapacityDecisionView | null;
+  drain?: CapacityDrainProgress;
+}
+
+export type CapacityPolicyPatch = Partial<Omit<CapacityPolicyView, "version" | "revision" | "mode">>;
+
+export interface CapacityUpdateInput {
+  hostId?: string;
+  expectedRevision: number;
+  patch: CapacityPolicyPatch;
+}
+
+export type CapacityControlAction = "pause" | "resume" | "drain";
+
+export interface CapacityControlInput {
+  hostId?: string;
+  expectedRevision: number;
+  action: CapacityControlAction;
+  targetCount?: number;
+}
+
+export interface HostCapacityAdapter {
+  status: (input?: { hostId?: string } | null) => Promise<CapacityStatusResponse | null>;
+  update: (input: CapacityUpdateInput) => Promise<CapacityStatusResponse>;
+  control: (input: CapacityControlInput) => Promise<CapacityStatusResponse>;
+}
+
 export type HarnessRpcContract = {
   readonly get_overview: Method<null, OverviewResult>;
   readonly get_overview_runtime: Method<{ refresh?: boolean } | null, OverviewRuntimeResult>;
@@ -341,6 +490,9 @@ export type HarnessRpcContract = {
   readonly profiles_get: Method<ProfilesGetInput | null, ProfilesGetResult>;
   readonly profiles_update: Method<ProfilesUpdateInput, ProfilesUpdateResult>;
   readonly skills_resolve: Method<SkillsRequestV1, SkillsResultV1>;
+  readonly capacity_status: Method<{ hostId?: string } | null, CapacityStatusResponse>;
+  readonly capacity_update: Method<CapacityUpdateInput, CapacityStatusResponse>;
+  readonly capacity_control: Method<CapacityControlInput, CapacityStatusResponse>;
 };
 
 export function useHarnessRpc() {
@@ -572,6 +724,10 @@ export function useHarness(): HarnessContextValue {
   return value;
 }
 
+export function useOptionalHarness(): HarnessContextValue | null {
+  return useContext(HarnessContext);
+}
+
 const policyKeys = executionPolicyFields.keyof().options;
 
 function readPolicy(team: TeamResult | null): ExecutionPolicy {
@@ -669,10 +825,155 @@ export function useAttentionSummary(): AttentionSummary {
 export const pendingAttentionCount = (summary: AttentionSummary) => summary.open + summary.crewPending;
 
 function isRevisionConflictError(cause: unknown): boolean {
-  if (cause && typeof cause === "object" && "code" in cause && (cause as { code?: unknown }).code === "REVISION_CONFLICT") {
-    return true;
+  if (cause && typeof cause === "object" && "code" in cause) {
+    const code = String((cause as { code?: unknown }).code ?? "");
+    if (code === "REVISION_CONFLICT" || code === "revision_conflict") return true;
   }
-  return /revision|conflict/i.test(errorMessage(cause));
+  return /revision_conflict|revision|conflict/i.test(errorMessage(cause));
+}
+
+/**
+ * Fail-open host capacity hook compatible with CP-API (`capacity_status`, `capacity_update`, `capacity_control`).
+ * Accepts an injectable `adapter` for isolated tests or defaults to the Harness RPC client.
+ * Never propagates RPC unavailability to global error state and always re-reads status after writes.
+ */
+export function useHostCapacity(adapter?: HostCapacityAdapter) {
+  const harness = useOptionalHarness();
+  const rpc = harness?.rpc;
+  const effectiveAdapter = useMemo<HostCapacityAdapter | null>(() => {
+    if (adapter) return adapter;
+    if (!rpc) return null;
+    return {
+      status: (input = null) => Promise.resolve().then(() => rpc.call("capacity_status", input)),
+      update: (input) => Promise.resolve().then(() => rpc.call("capacity_update", input)),
+      control: (input) => Promise.resolve().then(() => rpc.call("capacity_control", input)),
+    };
+  }, [adapter, rpc]);
+
+  const [status, setStatus] = useState<CapacityStatusResponse | null>(null);
+  const [loading, setLoading] = useState(true);
+  const [unavailable, setUnavailable] = useState(false);
+  const [busy, setBusy] = useState(false);
+  const [error, setError] = useState<string | null>(null);
+  const [revisionConflict, setRevisionConflict] = useState(false);
+  const [tick, setTick] = useState(0);
+  const writing = useRef(false);
+
+  const readStatus = useCallback(async () => {
+    if (!effectiveAdapter) {
+      setStatus(null);
+      setUnavailable(true);
+      setLoading(false);
+      return null;
+    }
+    try {
+      const next = await effectiveAdapter.status(null);
+      if (next === null || next === undefined) {
+        setStatus(null);
+        setUnavailable(true);
+        return null;
+      }
+      setStatus(next);
+      setUnavailable(false);
+      return next;
+    } catch {
+      setStatus(null);
+      setUnavailable(true);
+      return null;
+    } finally {
+      setLoading(false);
+    }
+  }, [effectiveAdapter]);
+
+  useEffect(() => {
+    let active = true;
+    setLoading(true);
+    if (!effectiveAdapter) {
+      setStatus(null);
+      setUnavailable(true);
+      setLoading(false);
+      return () => { active = false; };
+    }
+    Promise.resolve()
+      .then(() => effectiveAdapter.status(null))
+      .then(
+        (next) => {
+          if (!active) return;
+          if (next === null || next === undefined) {
+            setStatus(null);
+            setUnavailable(true);
+          } else {
+            setStatus(next);
+            setUnavailable(false);
+          }
+          setLoading(false);
+        },
+        () => {
+          if (!active) return;
+          setStatus(null);
+          setUnavailable(true);
+          setLoading(false);
+        },
+      );
+    return () => { active = false; };
+  }, [effectiveAdapter, tick]);
+
+  const refresh = useCallback(() => {
+    setError(null);
+    setRevisionConflict(false);
+    setTick((value) => value + 1);
+  }, []);
+
+  const runWrite = useCallback(async (action: () => Promise<CapacityStatusResponse>, fallbackKind: "save" | "control") => {
+    if (!effectiveAdapter || writing.current) return false;
+    writing.current = true;
+    setBusy(true);
+    setError(null);
+    setRevisionConflict(false);
+    try {
+      await action();
+      // Mandatory re-read after every write (no optimistic success).
+      const fresh = await readStatus();
+      if (fresh === null) {
+        setError(fallbackKind === "save" ? "saveError" : "controlError");
+        return false;
+      }
+      return true;
+    } catch (cause) {
+      if (isRevisionConflictError(cause)) {
+        setRevisionConflict(true);
+        setError("revision_conflict");
+      } else {
+        setError(errorMessage(cause));
+      }
+      return false;
+    } finally {
+      writing.current = false;
+      setBusy(false);
+    }
+  }, [effectiveAdapter, readStatus]);
+
+  const update = useCallback((input: CapacityUpdateInput) => {
+    if (!effectiveAdapter) return Promise.resolve(false);
+    return runWrite(() => effectiveAdapter.update(input), "save");
+  }, [effectiveAdapter, runWrite]);
+
+  const control = useCallback((input: CapacityControlInput) => {
+    if (!effectiveAdapter) return Promise.resolve(false);
+    return runWrite(() => effectiveAdapter.control(input), "control");
+  }, [effectiveAdapter, runWrite]);
+
+  return {
+    status,
+    loading,
+    unavailable,
+    busy,
+    error,
+    revisionConflict,
+    refresh,
+    update,
+    control,
+  };
 }
 
 /** Fail-open status & action hook for the Release Train overview card. Never propagates RPC unavailability to global error state. */
