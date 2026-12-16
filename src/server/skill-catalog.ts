@@ -5,6 +5,8 @@ import { basename, isAbsolute, join, relative, resolve } from "node:path";
 import { z } from "zod";
 
 export interface SkillCatalogFs {
+  /** Verified BB host ID bound to this filesystem reader. */
+  hostId?: string;
   realpath(path: string): Promise<string>;
   readFile(path: string): Promise<Buffer>;
   lstat(path: string): Promise<{ isSymbolicLink(): boolean; isFile(): boolean }>;
@@ -91,7 +93,7 @@ export type SkillCatalogResult =
       ok: true;
       bbProjectId: string;
       environmentId: string;
-      hostId: string | null;
+      hostId: string;
       skills: readonly VerifiedSkillEntry[];
       rejected: readonly RejectedSkillEntry[];
     }
@@ -108,7 +110,7 @@ export type PublicSkillCatalogResult =
       ok: true;
       bbProjectId: string;
       environmentId: string;
-      hostId: string | null;
+      hostId: string;
       skills: readonly PublicSkillEntry[];
       rejected: readonly RejectedSkillEntry[];
     }
@@ -265,7 +267,7 @@ async function resolveEnvironmentContext(options: {
   runBbJson: (args: string[]) => Promise<string>;
   fs: SkillCatalogFs;
 }): Promise<
-  | { ok: true; hostId: string | null; envLexicalRoots: string[]; envRealRoots: string[] }
+  | { ok: true; hostId: string; envLexicalRoots: string[]; envRealRoots: string[] }
   | { ok: false; code: SkillCatalogErrorCode; message: string }
 > {
   let rawStdout: string;
@@ -333,7 +335,6 @@ async function resolveEnvironmentContext(options: {
     };
   }
 
-  const hostId = env.hostId ?? null;
   if (env.remote === true || env.isRemote === true || env.workspaceProvisionType === "remote") {
     return {
       ok: false,
@@ -341,11 +342,31 @@ async function resolveEnvironmentContext(options: {
       message: "Remote environment cannot be verified locally.",
     };
   }
-  if (options.localHostId && hostId && hostId !== options.localHostId) {
+
+  const envHostParse = nonEmptyIdSchema.safeParse(env.hostId);
+  if (!envHostParse.success) {
     return {
       ok: false,
       code: "remote_host_unavailable",
-      message: "Environment belongs to a remote host without local filesystem verification.",
+      message: "Target environment does not expose a verifiable host identity.",
+    };
+  }
+  const hostId = envHostParse.data;
+
+  const rawReaderHostId = options.fs.hostId !== undefined ? options.fs.hostId : options.localHostId;
+  const readerHostParse = nonEmptyIdSchema.safeParse(rawReaderHostId);
+  if (!readerHostParse.success) {
+    return {
+      ok: false,
+      code: "remote_host_unavailable",
+      message: "Filesystem reader host identity is missing or unverifiable.",
+    };
+  }
+  if (readerHostParse.data !== hostId) {
+    return {
+      ok: false,
+      code: "remote_host_unavailable",
+      message: "Environment belongs to a host that cannot be confirmed by the filesystem reader.",
     };
   }
 

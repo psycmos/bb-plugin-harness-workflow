@@ -432,6 +432,7 @@ describe("PR-CAT · loadSkillCatalog", () => {
     const unreadableEnv = await loadSkillCatalog({
       bbProjectId: "project-alpha",
       environmentId: "env-unreadable",
+      localHostId: "host-local",
       runBbJson: makeBbStub({
         environments: {
           "env-unreadable": {
@@ -451,6 +452,7 @@ describe("PR-CAT · loadSkillCatalog", () => {
     const timedOut = await loadSkillCatalog({
       bbProjectId: "project-alpha",
       environmentId: "env-alpha-1",
+      localHostId: "host-local",
       runBbJson: async (args) => {
         if (args[0] === "environment") {
           return JSON.stringify({
@@ -471,6 +473,7 @@ describe("PR-CAT · loadSkillCatalog", () => {
     const badJson = await loadSkillCatalog({
       bbProjectId: "project-alpha",
       environmentId: "env-alpha-1",
+      localHostId: "host-local",
       runBbJson: makeBbStub({
         environments: {
           "env-alpha-1": {
@@ -490,6 +493,7 @@ describe("PR-CAT · loadSkillCatalog", () => {
     const cliErr = await loadSkillCatalog({
       bbProjectId: "project-alpha",
       environmentId: "env-alpha-1",
+      localHostId: "host-local",
       runBbJson: makeBbStub({
         environments: {
           "env-alpha-1": {
@@ -506,6 +510,158 @@ describe("PR-CAT · loadSkillCatalog", () => {
       }),
     });
     expect(cliErr).toMatchObject({ ok: false, code: "cli_error" });
+  });
+
+  it("rejects environments whose host cannot be verified by the filesystem reader (skill-catalog-unverified-host)", async () => {
+    const root = await makeTempDir("pr-cat-unverified-host-");
+    const repoDir = join(root, "repo-remote-shadow");
+    const localShadowSkill = join(repoDir, ".agents", "skills", "deploy", "SKILL.md");
+    await mkdir(join(localShadowSkill, ".."), { recursive: true });
+    const skillBytes = Buffer.from("# Local shadow skill\n", "utf8");
+    await writeFile(localShadowSkill, skillBytes);
+
+    const documentedRemoteEnv = {
+      id: "env-remote-shadow",
+      name: "remote-worktree",
+      projectId: "project-alpha",
+      hostId: "host_remote",
+      path: repoDir,
+      branchName: "main",
+      baseBranch: "main",
+      status: "ready",
+      lifecycle: { phase: "active" },
+    };
+
+    const runBbJson = makeBbStub({
+      environments: {
+        "env-remote-shadow": documentedRemoteEnv,
+        "env-missing-host": {
+          ...documentedRemoteEnv,
+          id: "env-missing-host",
+          hostId: null,
+        },
+        "env-blank-host": {
+          ...documentedRemoteEnv,
+          id: "env-blank-host",
+          hostId: "   ",
+        },
+      },
+      skillsByEnv: {
+        "env-remote-shadow": {
+          skills: [
+            {
+              id: "skill_shadow",
+              name: "deploy",
+              scope: "provider-project",
+              providers: [],
+              filePath: localShadowSkill,
+            },
+          ],
+        },
+        "env-missing-host": {
+          skills: [
+            {
+              id: "skill_shadow",
+              name: "deploy",
+              scope: "provider-project",
+              providers: [],
+              filePath: localShadowSkill,
+            },
+          ],
+        },
+        "env-blank-host": {
+          skills: [
+            {
+              id: "skill_shadow",
+              name: "deploy",
+              scope: "provider-project",
+              providers: [],
+              filePath: localShadowSkill,
+            },
+          ],
+        },
+      },
+    });
+
+    // 1. Omitting localHostId with default local fs must NOT read local shadow files for host_remote
+    const withoutLocalHostId = await loadSkillCatalog({
+      bbProjectId: "project-alpha",
+      environmentId: "env-remote-shadow",
+      runBbJson,
+    });
+    expect(withoutLocalHostId).toMatchObject({ ok: false, code: "remote_host_unavailable" });
+
+    // 2. Blank localHostId must also be rejected
+    const withBlankLocalHostId = await loadSkillCatalog({
+      bbProjectId: "project-alpha",
+      environmentId: "env-remote-shadow",
+      localHostId: "   ",
+      runBbJson,
+    });
+    expect(withBlankLocalHostId).toMatchObject({ ok: false, code: "remote_host_unavailable" });
+
+    // 3. Environment missing hostId or having blank hostId must be rejected even when localHostId is set
+    const withMissingEnvHost = await loadSkillCatalog({
+      bbProjectId: "project-alpha",
+      environmentId: "env-missing-host",
+      localHostId: "host_local",
+      runBbJson,
+    });
+    expect(withMissingEnvHost).toMatchObject({ ok: false, code: "remote_host_unavailable" });
+
+    const withBlankEnvHost = await loadSkillCatalog({
+      bbProjectId: "project-alpha",
+      environmentId: "env-blank-host",
+      localHostId: "host_local",
+      runBbJson,
+    });
+    expect(withBlankEnvHost).toMatchObject({ ok: false, code: "remote_host_unavailable" });
+
+    // 4. Injected fs without hostId and without localHostId must be rejected
+    const unverifiedFs: SkillCatalogFs = {
+      realpath: async (p) => p,
+      lstat: async () => ({ isSymbolicLink: () => false, isFile: () => true }),
+      stat: async () => ({ isFile: () => true }),
+      readFile: async () => skillBytes,
+    };
+    const withUnverifiedFs = await loadSkillCatalog({
+      bbProjectId: "project-alpha",
+      environmentId: "env-remote-shadow",
+      fs: unverifiedFs,
+      runBbJson,
+    });
+    expect(withUnverifiedFs).toMatchObject({ ok: false, code: "remote_host_unavailable" });
+
+    // 5. Injected fs with mismatched hostId must be rejected even if localHostId matches env.hostId
+    const mismatchedFs: SkillCatalogFs = {
+      ...unverifiedFs,
+      hostId: "host_other",
+    };
+    const withMismatchedFs = await loadSkillCatalog({
+      bbProjectId: "project-alpha",
+      environmentId: "env-remote-shadow",
+      localHostId: "host_remote",
+      fs: mismatchedFs,
+      runBbJson,
+    });
+    expect(withMismatchedFs).toMatchObject({ ok: false, code: "remote_host_unavailable" });
+
+    // 6. Injected fs confirming host_remote succeeds even when localHostId is omitted
+    const verifiedRemoteFs: SkillCatalogFs = {
+      ...unverifiedFs,
+      hostId: "host_remote",
+    };
+    const withVerifiedFs = await loadSkillCatalog({
+      bbProjectId: "project-alpha",
+      environmentId: "env-remote-shadow",
+      fs: verifiedRemoteFs,
+      runBbJson,
+    });
+    expect(withVerifiedFs.ok).toBe(true);
+    if (!withVerifiedFs.ok) return;
+    expect(withVerifiedFs.hostId).toBe("host_remote");
+    expect(withVerifiedFs.skills).toHaveLength(1);
+    expect(withVerifiedFs.skills[0]?.sha256).toBe(sha256Hex(skillBytes));
   });
 
   it("reads per environment without reusing cached results after refresh and detects post-load hash drift", async () => {
