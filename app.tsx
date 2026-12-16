@@ -6,19 +6,21 @@ import { Icon } from "./components/ui/icon";
 import { cn } from "./lib/utils";
 import { ErrorLine, HarnessProvider, pendingAttentionCount, useAttentionSummary, useHarness } from "./src/ui/shared";
 import { OverviewTab } from "./src/ui/OverviewTab";
+import { ProjectsTab } from "./src/ui/ProjectsTab";
 import { TeamTemplatesTab } from "./src/ui/TeamTemplatesTab";
 import { ShadowDeciderTab } from "./src/ui/ShadowDeciderTab";
 import { CapacityGuardTab } from "./src/ui/CapacityGuardTab";
 
 import { ParametersTab } from "./src/ui/ParametersTab";
 
-type TabId = "overview" | "team" | "decider" | "guard" | "parameters";
+type TabId = "overview" | "projects" | "team" | "decider" | "guard" | "parameters";
 
 function Header({ tab, onTab }: { tab: TabId; onTab: (tab: TabId) => void }) {
   const { locale, m, overview, refresh, setLocale, error } = useHarness();
   const pendingCount = pendingAttentionCount(useAttentionSummary());
   const tabs: Array<{ id: TabId; label: string }> = [
     { id: "overview", label: pendingCount > 0 ? `${m.tabs.overview} (${pendingCount})` : m.tabs.overview },
+    { id: "projects", label: m.tabs.projects },
     { id: "team", label: m.tabs.teamAndTemplates },
     { id: "decider", label: m.tabs.shadowDecider },
     { id: "guard", label: m.tabs.capacityAndGuard },
@@ -141,6 +143,7 @@ function HarnessWorkflowPage() {
             className="flex h-full min-h-0 flex-col"
           >
             {tab === "overview" ? <OverviewTab /> : null}
+            {tab === "projects" ? <ProjectsTab /> : null}
             {tab === "team" ? <TeamTemplatesTab /> : null}
             {tab === "decider" ? <ShadowDeciderTab /> : null}
             {tab === "guard" ? <CapacityGuardTab /> : null}

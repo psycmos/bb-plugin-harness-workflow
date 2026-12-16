@@ -9,6 +9,7 @@ import { Button } from "../../components/ui/button";
 import { Icon } from "../../components/ui/icon";
 import { cn } from "../../lib/utils";
 import { guideFor, orderedGuide, RoleGuideModal } from "./RoleGuideModal";
+import { RoleSkillsEditor, type ResolvedSkill, type SkillOption } from "./SkillEditors";
 import {
   Badge,
   Panel,
@@ -20,9 +21,74 @@ import {
   useExecutionPolicyEditor,
   useT,
   type CatalogModelLike,
+  type Locale,
+  type Messages,
   type OverrideRoleId,
   type PendingCatalogOverride,
 } from "./shared";
+
+export const DEFAULT_SKILL_ROLES = ["worker", "reviewer", "integrator", "planner"] as const;
+
+export interface RoleSkillsController {
+  roles?: readonly string[];
+  revision: number;
+  available: readonly SkillOption[];
+  selectedByRole: Readonly<Record<string, readonly string[]>>;
+  resolvedByRole?: Readonly<Record<string, readonly ResolvedSkill[]>>;
+  unavailable?: boolean;
+  busy?: boolean;
+  onSave: (role: string, selected: string[], expectedRevision: number) => void;
+  onPreview?: (role: string, draft: string[]) => void;
+}
+
+export interface TeamRoleSkillsSectionProps {
+  locale: Locale;
+  m: Messages;
+  controller?: RoleSkillsController;
+}
+
+export function TeamRoleSkillsSection({ m, controller }: TeamRoleSkillsSectionProps) {
+  const roles = controller?.roles && controller.roles.length > 0 ? controller.roles : DEFAULT_SKILL_ROLES;
+  const [selectedRole, setSelectedRole] = useState<string>(roles[0]!);
+  const activeRole = roles.includes(selectedRole) ? selectedRole : roles[0]!;
+  return (
+    <div data-testid="team-role-skills-section">
+      <Panel title={m.skillEditors.roleTitle}>
+        <div className="space-y-3">
+          <div className="flex flex-wrap gap-1.5" role="group" aria-label={m.teamAndTemplates.role}>
+            {roles.map((role) => {
+              const active = role === activeRole;
+              return (
+                <Button
+                  key={role}
+                  type="button"
+                  size="sm"
+                  variant={active ? "default" : "outline"}
+                  aria-pressed={active}
+                  onClick={() => setSelectedRole(role)}
+                >
+                  {role}
+                </Button>
+              );
+            })}
+          </div>
+          <RoleSkillsEditor
+            role={activeRole}
+            revision={controller?.revision ?? 0}
+            available={controller?.available ?? []}
+            selected={controller?.selectedByRole[activeRole] ?? []}
+            resolved={controller?.resolvedByRole?.[activeRole] ?? []}
+            unavailable={controller ? (controller.unavailable ?? false) : true}
+            busy={controller?.busy ?? false}
+            labels={m.skillEditors}
+            onSave={(selected, expectedRevision) => controller?.onSave(activeRole, selected, expectedRevision)}
+            onPreview={controller?.onPreview ? (draft) => controller.onPreview!(activeRole, draft) : undefined}
+          />
+        </div>
+      </Panel>
+    </div>
+  );
+}
 
 const CATALOG_MANAGED_ROLES = new Set<OverrideRoleId>([
   "coordinator",
@@ -46,7 +112,7 @@ interface CascadeState {
 }
 type CascadeRpc = Pick<typeof rpcContract, "team_set_cascade" | "team_reset_cascades">;
 
-export function TeamTemplatesTab() {
+export function TeamTemplatesTab({ roleSkills }: { roleSkills?: RoleSkillsController } = {}) {
   const { rpc, locale, m, team, setTeam, report } = useHarness();
   const cascadeRpc = useRpc<CascadeRpc>();
   const t = useT(locale);
@@ -421,6 +487,7 @@ export function TeamTemplatesTab() {
         </table>
         <p className="px-4 pb-3 text-xs text-muted-foreground">{m.teamAndTemplates.manualFirstMateWarning}</p>
       </Panel>
+      <TeamRoleSkillsSection locale={locale} m={m} controller={roleSkills} />
       {guideOpen ? (
         <RoleGuideModal
           open

@@ -1,8 +1,12 @@
 // @vitest-environment jsdom
 import { afterEach, describe, expect, it, vi } from "vitest";
-import { cleanup, fireEvent, render, screen } from "@testing-library/react";
+import { cleanup, fireEvent, render, screen, within } from "@testing-library/react";
+import { en } from "../src/i18n/en";
+import { pt } from "../src/i18n/pt";
 import { ReleaseTrainCard, type TrainView } from "../src/ui/ReleaseTrainCard";
 import { INTEGRATION_STRATEGIES, RELEASE_TRAIN_PRESETS, ReleaseTrainSettings, type TrainProjectConfig, type TrainSettingsProject } from "../src/ui/ReleaseTrainSettings";
+import { composeProjectsById, ProjectsView, type DiscoveryController, type ProjectSkillsController, type ReleaseTrainController } from "../src/ui/ProjectsTab";
+import type { DiscoveryProjectView } from "../src/ui/shared";
 
 afterEach(cleanup);
 
@@ -134,5 +138,217 @@ describe("ReleaseTrainSettings", () => {
     expect((screen.getByRole("button", { name: "Save" }) as HTMLButtonElement).disabled).toBe(false);
     fireEvent.click(screen.getByRole("button", { name: "Save" }));
     expect(save).toHaveBeenCalledWith("p1", expect.objectContaining({ executor: "graph-studio-flow", graphId: "flow-only" }));
+  });
+});
+
+function makeDiscovery(over: Partial<DiscoveryProjectView> & { prefix: string }): DiscoveryProjectView {
+  return {
+    name: null,
+    discovered: true,
+    stored: false,
+    enabled: false,
+    bbProjectId: null,
+    repo: null,
+    verifyCmdDefault: null,
+    ...over,
+  };
+}
+
+function makeDiscoveryController(projects: DiscoveryProjectView[]): DiscoveryController {
+  return {
+    projects,
+    warnings: [],
+    error: null,
+    busy: false,
+    refresh: vi.fn(),
+    upsert: vi.fn(),
+    remove: vi.fn(),
+    reset: vi.fn(),
+  };
+}
+
+function makeTrainController(projects: TrainSettingsProject[]): ReleaseTrainController {
+  return {
+    projects,
+    capabilities: { mode: "standalone", availableCrewIntegrators: [], availableGraphs: [] },
+    busy: false,
+    error: null,
+    onSaveProject: vi.fn(),
+    onResetProject: vi.fn(),
+  };
+}
+
+function makeTenProjects() {
+  const discoveryProjects: DiscoveryProjectView[] = Array.from({ length: 10 }, (_, idx) => {
+    const n = idx + 1;
+    return makeDiscovery({
+      prefix: `P${n}`,
+      name: `Project ${n}`,
+      bbProjectId: `proj-${n}`,
+      repo: `/work/proj-${n}`,
+    });
+  });
+  const trainProjects: TrainSettingsProject[] = Array.from({ length: 10 }, (_, idx) => {
+    const n = idx + 1;
+    return {
+      id: `proj-${n}`,
+      name: `Project ${n}`,
+      config: { ...cfg, minLots: (n % 3) + 1 },
+    };
+  });
+  const skillsDataByProjectId = Object.fromEntries(
+    Array.from({ length: 10 }, (_, idx) => {
+      const n = idx + 1;
+      return [
+        `proj-${n}`,
+        { projectId: `proj-${n}`, revision: n, selected: n === 1 ? ["global:tdd"] : [], env: { program: `node-${n}`, args: [] } },
+      ];
+    }),
+  );
+  return { discoveryProjects, trainProjects, skillsDataByProjectId };
+}
+
+describe("ProjectsView (controlled)", () => {
+  it("renders ten projects with a single editor per section for the selected project and supports search", () => {
+    const { discoveryProjects, trainProjects, skillsDataByProjectId } = makeTenProjects();
+    const projectSkills: ProjectSkillsController = {
+      dataByProjectId: skillsDataByProjectId,
+      available: [{ id: "global:tdd", name: "tdd", domain: "global" }],
+      resolvedByProjectId: {},
+      onSave: vi.fn(),
+    };
+    render(
+      <ProjectsView
+        locale="en"
+        m={en}
+        discovery={makeDiscoveryController(discoveryProjects)}
+        releaseTrain={makeTrainController(trainProjects)}
+        projectSkills={projectSkills}
+      />,
+    );
+
+    const list = screen.getByRole("list", { name: "Projects" });
+    expect(within(list).getAllByRole("button")).toHaveLength(10);
+
+    // Only one editor per section for the selected project (proj-1)
+    const detail = screen.getByTestId("project-detail");
+    expect(within(detail).getAllByTestId(/^discovery-project-/)).toHaveLength(1);
+    expect(within(detail).getByTestId("discovery-project-P1")).toBeTruthy();
+    const rtSection = within(detail).getByTestId("release-train-settings-section");
+    expect(rtSection.querySelectorAll("form")).toHaveLength(1);
+    expect(within(rtSection).getByRole("form", { name: "Project 1" })).toBeTruthy();
+    expect(within(detail).getAllByRole("region", { name: en.skillEditors.projectTitle })).toHaveLength(1);
+    expect((within(detail).getByLabelText(en.skillEditors.program) as HTMLInputElement).value).toBe("node-1");
+
+    // Search filters the 10 projects and selects matching project
+    const search = screen.getByRole("searchbox", { name: "Search projects" });
+    fireEvent.change(search, { target: { value: "Project 7" } });
+    expect(within(list).getAllByRole("button")).toHaveLength(1);
+    fireEvent.click(within(list).getByRole("button", { name: /Project 7/ }));
+    expect(within(screen.getByTestId("project-detail")).getByTestId("discovery-project-P7")).toBeTruthy();
+    expect((within(screen.getByTestId("project-detail")).getByLabelText(en.skillEditors.program) as HTMLInputElement).value).toBe("node-7");
+  });
+
+  it("opens a single project directly without requiring a list selection click", () => {
+    const discovery = makeDiscoveryController([
+      makeDiscovery({ prefix: "SOLO", name: "Solo App", bbProjectId: "solo-1", repo: "/work/solo" }),
+    ]);
+    const releaseTrain = makeTrainController([{ id: "solo-1", name: "Solo App", config: cfg }]);
+    render(<ProjectsView locale="en" m={en} discovery={discovery} releaseTrain={releaseTrain} />);
+    const detail = screen.getByTestId("project-detail");
+    expect(within(detail).getByTestId("discovery-project-SOLO")).toBeTruthy();
+    expect(within(detail).getByRole("form", { name: "Solo App" })).toBeTruthy();
+    expect(screen.queryByRole("searchbox")).toBeNull();
+  });
+
+  it("attaches aliases to the same project id and keeps orphan prefixes out of the project-id list", () => {
+    const composed = composeProjectsById(
+      [
+        makeDiscovery({ prefix: "AAA", name: "Alpha", bbProjectId: "p1", repo: "/work/alpha" }),
+        makeDiscovery({ prefix: "BBB", name: "Alpha Alias", bbProjectId: "p1", repo: "/work/alpha" }),
+        makeDiscovery({ prefix: "ORPH", name: "Unlinked", bbProjectId: null, repo: "/work/orph" }),
+      ],
+      [{ id: "p1", name: "Alpha", config: cfg }],
+    );
+    expect(composed.projects).toHaveLength(1);
+    expect(composed.projects[0]!.id).toBe("p1");
+    expect(composed.projects[0]!.prefixes).toEqual(["AAA", "BBB"]);
+    expect(composed.unlinkedPrefixes.map((u) => u.prefix)).toEqual(["ORPH"]);
+
+    const discovery = makeDiscoveryController([
+      makeDiscovery({ prefix: "AAA", name: "Alpha", bbProjectId: "p1", repo: "/work/alpha" }),
+      makeDiscovery({ prefix: "BBB", name: "Alpha Alias", bbProjectId: "p1", repo: "/work/alpha" }),
+      makeDiscovery({ prefix: "ORPH", name: "Unlinked", bbProjectId: null, repo: "/work/orph" }),
+    ]);
+    render(
+      <ProjectsView
+        locale="en"
+        m={en}
+        discovery={discovery}
+        releaseTrain={makeTrainController([{ id: "p1", name: "Alpha", config: cfg }])}
+      />,
+    );
+    const unlinked = screen.getByTestId("unlinked-prefixes-section");
+    expect(within(unlinked).getByTestId("discovery-project-ORPH")).toBeTruthy();
+    // Explicitly associate ORPH with p1
+    fireEvent.change(within(unlinked).getByLabelText("Link ORPH to project"), { target: { value: "p1" } });
+    fireEvent.click(within(unlinked).getByRole("button", { name: "Save ORPH" }));
+    expect(discovery.upsert).toHaveBeenCalledWith(expect.objectContaining({ prefix: "ORPH", bbProjectId: "p1" }));
+  });
+
+  it("saving or resetting Release Train does not alter discovery, and switching projects does not mix drafts", () => {
+    const { discoveryProjects, trainProjects, skillsDataByProjectId } = makeTenProjects();
+    const discovery = makeDiscoveryController(discoveryProjects.slice(0, 2));
+    const releaseTrain = makeTrainController(trainProjects.slice(0, 2));
+    const projectSkills: ProjectSkillsController = {
+      dataByProjectId: skillsDataByProjectId,
+      available: [{ id: "global:tdd", name: "tdd", domain: "global" }],
+      resolvedByProjectId: {},
+      onSave: vi.fn(),
+    };
+    render(
+      <ProjectsView
+        locale="en"
+        m={en}
+        discovery={discovery}
+        releaseTrain={releaseTrain}
+        projectSkills={projectSkills}
+      />,
+    );
+
+    // Edit unsaved drafts in proj-1 (discovery repo, release train preset, skills program)
+    const detail = screen.getByTestId("project-detail");
+    fireEvent.change(within(detail).getByLabelText("P1 repository"), { target: { value: "/work/dirty-p1" } });
+    fireEvent.change(within(detail).getByLabelText("Quick preset"), { target: { value: "streaming-train" } });
+    fireEvent.change(within(detail).getByLabelText(en.skillEditors.program), { target: { value: "dirty-prog" } });
+
+    // Save & reset Release Train -> must NOT call discovery handlers
+    const rtSection = within(detail).getByTestId("release-train-settings-section");
+    fireEvent.click(within(rtSection).getByRole("button", { name: "Save project" }));
+    fireEvent.click(within(rtSection).getByRole("button", { name: "Reset project" }));
+    expect(releaseTrain.onSaveProject).toHaveBeenCalledTimes(1);
+    expect(releaseTrain.onResetProject).toHaveBeenCalledTimes(1);
+    expect(discovery.upsert).not.toHaveBeenCalled();
+    expect(discovery.remove).not.toHaveBeenCalled();
+    expect(discovery.reset).not.toHaveBeenCalled();
+
+    // Switch to proj-2 -> none of proj-1's unsaved drafts leak into proj-2
+    fireEvent.click(screen.getByTestId("project-item-proj-2"));
+    const detail2 = screen.getByTestId("project-detail");
+    expect((within(detail2).getByLabelText("P2 repository") as HTMLInputElement).value).toBe("/work/proj-2");
+    expect((within(detail2).getByLabelText("Mode") as HTMLSelectElement).value).toBe("off");
+    expect((within(detail2).getByLabelText(en.skillEditors.program) as HTMLInputElement).value).toBe("node-2");
+  });
+
+  it("renders disabled ProjectSkillsEditor until wired and supports PT localization", () => {
+    const discovery = makeDiscoveryController([
+      makeDiscovery({ prefix: "P1", name: "Projecto 1", bbProjectId: "proj-1", repo: "/work/p1" }),
+      makeDiscovery({ prefix: "P2", name: "Projecto 2", bbProjectId: "proj-2", repo: "/work/p2" }),
+    ]);
+    render(<ProjectsView locale="pt" m={pt} discovery={discovery} releaseTrain={null} />);
+    expect(screen.getByRole("searchbox", { name: "Pesquisar projectos" })).toBeTruthy();
+    const skillsSection = screen.getByTestId("project-skills-section");
+    expect(within(skillsSection).getByRole("alert").textContent).toContain(pt.skillEditors.unavailable);
+    expect((within(skillsSection).getByLabelText(pt.skillEditors.program) as HTMLInputElement).disabled).toBe(true);
   });
 });
