@@ -115,6 +115,7 @@ export interface EnsurePullRequestInput {
   lotIds: readonly string[];
   title: string;
   body: string;
+  mergeMethod?: "merge";
 }
 
 export interface EnsurePullRequestResult {
@@ -199,6 +200,52 @@ export interface TrainDeliveryResult {
 
 const EXTERNAL_FAILURE_RE =
   /\b(?:ECONNREFUSED|ECONNRESET|ETIMEDOUT|ENOTFOUND|EAI_AGAIN|EHOSTUNREACH|ENETUNREACH|socket hang up|network error|rate limit|too many requests|service unavailable|bad gateway|gateway timeout|HTTP\s*50[234])\b/i;
+
+const NON_FAST_FORWARD_RE =
+  /(?:non-fast-forward|fetch first|\[rejected\]|failed to push some refs)/i;
+
+export function isUntrustedTrainLot(lot: TrainLotInput): boolean {
+  const candidate = lot as TrainLotInput & {
+    trusted?: unknown;
+    attestation?: { trusted?: unknown } | null;
+    source?: { kind?: unknown } | null;
+  };
+  if (candidate.trusted === false) return true;
+  if (candidate.attestation && candidate.attestation.trusted === false) return true;
+  if (candidate.source?.kind === "github-pr" && candidate.attestation?.trusted !== true) return true;
+  return false;
+}
+
+export function checkUntrustedLotsWithoutVerify(params: {
+  repo: string;
+  baseSha: string;
+  lots: readonly TrainLotInput[];
+  config: ReleaseTrainRepoConfig;
+  gitRunner: GitRunner;
+}): { blocked: boolean; reason: string | null } {
+  if (params.lots.length === 0 || params.config.verifyCommand !== null) {
+    return { blocked: false, reason: null };
+  }
+  const hasUntrusted = params.lots.some(isUntrustedTrainLot);
+  if (!hasUntrusted) {
+    return { blocked: false, reason: null };
+  }
+  if (params.config.prSource.skipVerifyIfUpToDate && params.lots.length === 1) {
+    const singleLot = params.lots[0];
+    if (singleLot) {
+      const ancestorCheck = params.gitRunner(params.repo, [
+        "merge-base",
+        "--is-ancestor",
+        params.baseSha,
+        singleLot.headSha,
+      ]);
+      if (ancestorCheck.status === 0) {
+        return { blocked: false, reason: null };
+      }
+    }
+  }
+  return { blocked: true, reason: "untrusted-lot-without-verify-command" };
+}
 
 export function defaultExecFile(
   program: string,
@@ -525,6 +572,7 @@ async function promoteComposite(params: {
   ok: boolean;
   deliveryStatus?: "delivered" | "pending-pr";
   pullRequests?: PullRequestDeliveryRef[];
+  nonFastForward?: boolean;
   error?: string;
 }> {
   const { repo, baseSha, compositeSha, trainId, trainRef, includedLots, config, gitRunner, ensurePullRequest } = params;
@@ -537,7 +585,12 @@ async function promoteComposite(params: {
       `${compositeSha}:refs/heads/${config.targetBranch}`,
     ]);
     if (pushRes.status !== 0) {
-      return { ok: false, error: `git push failed: ${pushRes.stderr.trim() || pushRes.stdout.trim()}` };
+      const detail = pushRes.stderr.trim() || pushRes.stdout.trim();
+      return {
+        ok: false,
+        nonFastForward: NON_FAST_FORWARD_RE.test(detail),
+        error: `git push failed: ${detail}`,
+      };
     }
     return { ok: true, deliveryStatus: "delivered" };
   }
@@ -551,7 +604,12 @@ async function promoteComposite(params: {
         `${compositeSha}:refs/heads/${config.targetBranch}`,
       ]);
       if (pushRes.status !== 0) {
-        return { ok: false, error: `git push failed: ${pushRes.stderr.trim() || pushRes.stdout.trim()}` };
+        const detail = pushRes.stderr.trim() || pushRes.stdout.trim();
+        return {
+          ok: false,
+          nonFastForward: NON_FAST_FORWARD_RE.test(detail),
+          error: `git push failed: ${detail}`,
+        };
       }
       return { ok: true, deliveryStatus: "delivered" };
     }
@@ -625,6 +683,7 @@ async function promoteComposite(params: {
   }
 
   // streaming-train-pr: push the composite train ref and idempotently create/update a single PR.
+  // Always requires merge-commit semantics (never --squash) so constituent PR headShas are preserved.
   const pushTrainRes = gitRunner(repo, ["push", config.remote, `${trainRef}:${trainRef}`]);
   if (pushTrainRes.status !== 0) {
     return {
@@ -643,7 +702,8 @@ async function promoteComposite(params: {
     strategy: "streaming-train-pr",
     lotIds,
     title: `Release train ${trainId} (${lotIds.length} lots)`,
-    body: `Automated release train PR for ${trainId} targeting ${config.targetBranch}.\n\nLots: ${includedLots.map((lot) => `${lot.taskKey} (${lot.id})`).join(", ")}`,
+    body: `Automated release train PR for ${trainId} targeting ${config.targetBranch} (merge-commit required; do not squash).\n\nLots: ${includedLots.map((lot) => `${lot.taskKey} (${lot.id})`).join(", ")}`,
+    mergeMethod: "merge",
   });
   if (!prRes.ok) {
     return {
@@ -1198,9 +1258,10 @@ async function executeDeterministicGit(
   }
 
   params.assertLockHeld?.();
-  const promoted = await promoteComposite({
+  let currentBaseSha = baseSha;
+  let promoted = await promoteComposite({
     repo,
-    baseSha,
+    baseSha: currentBaseSha,
     compositeSha,
     trainId,
     trainRef,
@@ -1209,6 +1270,112 @@ async function executeDeterministicGit(
     gitRunner: deps.gitRunner,
     ensurePullRequest: deps.ensurePullRequest,
   });
+
+  // CAS retry loop: if remote targetBranch advanced concurrently during verification,
+  // fetch the new remote tip, recompose activeLots onto it, re-verify and retry push.
+  let rebaseRetry = 0;
+  while (
+    !promoted.ok &&
+    promoted.nonFastForward &&
+    rebaseRetry < config.bisection.maxBaseRebaseRetries
+  ) {
+    rebaseRetry += 1;
+    const fetchRes = deps.gitRunner(repo, ["fetch", "--no-tags", config.remote, config.targetBranch]);
+    if (fetchRes.status !== 0) break;
+    const newBaseSha =
+      resolveRefSha(repo, `refs/remotes/${config.remote}/${config.targetBranch}`, deps.gitRunner) ??
+      resolveRefSha(repo, "FETCH_HEAD", deps.gitRunner);
+    if (!newBaseSha || newBaseSha === currentBaseSha) break;
+
+    currentBaseSha = newBaseSha;
+    const recomposedOnNewTip = composeTrainInObjectStore({
+      repo,
+      baseSha: currentBaseSha,
+      lots: activeLots,
+      trainId,
+      gitRunner: deps.gitRunner,
+    });
+    if (recomposedOnNewTip.includedLots.length === 0) {
+      return {
+        status: "conflict",
+        executorKind: "deterministic-git",
+        trainId,
+        includedLotIds: [],
+        evictedLotIds,
+        deferredLotIds: [...deferredLotIds, ...recomposedOnNewTip.deferredConflicts.map((c) => c.lot.id)],
+        mainConflictLotIds: [...mainConflictLotIds, ...recomposedOnNewTip.mainConflicts.map((c) => c.lot.id)],
+        compositeSha: null,
+        compositeTree: null,
+        trainRef,
+        localSync: null,
+        verifyAttempts,
+        bisectionSteps,
+        durationMs: Math.max(0, deps.nowMs() - startedAt),
+        error: "All active lots conflicted after concurrent targetBranch advance",
+      };
+    }
+
+    activeLots = recomposedOnNewTip.includedLots;
+    compositeSha = recomposedOnNewTip.compositeSha;
+    compositeTree = recomposedOnNewTip.compositeTree;
+
+    if (config.verifyCommand) {
+      verifyAttempts += 1;
+      const reverify = await runVerifyOnComposite({
+        repo,
+        compositeSha,
+        includedLots: activeLots,
+        config,
+        gitRunner: deps.gitRunner,
+        execFile: deps.execFile,
+      });
+      if (reverify.status !== 0) {
+        const reverifyClass =
+          reverify.errorCode === "WORKTREE_MOUNT_FAILED"
+            ? { failureKind: "external" as const, failingFiles: [] }
+            : deps.classifyVerifyFailure(reverify, activeLots);
+        return {
+          status: reverifyClass.failureKind === "external" ? "parked-external" : "failed",
+          executorKind: "deterministic-git",
+          trainId,
+          includedLotIds: [],
+          evictedLotIds,
+          deferredLotIds,
+          mainConflictLotIds,
+          compositeSha,
+          compositeTree,
+          trainRef,
+          localSync: null,
+          verifyAttempts,
+          bisectionSteps,
+          durationMs: Math.max(0, deps.nowMs() - startedAt),
+          error: reverify.stderr.trim() || reverify.stdout.trim() || "Verification failed after concurrent base rebase",
+        };
+      }
+    }
+
+    const latestRefSha = resolveRefSha(repo, trainRef, deps.gitRunner);
+    updateTrainBranchRef({
+      repo,
+      trainRef,
+      expectedOldSha: latestRefSha,
+      newSha: compositeSha,
+      gitRunner: deps.gitRunner,
+    });
+
+    params.assertLockHeld?.();
+    promoted = await promoteComposite({
+      repo,
+      baseSha: currentBaseSha,
+      compositeSha,
+      trainId,
+      trainRef,
+      includedLots: activeLots,
+      config,
+      gitRunner: deps.gitRunner,
+      ensurePullRequest: deps.ensurePullRequest,
+    });
+  }
 
   if (!promoted.ok) {
     return {
@@ -1272,6 +1439,35 @@ export async function executeTrainDelivery(
   const classifyVerifyFailure = params.deps?.classifyVerifyFailure ?? defaultClassifyVerifyFailure;
   const ensurePullRequest =
     params.deps?.ensurePullRequest ?? ((input: EnsurePullRequestInput) => defaultEnsurePullRequest(input, execFile));
+
+  // Fail-closed guard (C1-4): untrusted lots (e.g. PR source) cannot be delivered without verifyCommand
+  // unless skipVerifyIfUpToDate is enabled for a single PR already containing targetBranch tip.
+  const untrustedGuard = checkUntrustedLotsWithoutVerify({
+    repo: params.repo,
+    baseSha: params.baseSha,
+    lots: params.lots,
+    config: params.config,
+    gitRunner,
+  });
+  if (untrustedGuard.blocked) {
+    return {
+      status: "failed",
+      executorKind: executor.kind,
+      trainId: params.trainId,
+      includedLotIds: [],
+      evictedLotIds: [],
+      deferredLotIds: [],
+      mainConflictLotIds: [],
+      compositeSha: null,
+      compositeTree: null,
+      trainRef: null,
+      localSync: null,
+      verifyAttempts: 0,
+      bisectionSteps: 0,
+      durationMs: 0,
+      error: untrustedGuard.reason ?? "untrusted-lot-without-verify-command",
+    };
+  }
 
   if (executor.kind === "deterministic-git") {
     return executeDeterministicGit(params, {

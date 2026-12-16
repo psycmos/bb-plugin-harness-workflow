@@ -620,6 +620,7 @@ export const en = {
       guards: "Guards",
       blackouts: "Blackout windows",
       commands: "Optional commands",
+      prSource: "Pull request source",
     },
     fields: {
       windowMinMinutes: "Minimum wait",
@@ -633,6 +634,11 @@ export const en = {
       verifyCommand: "Verification command",
       guardCommand: "Guard command",
       blackoutRange: "Blackout window",
+      prSourceEnabled: "Ingest open PRs (PR source)",
+      prSourceLabel: "PR label",
+      prSourceRequiredStatus: "Required PR status check",
+      prSourcePostMergeNoticeDir: "Post-merge notice directory (optional)",
+      prSourceRequiresVerify: "PR source requires a verification command",
     },
     status: {
       idle: "Idle",
@@ -650,6 +656,7 @@ export const en = {
       age: "Age",
       mergeTreeOk: "Merge check passed",
       mergeTreeFail: "Merge check failed",
+      prSourceBadge: "PR #{number}",
     },
     actions: {
       flush: "Release now",
