@@ -230,7 +230,11 @@ export function checkUntrustedLotsWithoutVerify(params: {
   if (!hasUntrusted) {
     return { blocked: false, reason: null };
   }
-  if (params.config.prSource.skipVerifyIfUpToDate && params.lots.length === 1) {
+  if (
+    params.config.prSource.enabled &&
+    params.config.prSource.skipVerifyIfUpToDate &&
+    params.lots.length === 1
+  ) {
     const singleLot = params.lots[0];
     if (singleLot) {
       const ancestorCheck = params.gitRunner(params.repo, [
@@ -1288,6 +1292,33 @@ async function executeDeterministicGit(
     if (!newBaseSha || newBaseSha === currentBaseSha) break;
 
     currentBaseSha = newBaseSha;
+    const retryGuard = checkUntrustedLotsWithoutVerify({
+      repo,
+      baseSha: currentBaseSha,
+      lots: activeLots,
+      config,
+      gitRunner: deps.gitRunner,
+    });
+    if (retryGuard.blocked) {
+      return {
+        status: "failed",
+        executorKind: "deterministic-git",
+        trainId,
+        includedLotIds: [],
+        evictedLotIds,
+        deferredLotIds,
+        mainConflictLotIds,
+        compositeSha: null,
+        compositeTree: null,
+        trainRef,
+        localSync: null,
+        verifyAttempts,
+        bisectionSteps,
+        durationMs: Math.max(0, deps.nowMs() - startedAt),
+        error: retryGuard.reason ?? "untrusted-lot-without-verify-command",
+      };
+    }
+
     const recomposedOnNewTip = composeTrainInObjectStore({
       repo,
       baseSha: currentBaseSha,
@@ -1313,6 +1344,35 @@ async function executeDeterministicGit(
         durationMs: Math.max(0, deps.nowMs() - startedAt),
         error: "All active lots conflicted after concurrent targetBranch advance",
       };
+    }
+
+    if (config.verifyCommand === null) {
+      const postRecomposeGuard = checkUntrustedLotsWithoutVerify({
+        repo,
+        baseSha: currentBaseSha,
+        lots: recomposedOnNewTip.includedLots,
+        config,
+        gitRunner: deps.gitRunner,
+      });
+      if (postRecomposeGuard.blocked) {
+        return {
+          status: "failed",
+          executorKind: "deterministic-git",
+          trainId,
+          includedLotIds: [],
+          evictedLotIds,
+          deferredLotIds,
+          mainConflictLotIds,
+          compositeSha: null,
+          compositeTree: null,
+          trainRef,
+          localSync: null,
+          verifyAttempts,
+          bisectionSteps,
+          durationMs: Math.max(0, deps.nowMs() - startedAt),
+          error: postRecomposeGuard.reason ?? "untrusted-lot-without-verify-command",
+        };
+      }
     }
 
     activeLots = recomposedOnNewTip.includedLots;
