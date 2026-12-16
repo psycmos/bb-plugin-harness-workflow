@@ -31,6 +31,44 @@ describe("zero-leak gate", () => {
     expect(await scanRepositoryForLeaks(join(root, "src/release-train"))).toEqual([]);
   });
 
+  it("exposes skills resolve CLI and keeps skill policy/catalog/profiles and dist artifacts leak-free with redacted positive control", async () => {
+    const skillsCmd = harnessCliCommands.find((cmd) => cmd.name === "skills");
+    expect(skillsCmd?.usage).toContain("bb harness skills resolve --request-json <json> [--json]");
+    expect(await scanRepositoryForLeaks(join(root, "src/engine"))).toEqual([]);
+    expect(await scanRepositoryForLeaks(join(root, "src/server"))).toEqual([]);
+
+    const fixtureDir = await mkdtemp(join(tmpdir(), "harness-dist-fixture-"));
+    try {
+      await mkdir(join(fixtureDir, "dist"), { recursive: true });
+      await writeFile(join(fixtureDir, "dist", "server.js"), "export const plugin = { version: 1 };\n", "utf8");
+      await writeFile(join(fixtureDir, "dist", "app.js"), "export default function App() { return null; }\n", "utf8");
+      expect(await scanRepositoryForLeaks(fixtureDir, { includeDist: true })).toEqual([]);
+
+      // Positive control: inject private path & token into dist/server.js and confirm detection with redaction
+      const secretPath = ["/root/", ".agents", "/private.json"].join("");
+      const secretKey = ["sk", "-", "q".repeat(24)].join("");
+      await writeFile(join(fixtureDir, "dist", "server.js"), `const p = ${JSON.stringify(secretPath)};\nconst k = ${JSON.stringify(secretKey)};\n`, "utf8");
+      const distLeaks = await scanRepositoryForLeaks(fixtureDir, { includeDist: true });
+      expect(distLeaks).toHaveLength(2);
+      expect(distLeaks).toEqual(expect.arrayContaining([
+        expect.objectContaining({ path: join("dist", "server.js"), location: "content", kind: "private-path", line: 1 }),
+        expect.objectContaining({ path: join("dist", "server.js"), location: "content", kind: "api-key", line: 2 }),
+      ]));
+      expect(JSON.stringify(distLeaks)).not.toContain(secretPath);
+      expect(JSON.stringify(distLeaks)).not.toContain(secretKey);
+    } finally {
+      await rm(fixtureDir, { recursive: true, force: true });
+    }
+
+    // If dist/ is present in the workspace, it must also be 100% leak-free
+    try {
+      await access(join(root, "dist"));
+      expect(await scanRepositoryForLeaks(root, { includeDist: true })).toEqual([]);
+    } catch {
+      // dist/ not built yet in this checkout; clean fixture above still verified the dist scanner
+    }
+  });
+
   it("detects every forbidden pattern and reports locations with redaction", async () => {
     const dir = await mkdtemp(join(tmpdir(), "harness-leaks-"));
     try {

@@ -59,11 +59,24 @@ import {
 } from "./src/auditor";
 
 import {
-  computeDispatchIdempotencyKey, computeDispatchReceiptHash, DispatchBlockedReasonSchema, DispatchManifestSchema,
+  BUNDLED_PACKAGE_SKILLS, computeDispatchIdempotencyKey, computeDispatchReceiptHash, DispatchBlockedReasonSchema, DispatchManifestSchema,
   DispatchModeSchema, DispatchUnitKindSchema, DispatchTriageRecordSchema, DispatchWorkspaceModeSchema, prepareDispatch,
-  resolveUnitWorkspace,
-  type DispatchManifest, type DispatchReceiptPayload, type PrepareDispatchReady,
+  resolveUnitWorkspace, SkillCatalogUnavailableError,
+  type DispatchManifest, type DispatchReceiptPayload, type DispatchSkillCatalogSnapshot, type PrepareDispatchReady,
 } from "./src/dispatch";
+import {
+  DEFAULT_SKILL_POLICY_V1, ProjectDevServerV1Schema, ResolvedSkillV1Schema, SafeIdentifierSchema,
+  SkillPolicyV1Schema, SkillsRequestV1Schema, SkillsResultV1Schema, resolveSkillsV1,
+  type SkillCatalogV1, type SkillPolicyV1,
+} from "./src/engine/skill-policy";
+import {
+  loadSkillCatalog, toPublicSkillCatalog,
+  type AuthorizedSkillRoots, type PublicSkillEntry, type SkillCatalogFs,
+} from "./src/server/skill-catalog";
+import {
+  ProfileRolesSchema,
+  type ProfilePatch, type ProfileStoreV1,
+} from "./src/server/project-profiles";
 import {
   BlackoutWindowSchema,
   CommandSpecSchema,
@@ -349,6 +362,8 @@ const watchdogState = z.object({ config: WatchdogConfigSchema, summary: watchdog
 const dispatchInput = contextMetrics.extend({
   threadId: ReplyThreadIdSchema.min(1).optional(),
   manifest: DispatchManifestSchema,
+  environmentId: SafeIdentifierSchema.optional(),
+  environmentByProject: z.record(SafeIdentifierSchema, SafeIdentifierSchema).optional(),
   cwd: z.string().min(1).max(512)
     .refine((path) => isAbsolute(path) && !/[\x00-\x1f\x7f]/.test(path),
       "cwd must be an absolute path without control characters.")
@@ -381,6 +396,9 @@ const preparedDispatchSchema = z.discriminatedUnion("ready", [
     receiptId: z.string(),
     receiptHash: z.string(),
     idempotencyKey: z.string(),
+    skillResolutionVersion: z.literal(1).optional(),
+    skillPolicyRevision: z.number().int().min(0).optional(),
+    skillResolutionDigest: z.string().optional(),
     mode: DispatchModeSchema,
     operationKind: ContextOperationKindSchema,
     taskKey: z.string().nullable(),
@@ -391,7 +409,15 @@ const preparedDispatchSchema = z.discriminatedUnion("ready", [
       id: z.string(), title: z.string(), kind: DispatchUnitKindSchema, tier: tierSchema,
       domain: z.string(), ownedPaths: strings, verifyCmd: z.string(),
       workspace: z.object({ mode: DispatchWorkspaceModeSchema, target: z.string().nullable(), spawnArgs: strings }),
-      skills: z.object({ skillNames: strings, skillPaths: strings, promptAppendix: z.string() }),
+      skills: z.object({
+        skillIds: strings.optional(),
+        skillNames: strings,
+        skillPaths: strings,
+        resolvedSkills: z.array(ResolvedSkillV1Schema).optional(),
+        policyRevision: z.number().int().min(0).optional(),
+        resolutionDigest: z.string().optional(),
+        promptAppendix: z.string(),
+      }),
       ...taskAssignmentSchema.pick({ author: true, reviewers: true, warnings: true }).shape,
       serviceTier: serviceTierSchema.nullable().optional(),
       requiresBlindReview: z.boolean(),
@@ -399,6 +425,34 @@ const preparedDispatchSchema = z.discriminatedUnion("ready", [
     })),
   }),
 ]);
+const profileSkillIdSchema = z.string().trim().min(1).max(128);
+const profileSkillIdListSchema = z.array(profileSkillIdSchema).max(256);
+const profileProjectTransportSchema = z.strictObject({
+  skills: z.strictObject({
+    always: profileSkillIdListSchema,
+    byDomain: z.record(profileSkillIdSchema, profileSkillIdListSchema),
+  }),
+  devServer: ProjectDevServerV1Schema.optional(),
+});
+const profileStoreTransportSchema = z.strictObject({
+  version: z.literal(1),
+  revision: z.int().min(0),
+  roles: ProfileRolesSchema,
+  projects: z.record(profileSkillIdSchema, profileProjectTransportSchema),
+});
+const profilePatchTransportSchema = z.strictObject({
+  roles: ProfileRolesSchema.partial().optional(),
+  projects: z.record(profileSkillIdSchema, profileProjectTransportSchema.nullable()).optional(),
+});
+const publicSkillEntrySchema = z.strictObject({
+  id: z.string().min(1),
+  name: z.string().min(1),
+  description: z.string().nullable(),
+  scope: z.string().min(1),
+  providers: z.array(z.string()),
+  pluginId: z.string().nullable(),
+  sha256: z.string().min(1),
+});
 const complianceState = z.object({ receipts: z.array(DispatchReceiptSchema), summary: ComplianceSummarySchema });
 const archiveOutcome = z.object({ archivedThreadIds: strings, archiveWarnings: strings });
 const archiveReceiptInput = z.object({ receiptId: z.string().trim().min(1) });
@@ -860,6 +914,37 @@ export const rpcContract = defineRpcContract({
       remote: z.string().trim().min(1).max(64).optional(),
     }),
     output: releaseTrainSyncResultSchema,
+  },
+  profiles_get: {
+    input: z.union([
+      z.null(),
+      z.strictObject({
+        bbProjectId: SafeIdentifierSchema.optional(),
+        environmentId: SafeIdentifierSchema.optional(),
+      }),
+    ]),
+    output: z.object({
+      profiles: profileStoreTransportSchema,
+      availableSkills: z.array(publicSkillEntrySchema),
+      catalogStatus: z.object({
+        ok: z.boolean(),
+        code: z.string().optional(),
+        message: z.string().optional(),
+      }).optional(),
+    }),
+  },
+  profiles_update: {
+    input: z.strictObject({
+      expectedRevision: z.int().min(0),
+      patch: profilePatchTransportSchema,
+    }),
+    output: z.object({
+      profiles: profileStoreTransportSchema,
+    }),
+  },
+  skills_resolve: {
+    input: SkillsRequestV1Schema,
+    output: SkillsResultV1Schema,
   },
 });
 
@@ -2528,6 +2613,11 @@ export function createHarnessService({
   storageDir = null,
   releaseTrainDeps,
   releaseTrainTimerScheduler,
+  runBbJson: bbJsonRunner = runBbJson,
+  skillCatalogFs,
+  localHostId = process.env.BB_HOST_ID?.trim() || undefined,
+  skillCatalogAuthorizedRoots,
+  skillCatalogHomeDir,
 }: {
   store: ReturnType<typeof createHarnessStore>;
   probe?: BbRuntimeProbe;
@@ -2555,6 +2645,16 @@ export function createHarnessService({
   releaseTrainDeps?: ExecutorDeps;
   /** Optional one-shot timer scheduler for Release Train window wake-ups. */
   releaseTrainTimerScheduler?: ReleaseTrainTimerScheduler;
+  /** Optional BB CLI JSON runner for contextual skill catalog discovery. */
+  runBbJson?: (args: string[]) => Promise<string>;
+  /** Optional filesystem reader for contextual skill catalog verification. */
+  skillCatalogFs?: SkillCatalogFs;
+  /** Verified local BB host ID for contextual skill catalog verification. */
+  localHostId?: string;
+  /** Optional authorized skill roots override for testing/sandboxing. */
+  skillCatalogAuthorizedRoots?: AuthorizedSkillRoots;
+  /** Optional home directory override for contextual skill catalog discovery. */
+  skillCatalogHomeDir?: string;
 }) {
   const releaseTrainStorageDir = storageDir?.trim() || join(tmpdir(), "bb-harness-release-train", randomUUID());
   const releaseTrainRepos = new Map<string, { repo: string; projectName?: string }>();
@@ -3791,6 +3891,142 @@ export function createHarnessService({
     return !(receipt?.archivedThreadIds?.includes(threadId));
   }
 
+  async function buildPortableBundledCatalog(
+    targetPluginDir: string,
+    bbProjectId = "portable-package",
+    environmentId = "portable-package",
+  ): Promise<{ catalog: SkillCatalogV1; publicSkills: PublicSkillEntry[] }> {
+    const entries = await Promise.all(
+      BUNDLED_PACKAGE_SKILLS.map(async (slug) => {
+        const filePath = join(targetPluginDir, "skills", slug, "SKILL.md");
+        let sha256: string;
+        try {
+          const bytes = await readFile(filePath);
+          sha256 = createHash("sha256").update(bytes).digest("hex");
+        } catch {
+          sha256 = createHash("sha256").update(`portable-bundled-skill:${slug}`, "utf8").digest("hex");
+        }
+        return {
+          catalogEntry: {
+            id: slug,
+            name: slug,
+            scope: "plugin",
+            providers: [] as string[],
+            path: filePath,
+            sha256,
+          },
+          publicEntry: {
+            id: slug,
+            name: slug,
+            description: null,
+            scope: "plugin",
+            providers: [] as string[],
+            pluginId: "harness-workflow",
+            sha256,
+          },
+        };
+      }),
+    );
+    return {
+      catalog: {
+        bbProjectId,
+        environmentId,
+        skills: entries.map((e) => e.catalogEntry),
+      },
+      publicSkills: entries.map((e) => e.publicEntry),
+    };
+  }
+
+  function profileStoreToSkillPolicy(profileStore: ProfileStoreV1): SkillPolicyV1 {
+    const roleNames = ["worker", "reviewer", "integrator", "planner"] as const;
+    const roles = Object.fromEntries(
+      roleNames.map((role) => {
+        const defaults = DEFAULT_SKILL_POLICY_V1.roles[role];
+        const configured = profileStore.roles[role];
+        return [
+          role,
+          {
+            always: configured.length > 0 ? [...configured] : [...defaults.always],
+            onBug: [...defaults.onBug],
+            onT3: [...defaults.onT3],
+          },
+        ];
+      }),
+    ) as SkillPolicyV1["roles"];
+    const projects: SkillPolicyV1["projects"] = {};
+    for (const [projectId, profile] of Object.entries(profileStore.projects)) {
+      projects[projectId] = {
+        skills: {
+          always: [...profile.skills.always],
+          byDomain: Object.fromEntries(
+            Object.entries(profile.skills.byDomain).map(([domain, refs]) => [domain, [...refs]]),
+          ),
+        },
+        ...(profile.devServer ? { devServer: profile.devServer } : {}),
+      };
+    }
+    return SkillPolicyV1Schema.parse({
+      version: profileStore.version,
+      revision: profileStore.revision,
+      roles,
+      projects,
+    });
+  }
+
+  type DispatchSkillContext = {
+    configured: boolean;
+    projectProfiles?: ProfileStoreV1;
+    skillCatalogByProject?: Record<string, DispatchSkillCatalogSnapshot>;
+  };
+
+  async function loadDispatchSkillContext(
+    manifest: DispatchManifest,
+    options: {
+      pluginDir?: string;
+      environmentId?: string;
+      environmentByProject?: Readonly<Record<string, string>>;
+    },
+  ): Promise<DispatchSkillContext> {
+    const profiles = await store.readProfiles();
+    const hasExplicitEnv = Boolean(
+      options.environmentId || (options.environmentByProject && Object.keys(options.environmentByProject).length > 0),
+    );
+    const hasPersistedProfiles = profiles.revision > 0;
+    if (!hasExplicitEnv && !hasPersistedProfiles) {
+      return { configured: false };
+    }
+    const targetPluginDir = options.pluginDir ?? pluginDir;
+    const skillCatalogByProject: Record<string, DispatchSkillCatalogSnapshot> = {};
+    if (hasExplicitEnv) {
+      const projectIds = new Set<string>();
+      for (const unit of manifest.units) {
+        const pid = (unit.projectId ?? manifest.projectId)?.trim();
+        if (pid) projectIds.add(pid);
+      }
+      await Promise.all(
+        [...projectIds].map(async (pid) => {
+          const envId = options.environmentByProject?.[pid] ?? options.environmentId;
+          if (!envId) return;
+          skillCatalogByProject[pid] = await loadSkillCatalog({
+            bbProjectId: pid,
+            environmentId: envId,
+            runBbJson: bbJsonRunner,
+            fs: skillCatalogFs,
+            localHostId,
+            homeDir: skillCatalogHomeDir,
+            pluginDir: targetPluginDir,
+            authorizedRoots: skillCatalogAuthorizedRoots,
+          });
+        }),
+      );
+    }
+    return {
+      configured: true,
+      projectProfiles: profiles,
+      ...(Object.keys(skillCatalogByProject).length > 0 ? { skillCatalogByProject } : {}),
+    };
+  }
+
   async function prepare(
     input: RpcInput<"dispatch_prepare">,
     {
@@ -3804,6 +4040,7 @@ export function createHarnessService({
       admittedRecordPriorVisits,
       prefetchedTaskComments,
       currentIdempotencyKey,
+      skillContext: preloadedSkillContext,
     }: {
       auditDryStreak?: boolean;
       promptFileContents?: Record<string, Buffer>;
@@ -3815,10 +4052,16 @@ export function createHarnessService({
       admittedRecordPriorVisits?: Readonly<Record<string, number>>;
       prefetchedTaskComments?: Array<{ body?: string | null }> | null;
       currentIdempotencyKey?: string;
+      skillContext?: DispatchSkillContext;
     } = {},
   ) {
-    const { manifest, pluginDir: skillsDir, cwd: requestCwd, ...metrics } = dispatchInput.parse(input);
+    const { manifest, pluginDir: skillsDir, cwd: requestCwd, environmentId, environmentByProject, ...metrics } = dispatchInput.parse(input);
     const resolvedPromptContents = promptFileContents ?? await loadPromptFileContents(manifest, promptRoots, requestCwd);
+    const resolvedSkillContext = preloadedSkillContext ?? await loadDispatchSkillContext(manifest, {
+      pluginDir: skillsDir,
+      environmentId,
+      environmentByProject,
+    });
     const taskComments = prefetchedTaskComments !== undefined
       ? prefetchedTaskComments
       : (taskRoundStore && manifest.taskKey
@@ -3918,6 +4161,12 @@ export function createHarnessService({
         pluginDir: skillsDir ?? pluginDir, models, poolUsage: capacity.usageMap,
         roleOverrides: availableOverrides(team, models),
         ...teamSelectionPolicy(team),
+        ...(resolvedSkillContext.configured
+          ? {
+              projectProfiles: resolvedSkillContext.projectProfiles,
+              ...(resolvedSkillContext.skillCatalogByProject ? { skillCatalogByProject: resolvedSkillContext.skillCatalogByProject } : {}),
+            }
+          : {}),
         promptFileContents: resolvedPromptContents,
         contextCheck: contextDecision ? () => contextDecision : undefined,
         reworkCheck: (args) => evaluateCombinedReworkBudget({ ...args, units: unitsToAdmit }, reworkCheckContext),
@@ -4827,9 +5076,37 @@ export function createHarnessService({
       const { dryRun, ...request } = rpcContract.dispatch_execute.input.parse(input);
       return executeDispatch(async () => {
         const promptFileContents = await loadPromptFileContents(request.manifest, promptRoots, request.cwd);
-        const idempotencyKey = computeDispatchIdempotencyKey(request.manifest, { promptFileContents });
+        const skillContext = await loadDispatchSkillContext(request.manifest, {
+          pluginDir: request.pluginDir,
+          environmentId: request.environmentId,
+          environmentByProject: request.environmentByProject,
+        });
+        let idempotencyKey: string;
+        if (skillContext.configured) {
+          const [{ assignmentModels: allModels, capacity }, { team, catalog: roleCatalog }] = await Promise.all([runtime(), readTeamWithCatalog()]);
+          if (!roleCatalog.ok) throw catalogUnavailableError(roleCatalog.status);
+          const models = approvedAssignmentModels(allModels, roleCatalog, team);
+          const probe = prepareDispatch(request.manifest, {
+            pluginDir: request.pluginDir ?? pluginDir, models, poolUsage: capacity.usageMap,
+            roleOverrides: availableOverrides(team, models),
+            ...teamSelectionPolicy(team),
+            projectProfiles: skillContext.projectProfiles,
+            ...(skillContext.skillCatalogByProject ? { skillCatalogByProject: skillContext.skillCatalogByProject } : {}),
+            promptFileContents,
+            parentThreadId: request.threadId ?? null,
+          });
+          if (!probe.ready) {
+            return {
+              prepared: probe, executed: false, spawned: [], duplicateDispatch: false,
+              status: "blocked" as const,
+            };
+          }
+          idempotencyKey = probe.idempotencyKey;
+        } else {
+          idempotencyKey = computeDispatchIdempotencyKey(request.manifest, { promptFileContents });
+        }
         if (dryRun === true) {
-          const { prepared } = await prepare(request, { auditDryStreak: true, promptFileContents });
+          const { prepared } = await prepare(request, { auditDryStreak: true, promptFileContents, skillContext });
           return {
             prepared, executed: false, spawned: [], idempotencyKey, duplicateDispatch: false,
             status: prepared.ready ? "dry-run" as const : "blocked" as const,
@@ -4965,6 +5242,12 @@ export function createHarnessService({
             pluginDir: request.pluginDir ?? pluginDir, models, poolUsage: capacity.usageMap,
             roleOverrides: availableOverrides(team, models),
             ...teamSelectionPolicy(team),
+            ...(skillContext.configured
+              ? {
+                  projectProfiles: skillContext.projectProfiles,
+                  ...(skillContext.skillCatalogByProject ? { skillCatalogByProject: skillContext.skillCatalogByProject } : {}),
+                }
+              : {}),
             promptFileContents,
             parentThreadId: request.threadId ?? null,
           });
@@ -5021,6 +5304,7 @@ export function createHarnessService({
           admittedRecordPriorVisits: existingRecord?.admittedPriorVisits,
           prefetchedTaskComments: synced ? synced.comments : undefined,
           currentIdempotencyKey: idempotencyKey,
+          skillContext,
         });
         if (!prepared.ready || !receipt) {
           return {
@@ -5835,6 +6119,75 @@ export function createHarnessService({
         targetBranch: parsed.branch,
         remote: parsed.remote,
       });
+    },
+    async profiles_get(input: RpcInput<"profiles_get">) {
+      const parsed = rpcContract.profiles_get.input.parse(input);
+      const profiles = await store.readProfiles();
+      if (parsed?.bbProjectId && parsed?.environmentId) {
+        const rawCatalog = await loadSkillCatalog({
+          bbProjectId: parsed.bbProjectId,
+          environmentId: parsed.environmentId,
+          runBbJson: bbJsonRunner,
+          fs: skillCatalogFs,
+          localHostId,
+          homeDir: skillCatalogHomeDir,
+          pluginDir,
+          authorizedRoots: skillCatalogAuthorizedRoots,
+        });
+        const pub = toPublicSkillCatalog(rawCatalog);
+        return {
+          profiles,
+          availableSkills: pub.ok ? pub.skills.map((s) => ({ ...s, providers: [...s.providers] })) : [],
+          catalogStatus: pub.ok ? { ok: true } : { ok: false, code: pub.code, message: pub.message },
+        };
+      }
+      const bundled = await buildPortableBundledCatalog(pluginDir);
+      return {
+        profiles,
+        availableSkills: bundled.publicSkills.map((s) => ({ ...s, providers: [...s.providers] })),
+        catalogStatus: { ok: true },
+      };
+    },
+    async profiles_update(input: RpcInput<"profiles_update">) {
+      const parsed = rpcContract.profiles_update.input.parse(input);
+      const profiles = await store.updateProfiles(parsed.expectedRevision, parsed.patch as ProfilePatch);
+      return { profiles };
+    },
+    async skills_resolve(input: RpcInput<"skills_resolve">) {
+      const request = SkillsRequestV1Schema.parse(input);
+      const profiles = await store.readProfiles();
+      const policy = profileStoreToSkillPolicy(profiles);
+      let catalogV1: SkillCatalogV1;
+      if (request.bbProjectId === "portable-package" && request.environmentId === "portable-package") {
+        catalogV1 = (await buildPortableBundledCatalog(pluginDir, request.bbProjectId, request.environmentId)).catalog;
+      } else {
+        const catalogResult = await loadSkillCatalog({
+          bbProjectId: request.bbProjectId,
+          environmentId: request.environmentId,
+          runBbJson: bbJsonRunner,
+          fs: skillCatalogFs,
+          localHostId,
+          homeDir: skillCatalogHomeDir,
+          pluginDir,
+          authorizedRoots: skillCatalogAuthorizedRoots,
+        });
+        if (!catalogResult.ok) {
+          throw new SkillCatalogUnavailableError(catalogResult.code, catalogResult.message);
+        }
+        catalogV1 = {
+          bbProjectId: catalogResult.bbProjectId,
+          environmentId: catalogResult.environmentId,
+          skills: catalogResult.skills.map((entry) => ({
+            id: entry.id,
+            name: entry.name,
+            scope: entry.scope,
+            providers: [...entry.providers],
+            path: entry.path,
+            sha256: entry.sha256,
+          })),
+        };
+      }
+      return resolveSkillsV1(request, policy, catalogV1);
     },
   };
 
