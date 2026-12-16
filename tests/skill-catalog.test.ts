@@ -1,0 +1,680 @@
+import { createHash } from "node:crypto";
+import { mkdir, mkdtemp, rm, symlink, writeFile } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { afterEach, describe, expect, it } from "vitest";
+import {
+  loadSkillCatalog,
+  toPublicSkillCatalog,
+  verifySkillEntryIntegrity,
+  type SkillCatalogFs,
+} from "../src/server/skill-catalog.js";
+
+const tempDirs: string[] = [];
+
+async function makeTempDir(prefix: string): Promise<string> {
+  const dir = await mkdtemp(join(tmpdir(), prefix));
+  tempDirs.push(dir);
+  return dir;
+}
+
+function sha256Hex(content: string | Buffer): string {
+  return createHash("sha256").update(content).digest("hex");
+}
+
+function makeBbStub(config: {
+  environments: Record<string, Record<string, unknown>>;
+  skillsByEnv: Record<string, unknown>;
+  calls?: string[][];
+}): (args: string[]) => Promise<string> {
+  return async (args: string[]) => {
+    config.calls?.push(args);
+    if (args[0] === "environment" && args[1] === "show") {
+      const envId = args[2] ?? "";
+      const env = config.environments[envId];
+      if (!env) {
+        return JSON.stringify({ ok: false, error: { code: "NOT_FOUND", message: "Environment not found" } });
+      }
+      return JSON.stringify(env);
+    }
+    if (args[0] === "skill" && args[1] === "list") {
+      const envIdx = args.indexOf("--environment");
+      const envId = envIdx >= 0 ? (args[envIdx + 1] ?? "") : "";
+      const payload = config.skillsByEnv[envId];
+      return typeof payload === "string" ? payload : JSON.stringify(payload ?? { skills: [] });
+    }
+    throw new Error(`Unexpected bb CLI invocation: ${args.join(" ")}`);
+  };
+}
+
+afterEach(async () => {
+  while (tempDirs.length > 0) {
+    const dir = tempDirs.pop();
+    if (dir) {
+      await rm(dir, { recursive: true, force: true });
+    }
+  }
+});
+
+describe("PR-CAT · loadSkillCatalog", () => {
+  it("filters .trash entries and preserves distinct homonymous package and repository skills with verified SHA-256", async () => {
+    const root = await makeTempDir("pr-cat-red-");
+    const homeDir = join(root, "home");
+    const repoDir = join(root, "repo-alpha");
+    const pluginRoot = join(root, "plugins");
+
+    const trashedFile = join(homeDir, ".claude", "skills", ".trash", "12345", "deploy", "SKILL.md");
+    const packageFile = join(pluginRoot, "harness", "skills", "deploy", "SKILL.md");
+    const repoFile = join(repoDir, ".agents", "skills", "deploy", "SKILL.md");
+
+    await mkdir(join(homeDir, ".claude", "skills", ".trash", "12345", "deploy"), { recursive: true });
+    await mkdir(join(pluginRoot, "harness", "skills", "deploy"), { recursive: true });
+    await mkdir(join(repoDir, ".agents", "skills", "deploy"), { recursive: true });
+
+    const trashedBytes = Buffer.from("# Trashed deploy skill\n", "utf8");
+    const packageBytes = Buffer.from("# Package deploy skill\r\n", "utf8");
+    const repoBytes = Buffer.from("# Repository deploy skill\n", "utf8");
+
+    await writeFile(trashedFile, trashedBytes);
+    await writeFile(packageFile, packageBytes);
+    await writeFile(repoFile, repoBytes);
+
+    const rawListPayload = {
+      skills: [
+        {
+          id: "skill_trashed_01",
+          name: "deploy",
+          description: "Deleted skill lingering in .trash",
+          scope: "provider-user",
+          providers: ["claude-code"],
+          filePath: trashedFile,
+          pluginId: null,
+        },
+        {
+          id: "skill_pkg_01",
+          name: "deploy",
+          description: "Packaged deploy skill",
+          scope: "plugin",
+          providers: [],
+          filePath: packageFile,
+          pluginId: "harness-workflow",
+        },
+        {
+          id: "skill_repo_01",
+          name: "deploy",
+          description: "Repository deploy skill",
+          scope: "provider-project",
+          providers: ["codex", "claude-code"],
+          filePath: repoFile,
+          pluginId: null,
+        },
+      ],
+    };
+
+    // Raw listing is insufficient: it includes the .trash entry and has no SHA-256 provenance.
+    expect(rawListPayload.skills).toHaveLength(3);
+    expect(rawListPayload.skills.some((s) => s.filePath.includes("/.trash/"))).toBe(true);
+
+    const calls: string[][] = [];
+    const runBbJson = makeBbStub({
+      calls,
+      environments: {
+        "env-alpha-1": {
+          id: "env-alpha-1",
+          projectId: "project-alpha",
+          hostId: "host-local",
+          path: repoDir,
+          additionalPaths: [],
+          status: "ready",
+        },
+      },
+      skillsByEnv: { "env-alpha-1": rawListPayload },
+    });
+
+    const result = await loadSkillCatalog({
+      bbProjectId: "project-alpha",
+      environmentId: "env-alpha-1",
+      localHostId: "host-local",
+      homeDir,
+      authorizedRoots: { pluginRoots: [pluginRoot] },
+      runBbJson,
+    });
+
+    expect(result.ok).toBe(true);
+    if (!result.ok) return;
+
+    expect(calls).toContainEqual([
+      "skill",
+      "list",
+      "--project",
+      "project-alpha",
+      "--environment",
+      "env-alpha-1",
+      "--json",
+    ]);
+
+    expect(result.skills).toHaveLength(2);
+    expect(result.skills.map((s) => s.id).sort()).toEqual(["skill_pkg_01", "skill_repo_01"]);
+    expect(result.skills.every((s) => s.name === "deploy")).toBe(true);
+
+    const pkg = result.skills.find((s) => s.id === "skill_pkg_01");
+    const repo = result.skills.find((s) => s.id === "skill_repo_01");
+    expect(pkg?.sha256).toBe(sha256Hex(packageBytes));
+    expect(repo?.sha256).toBe(sha256Hex(repoBytes));
+
+    expect(result.rejected).toEqual(
+      expect.arrayContaining([
+        expect.objectContaining({ id: "skill_trashed_01", reason: "trashed_path" }),
+      ]),
+    );
+  });
+
+  it("withdraws duplicate IDs, incompatible providers, missing files, other project roots, and hash mismatches", async () => {
+    const root = await makeTempDir("pr-cat-filters-");
+    const repoAlpha = join(root, "repo-alpha");
+    const repoBeta = join(root, "repo-beta");
+
+    const validFile = join(repoAlpha, ".agents", "skills", "valid", "SKILL.md");
+    const dupA = join(repoAlpha, ".agents", "skills", "dup-a", "SKILL.md");
+    const dupB = join(repoAlpha, ".claude", "skills", "dup-b", "SKILL.md");
+    const wrongProviderFile = join(repoAlpha, ".agents", "skills", "codex-only", "SKILL.md");
+    const otherProjectFile = join(repoBeta, ".agents", "skills", "beta-skill", "SKILL.md");
+    const missingFile = join(repoAlpha, ".agents", "skills", "gone", "SKILL.md");
+    const tamperedFile = join(repoAlpha, ".agents", "skills", "tampered", "SKILL.md");
+
+    for (const file of [validFile, dupA, dupB, wrongProviderFile, otherProjectFile, tamperedFile]) {
+      await mkdir(join(file, ".."), { recursive: true });
+    }
+    const validBytes = Buffer.from("# Valid skill\n", "utf8");
+    await writeFile(validFile, validBytes);
+    await writeFile(dupA, "# Dup A\n");
+    await writeFile(dupB, "# Dup B\n");
+    await writeFile(wrongProviderFile, "# Codex only\n");
+    await writeFile(otherProjectFile, "# Beta project skill\n");
+    await writeFile(tamperedFile, "# Tampered content\n");
+
+    const runBbJson = makeBbStub({
+      environments: {
+        "env-alpha-1": {
+          id: "env-alpha-1",
+          projectId: "project-alpha",
+          hostId: "host-local",
+          path: repoAlpha,
+          additionalPaths: [],
+          status: "ready",
+        },
+      },
+      skillsByEnv: {
+        "env-alpha-1": {
+          skills: [
+            {
+              id: "skill_valid",
+              name: "valid",
+              scope: "provider-project",
+              providers: [],
+              filePath: validFile,
+            },
+            {
+              id: "skill_dup",
+              name: "dup-a",
+              scope: "provider-project",
+              providers: [],
+              filePath: dupA,
+            },
+            {
+              id: "skill_dup",
+              name: "dup-b",
+              scope: "provider-project",
+              providers: [],
+              filePath: dupB,
+            },
+            {
+              id: "skill_codex_only",
+              name: "codex-only",
+              scope: "provider-project",
+              providers: ["codex"],
+              filePath: wrongProviderFile,
+            },
+            {
+              id: "skill_other_project",
+              name: "beta-skill",
+              scope: "provider-project",
+              providers: [],
+              filePath: otherProjectFile,
+            },
+            {
+              id: "skill_missing",
+              name: "gone",
+              scope: "provider-project",
+              providers: [],
+              filePath: missingFile,
+            },
+            {
+              id: "skill_tampered",
+              name: "tampered",
+              scope: "provider-project",
+              providers: [],
+              filePath: tamperedFile,
+            },
+          ],
+        },
+      },
+    });
+
+    const result = await loadSkillCatalog({
+      bbProjectId: "project-alpha",
+      environmentId: "env-alpha-1",
+      localHostId: "host-local",
+      providerId: "claude-code",
+      expectedHashes: {
+        skill_tampered: sha256Hex("# Original untampered content\n"),
+      },
+      runBbJson,
+    });
+
+    expect(result.ok).toBe(true);
+    if (!result.ok) return;
+
+    expect(result.skills.map((s) => s.id)).toEqual(["skill_valid"]);
+    expect(result.skills[0]?.sha256).toBe(sha256Hex(validBytes));
+
+    const reasonsById = result.rejected.map((r) => [r.id, r.reason]);
+    expect(reasonsById).toContainEqual(["skill_dup", "duplicate_id"]);
+    expect(reasonsById.filter(([id]) => id === "skill_dup")).toHaveLength(2);
+    expect(reasonsById).toContainEqual(["skill_codex_only", "incompatible_provider"]);
+    expect(reasonsById).toContainEqual(["skill_other_project", "unauthorized_origin"]);
+    expect(reasonsById).toContainEqual(["skill_missing", "file_missing"]);
+    expect(reasonsById).toContainEqual(["skill_tampered", "hash_mismatch"]);
+  });
+
+  it("accepts internal symlinks within authorized origin and rejects external symlinks or symlinks into .trash", async () => {
+    const root = await makeTempDir("pr-cat-symlinks-");
+    const repoDir = join(root, "repo-alpha");
+    const outsideDir = join(root, "outside");
+
+    const targetInside = join(repoDir, ".agents", "skills", "shared", "SKILL.md");
+    const internalLinkDir = join(repoDir, ".claude", "skills", "shared-link");
+    const internalLink = join(internalLinkDir, "SKILL.md");
+
+    const outsideTarget = join(outsideDir, "SKILL.md");
+    const externalLinkDir = join(repoDir, ".claude", "skills", "escape-link");
+    const externalLink = join(externalLinkDir, "SKILL.md");
+
+    const trashTarget = join(repoDir, ".claude", "skills", ".trash", "old", "SKILL.md");
+    const trashLinkDir = join(repoDir, ".claude", "skills", "trash-link");
+    const trashLink = join(trashLinkDir, "SKILL.md");
+
+    await mkdir(join(targetInside, ".."), { recursive: true });
+    await mkdir(internalLinkDir, { recursive: true });
+    await mkdir(outsideDir, { recursive: true });
+    await mkdir(externalLinkDir, { recursive: true });
+    await mkdir(join(trashTarget, ".."), { recursive: true });
+    await mkdir(trashLinkDir, { recursive: true });
+
+    const insideBytes = Buffer.from("# Shared internal skill\n", "utf8");
+    await writeFile(targetInside, insideBytes);
+    await writeFile(outsideTarget, "# Secret outside file\n");
+    await writeFile(trashTarget, "# Trashed target\n");
+
+    await symlink(targetInside, internalLink);
+    await symlink(outsideTarget, externalLink);
+    await symlink(trashTarget, trashLink);
+
+    const runBbJson = makeBbStub({
+      environments: {
+        "env-alpha-1": {
+          id: "env-alpha-1",
+          projectId: "project-alpha",
+          hostId: "host-local",
+          path: repoDir,
+          additionalPaths: [],
+          status: "ready",
+        },
+      },
+      skillsByEnv: {
+        "env-alpha-1": {
+          skills: [
+            {
+              id: "skill_internal_link",
+              name: "shared-link",
+              scope: "provider-project",
+              providers: [],
+              filePath: internalLink,
+            },
+            {
+              id: "skill_external_link",
+              name: "escape-link",
+              scope: "provider-project",
+              providers: [],
+              filePath: externalLink,
+            },
+            {
+              id: "skill_trash_link",
+              name: "trash-link",
+              scope: "provider-project",
+              providers: [],
+              filePath: trashLink,
+            },
+          ],
+        },
+      },
+    });
+
+    const result = await loadSkillCatalog({
+      bbProjectId: "project-alpha",
+      environmentId: "env-alpha-1",
+      localHostId: "host-local",
+      runBbJson,
+    });
+
+    expect(result.ok).toBe(true);
+    if (!result.ok) return;
+
+    expect(result.skills).toHaveLength(1);
+    expect(result.skills[0]?.id).toBe("skill_internal_link");
+    expect(result.skills[0]?.sha256).toBe(sha256Hex(insideBytes));
+    expect(result.skills[0]?.resolvedPath.endsWith(".agents/skills/shared/SKILL.md")).toBe(true);
+
+    expect(result.rejected).toEqual(
+      expect.arrayContaining([
+        expect.objectContaining({ id: "skill_external_link", reason: "symlink_escape" }),
+        expect.objectContaining({ id: "skill_trash_link", reason: "trashed_path" }),
+      ]),
+    );
+  });
+
+  it("fails explicitly on environment/project mismatch, remote host without local readability, timeout, and invalid JSON", async () => {
+    const root = await makeTempDir("pr-cat-errors-");
+    const repoDir = join(root, "repo-alpha");
+    await mkdir(repoDir, { recursive: true });
+
+    // 1. Environment belongs to another project
+    const mismatch = await loadSkillCatalog({
+      bbProjectId: "project-alpha",
+      environmentId: "env-beta-1",
+      localHostId: "host-local",
+      runBbJson: makeBbStub({
+        environments: {
+          "env-beta-1": {
+            id: "env-beta-1",
+            projectId: "project-beta",
+            hostId: "host-local",
+            path: repoDir,
+            status: "ready",
+          },
+        },
+        skillsByEnv: {},
+      }),
+    });
+    expect(mismatch).toMatchObject({ ok: false, code: "environment_project_mismatch" });
+
+    // 2. Remote host mismatch
+    const remoteHost = await loadSkillCatalog({
+      bbProjectId: "project-alpha",
+      environmentId: "env-remote-1",
+      localHostId: "host-local",
+      runBbJson: makeBbStub({
+        environments: {
+          "env-remote-1": {
+            id: "env-remote-1",
+            projectId: "project-alpha",
+            hostId: "host-remote-9",
+            path: repoDir,
+            status: "ready",
+          },
+        },
+        skillsByEnv: {},
+      }),
+    });
+    expect(remoteHost).toMatchObject({ ok: false, code: "remote_host_unavailable" });
+
+    // 3. Unreadable environment path on target host
+    const unreadableEnv = await loadSkillCatalog({
+      bbProjectId: "project-alpha",
+      environmentId: "env-unreadable",
+      runBbJson: makeBbStub({
+        environments: {
+          "env-unreadable": {
+            id: "env-unreadable",
+            projectId: "project-alpha",
+            hostId: "host-local",
+            path: join(root, "does-not-exist"),
+            status: "ready",
+          },
+        },
+        skillsByEnv: {},
+      }),
+    });
+    expect(unreadableEnv).toMatchObject({ ok: false, code: "remote_host_unavailable" });
+
+    // 4. Timeout during skill list
+    const timedOut = await loadSkillCatalog({
+      bbProjectId: "project-alpha",
+      environmentId: "env-alpha-1",
+      runBbJson: async (args) => {
+        if (args[0] === "environment") {
+          return JSON.stringify({
+            id: "env-alpha-1",
+            projectId: "project-alpha",
+            hostId: "host-local",
+            path: repoDir,
+            status: "ready",
+          });
+        }
+        const err = Object.assign(new Error("Command timed out"), { code: "ETIMEDOUT", killed: true });
+        throw err;
+      },
+    });
+    expect(timedOut).toMatchObject({ ok: false, code: "timeout" });
+
+    // 5. Invalid JSON from skill list
+    const badJson = await loadSkillCatalog({
+      bbProjectId: "project-alpha",
+      environmentId: "env-alpha-1",
+      runBbJson: makeBbStub({
+        environments: {
+          "env-alpha-1": {
+            id: "env-alpha-1",
+            projectId: "project-alpha",
+            hostId: "host-local",
+            path: repoDir,
+            status: "ready",
+          },
+        },
+        skillsByEnv: { "env-alpha-1": "{not valid json" },
+      }),
+    });
+    expect(badJson).toMatchObject({ ok: false, code: "invalid_json" });
+
+    // 6. Structured CLI error envelope
+    const cliErr = await loadSkillCatalog({
+      bbProjectId: "project-alpha",
+      environmentId: "env-alpha-1",
+      runBbJson: makeBbStub({
+        environments: {
+          "env-alpha-1": {
+            id: "env-alpha-1",
+            projectId: "project-alpha",
+            hostId: "host-local",
+            path: repoDir,
+            status: "ready",
+          },
+        },
+        skillsByEnv: {
+          "env-alpha-1": { ok: false, error: { code: "ENV_UNAVAILABLE", message: "Skill index offline" } },
+        },
+      }),
+    });
+    expect(cliErr).toMatchObject({ ok: false, code: "cli_error" });
+  });
+
+  it("reads per environment without reusing cached results after refresh and detects post-load hash drift", async () => {
+    const root = await makeTempDir("pr-cat-refresh-");
+    const envDirA = join(root, "env-a");
+    const envDirB = join(root, "env-b");
+    const skillA = join(envDirA, ".agents", "skills", "alpha-only", "SKILL.md");
+    const skillB = join(envDirB, ".agents", "skills", "beta-only", "SKILL.md");
+
+    await mkdir(join(skillA, ".."), { recursive: true });
+    await mkdir(join(skillB, ".."), { recursive: true });
+    await writeFile(skillA, "# Alpha v1\n");
+    await writeFile(skillB, "# Beta v1\n");
+
+    let failSkillList = false;
+    const runBbJson = async (args: string[]): Promise<string> => {
+      if (args[0] === "environment" && args[1] === "show") {
+        const envId = args[2];
+        return JSON.stringify({
+          id: envId,
+          projectId: "project-alpha",
+          hostId: "host-local",
+          path: envId === "env-a" ? envDirA : envDirB,
+          status: "ready",
+        });
+      }
+      if (failSkillList) {
+        throw Object.assign(new Error("Command timed out"), { code: "ETIMEDOUT" });
+      }
+      const envId = args[args.indexOf("--environment") + 1];
+      if (envId === "env-a") {
+        return JSON.stringify({
+          skills: [{ id: "skill_a", name: "alpha-only", scope: "provider-project", providers: [], filePath: skillA }],
+        });
+      }
+      return JSON.stringify({
+        skills: [{ id: "skill_b", name: "beta-only", scope: "provider-project", providers: [], filePath: skillB }],
+      });
+    };
+
+    const firstA = await loadSkillCatalog({
+      bbProjectId: "project-alpha",
+      environmentId: "env-a",
+      localHostId: "host-local",
+      runBbJson,
+    });
+    const firstB = await loadSkillCatalog({
+      bbProjectId: "project-alpha",
+      environmentId: "env-b",
+      localHostId: "host-local",
+      runBbJson,
+    });
+
+    expect(firstA.ok).toBe(true);
+    expect(firstB.ok).toBe(true);
+    if (!firstA.ok || !firstB.ok) return;
+
+    expect(firstA.skills.map((s) => s.id)).toEqual(["skill_a"]);
+    expect(firstB.skills.map((s) => s.id)).toEqual(["skill_b"]);
+
+    // Modify skillA on disk and verify integrity check catches drift
+    await writeFile(skillA, "# Alpha v2 mutated\n");
+    const integrity = await verifySkillEntryIntegrity(firstA.skills[0]!, [envDirA]);
+    expect(integrity).toMatchObject({ ok: false, reason: "hash_mismatch" });
+
+    // Refresh reads fresh bytes and updates sha256
+    const refreshedA = await loadSkillCatalog({
+      bbProjectId: "project-alpha",
+      environmentId: "env-a",
+      localHostId: "host-local",
+      runBbJson,
+    });
+    expect(refreshedA.ok).toBe(true);
+    if (!refreshedA.ok) return;
+    expect(refreshedA.skills[0]?.sha256).toBe(sha256Hex("# Alpha v2 mutated\n"));
+    expect(refreshedA.skills[0]?.sha256).not.toBe(firstA.skills[0]?.sha256);
+
+    // No last-good cache reuse when refresh fails
+    failSkillList = true;
+    const failedRefresh = await loadSkillCatalog({
+      bbProjectId: "project-alpha",
+      environmentId: "env-a",
+      localHostId: "host-local",
+      runBbJson,
+    });
+    expect(failedRefresh).toMatchObject({ ok: false, code: "timeout" });
+  });
+
+  it("strips internal filesystem paths in public catalog projection and supports injected fs", async () => {
+    const virtualRepo = "/virtual-workspace/project-alpha";
+    const virtualSkill = `${virtualRepo}/.agents/skills/clean/SKILL.md`;
+    const virtualBytes = Buffer.from("# Clean virtual skill\n", "utf8");
+
+    const injectedFs: SkillCatalogFs = {
+      realpath: async (p) => {
+        if (p === virtualRepo || p === virtualSkill) return p;
+        throw Object.assign(new Error("ENOENT"), { code: "ENOENT" });
+      },
+      lstat: async (p) => {
+        if (p === virtualSkill) return { isSymbolicLink: () => false, isFile: () => true };
+        throw Object.assign(new Error("ENOENT"), { code: "ENOENT" });
+      },
+      stat: async (p) => {
+        if (p === virtualSkill) return { isFile: () => true };
+        throw Object.assign(new Error("ENOENT"), { code: "ENOENT" });
+      },
+      readFile: async (p) => {
+        if (p === virtualSkill) return virtualBytes;
+        throw Object.assign(new Error("ENOENT"), { code: "ENOENT" });
+      },
+    };
+
+    const result = await loadSkillCatalog({
+      bbProjectId: "project-alpha",
+      environmentId: "env-virtual",
+      localHostId: "host-local",
+      fs: injectedFs,
+      runBbJson: makeBbStub({
+        environments: {
+          "env-virtual": {
+            id: "env-virtual",
+            projectId: "project-alpha",
+            hostId: "host-local",
+            path: virtualRepo,
+            status: "ready",
+          },
+        },
+        skillsByEnv: {
+          "env-virtual": {
+            skills: [
+              {
+                id: "skill_virtual",
+                name: "clean",
+                description: "Virtual skill",
+                scope: "provider-project",
+                providers: ["codex"],
+                filePath: virtualSkill,
+              },
+            ],
+          },
+        },
+      }),
+    });
+
+    expect(result.ok).toBe(true);
+    if (!result.ok) return;
+
+    // Execution channel has verified path
+    expect(result.skills[0]?.resolvedPath).toBe(virtualSkill);
+    expect(result.skills[0]?.path).toBe(virtualSkill);
+    expect(result.skills[0]?.sha256).toBe(sha256Hex(virtualBytes));
+
+    // Public projection never exposes internal paths
+    const publicCatalog = toPublicSkillCatalog(result);
+    expect(publicCatalog.ok).toBe(true);
+    if (!publicCatalog.ok) return;
+
+    const serialized = JSON.stringify(publicCatalog);
+    expect(serialized).not.toContain(virtualRepo);
+    expect(serialized).not.toContain("filePath");
+    expect(serialized).not.toContain("resolvedPath");
+    expect(publicCatalog.skills[0]).toEqual({
+      id: "skill_virtual",
+      name: "clean",
+      description: "Virtual skill",
+      scope: "provider-project",
+      providers: ["codex"],
+      pluginId: null,
+      sha256: sha256Hex(virtualBytes),
+    });
+  });
+});
