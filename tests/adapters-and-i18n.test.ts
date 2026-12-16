@@ -467,3 +467,29 @@ describe("releaseTrain i18n namespace", () => {
     for (const term of ["sage", "ecommerce", "e-commerce", "loja", "d1", "astro"]) expect(text, term).not.toMatch(new RegExp(`\\b${term}\\b`));
   });
 });
+
+describe("hostCapacity i18n namespace", () => {
+  it("keeps full EN/PT parity for profiles, modes, quality states, controls and revision conflict", () => {
+    for (const messages of [en, pt]) {
+      const hc = messages.hostCapacity;
+      expect(hc).toBeTruthy();
+      expect(Object.keys(hc.profiles).sort()).toEqual(["balanced", "custom", "eco", "turbo"]);
+      expect(Object.keys(hc.modes).sort()).toEqual(["draining", "paused", "ready"]);
+      expect(Object.keys(hc.quality).sort()).toEqual(["ok", "unknown", "unsupported"]);
+      expect(hc.pauseIngestion.trim()).not.toBe("");
+      expect(hc.resume.trim()).not.toBe("");
+      expect(hc.drainTo.trim()).not.toBe("");
+      expect(hc.reload.trim()).not.toBe("");
+      expect(hc.revisionConflict.trim()).not.toBe("");
+      expect(hc.unavailable.trim()).not.toBe("");
+    }
+    expect(Object.keys(en.hostCapacity).sort()).toEqual(Object.keys(pt.hostCapacity).sort());
+  });
+
+  it("stays portable with zero local host, product or domain literals in either language", () => {
+    const text = JSON.stringify([en.hostCapacity, pt.hostCapacity]).toLowerCase();
+    for (const term of ["sage", "ecommerce", "e-commerce", "loja", "d1", "astro"]) {
+      expect(text, term).not.toMatch(new RegExp(`\\b${term}\\b`));
+    }
+  });
+});
