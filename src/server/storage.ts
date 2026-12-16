@@ -20,6 +20,10 @@ import {
   type ReleaseTrainRepoConfig,
   type ReleaseTrainStore,
 } from "../release-train/schema";
+import {
+  applyProfilePatch, createDefaultProfileStore, ProfileRevisionConflictError, ProfileStoreInvalidError,
+  ProfileStoreV1Schema, PROFILES_KEY, type ProfilePatch, type ProfileStoreV1,
+} from "./project-profiles";
 
 export class ReleaseTrainRevisionConflictError extends Error {
   readonly code = "REVISION_CONFLICT" as const;
@@ -301,7 +305,10 @@ interface StoredValues {
   "harness:guard:audit": z.infer<typeof auditEventSchema>[];
   "harness:decisor:records": z.infer<typeof triageRecordSchema>[];
   "harness:release-train:config": ReleaseTrainStore;
+  "harness:profiles": ProfileStoreV1;
 }
+
+const profileWriteQueues = new WeakMap<KvLike, Promise<unknown>>();
 
 export function createHarnessStore(kv: KvLike, onChanged?: (topic: string) => void) {
   async function write<Key extends keyof StoredValues>(
@@ -507,6 +514,26 @@ export function createHarnessStore(kv: KvLike, onChanged?: (topic: string) => vo
     },
     getReleaseTrainConfig,
     setReleaseTrainConfig,
+    async readProfiles(): Promise<ProfileStoreV1> {
+      const parsed = ProfileStoreV1Schema.safeParse(await kv.get(PROFILES_KEY));
+      return parsed.success ? parsed.data : createDefaultProfileStore();
+    },
+    updateProfiles(expectedRevision: number, patch: ProfilePatch): Promise<ProfileStoreV1> {
+      const prev = profileWriteQueues.get(kv) ?? Promise.resolve();
+      const run = prev.then(async () => {
+        const raw = await kv.get(PROFILES_KEY);
+        const parsed = ProfileStoreV1Schema.safeParse(raw);
+        if (raw !== undefined && !parsed.success) throw new ProfileStoreInvalidError();
+        const current = parsed.success ? parsed.data : createDefaultProfileStore();
+        if (current.revision !== expectedRevision) throw new ProfileRevisionConflictError(expectedRevision, current.revision);
+        const next = ProfileStoreV1Schema.parse({ ...applyProfilePatch(current, patch), revision: current.revision + 1 });
+        const bytes = Buffer.byteLength(JSON.stringify(next), "utf8");
+        if (bytes > KV_VALUE_LIMIT) throw new Error(`Profile store exceeds KV value limit (${bytes} > ${KV_VALUE_LIMIT} bytes).`);
+        return write(PROFILES_KEY, "profiles", next);
+      });
+      profileWriteQueues.set(kv, run.then(() => undefined, () => undefined));
+      return run;
+    },
     async upsertReleaseTrainProjectConfig(
       projectId: string,
       config: ReleaseTrainRepoConfig,
