@@ -490,6 +490,7 @@ export type HarnessRpcContract = {
   readonly profiles_get: Method<ProfilesGetInput | null, ProfilesGetResult>;
   readonly profiles_update: Method<ProfilesUpdateInput, ProfilesUpdateResult>;
   readonly skills_resolve: Method<SkillsRequestV1, SkillsResultV1>;
+  readonly skills_preview: Method<SkillsRequestV1, SkillsResultV1>;
   readonly capacity_status: Method<{ hostId?: string } | null, CapacityStatusResponse>;
   readonly capacity_update: Method<CapacityUpdateInput, CapacityStatusResponse>;
   readonly capacity_control: Method<CapacityControlInput, CapacityStatusResponse>;
@@ -1164,7 +1165,7 @@ function sanitizePreviewExtraSkills(values: readonly string[]): string[] {
 }
 
 /**
- * Fail-open hook wiring `profiles_get`, `profiles_update` and `skills_resolve`
+ * Fail-open hook wiring `profiles_get`, `profiles_update` and `skills_preview`
  * to both `TeamTemplatesTab` (role skills) and `ProjectsTab` (project skills).
  * Never leaks internal host paths or propagates RPC unavailability to global error state.
  */
@@ -1291,7 +1292,7 @@ export function useSkillProfiles() {
       })),
     };
     Promise.resolve()
-      .then(() => rpc.call("skills_resolve", request))
+      .then(() => rpc.call("skills_preview", request))
       .then(
         (result) => {
           const next: Record<string, readonly ResolvedSkill[]> = {};
@@ -1333,7 +1334,7 @@ export function useSkillProfiles() {
       ],
     };
     Promise.resolve()
-      .then(() => rpc.call("skills_resolve", request))
+      .then(() => rpc.call("skills_preview", request))
       .then(
         (result) => {
           const unit = result.units[0];

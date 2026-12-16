@@ -290,9 +290,9 @@ export function HostCapacityPanel({ adapter, locale: localeProp, messages: messa
   const heldReasons = status ? heldReasonEntries(status, labels.unknownReason) : [];
   const drainInfo = status?.drain ?? (status?.policy.mode === "draining"
     ? {
-        activeCount: status.queue.complete ? status.queue.running : null,
-        targetCount: drainTargetValid ? drainTargetNum : 0,
-        complete: status.queue.complete === true,
+        activeCount: null,
+        targetCount: null,
+        complete: false,
       }
     : null);
 
@@ -551,7 +551,7 @@ export function HostCapacityPanel({ adapter, locale: localeProp, messages: messa
                       data-testid="drain-progress"
                       className="rounded border border-border bg-muted/40 px-2.5 py-1.5 text-xs"
                     >
-                      {!drainInfo.complete || drainInfo.activeCount === null
+                      {!drainInfo.complete || drainInfo.activeCount === null || drainInfo.targetCount === null
                         ? labels.drainUnknown
                         : drainInfo.activeCount === 0
                           ? labels.drainConfirmedZero.replace("{target}", String(drainInfo.targetCount))

@@ -686,4 +686,30 @@ describe("readCapacitySample — volumes, symlinks, BB pagination/claims, pools,
     expect(staleRemote.blocked).toBe(true);
     expect(staleRemote.blockingReasons).toContain("stale_signal");
   });
+
+  it("marks quality.volumes='unknown' and overall='blocked' when one authorized root fails with EACCES even if another volume succeeds (BBP-151)", async () => {
+    const eacces = Object.assign(new Error("permission denied"), { code: "EACCES" });
+    const baseDeps = makeBaseDeps();
+    const sample = await readCapacitySample(
+      makeBaseInput({ roots: ["/srv/denied", "/srv/ok"] }),
+      {
+        ...baseDeps,
+        fs: {
+          ...baseDeps.fs!,
+          realpathSync: (p) => {
+            if (p === "/srv/denied") throw eacces;
+            return p;
+          },
+          statSync: () => ({ dev: 77n }),
+          statfsSync: () => ({ bavail: 100n * 1024n * 256n, blocks: 400n * 1024n * 256n, bsize: 4096n }),
+        },
+      },
+    );
+
+    expect(sample.volumes).toHaveLength(1);
+    expect(sample.quality.volumes).toBe("unknown");
+    expect(sample.quality.overall).toBe("blocked");
+    expect(sample.blocked).toBe(true);
+    expect(sample.blockingReasons).toContain("eacces");
+  });
 });

@@ -57,6 +57,7 @@ export interface RegisteredConsumerExecutor {
   readonly consumerVersion?: string;
   readonly allowedRoots: readonly string[];
   readonly allowedExecutorRoots?: readonly string[];
+  readonly allowedExecutableRoots?: readonly string[];
   readonly env?: Readonly<Record<string, string>>;
 }
 
@@ -123,6 +124,7 @@ export interface ExecutorValidationResult {
   readonly detail?: string;
   readonly normalizedRoots?: readonly string[];
   readonly normalizedScriptPath?: string;
+  readonly normalizedExecutablePath?: string;
 }
 
 export interface CapacityRuntimeStartOptions {
@@ -247,19 +249,20 @@ function isPathInsideRoot(targetPath: string, rootPath: string): boolean {
 function tryResolveRealpath(
   filePath: string,
   realpathFn?: (p: string) => string,
-): string {
-  if (!realpathFn) return resolve(filePath);
+): { ok: true; path: string } | { ok: false } {
+  if (!realpathFn) return { ok: true, path: resolve(filePath) };
   try {
-    return realpathFn(filePath);
+    return { ok: true, path: realpathFn(filePath) };
   } catch {
-    return resolve(filePath);
+    return { ok: false };
   }
 }
 
 /**
  * Validates a host-registered consumer executor fail-closed.
  * Rejects missing executors, host mismatches, outdated protocol versions,
- * non-canonical script names, paths outside allowed executor roots, and empty allowedRoots.
+ * unresolvable realpaths, non-canonical script names, paths outside allowed executor/executable roots,
+ * and empty allowedRoots.
  */
 export function validateRegisteredExecutor(
   executor: RegisteredConsumerExecutor | null | undefined,
@@ -288,7 +291,40 @@ export function validateRegisteredExecutor(
     return { ok: false, reason: CONSUMER_UNAVAILABLE_REASON, detail: "unsafe_executor_script_name" };
   }
 
-  const normalizedScriptPath = tryResolveRealpath(executor.scriptPath, realpathFn);
+  const resolvedExecutable = tryResolveRealpath(executor.executablePath, realpathFn);
+  if (!resolvedExecutable.ok) {
+    return { ok: false, reason: CONSUMER_UNAVAILABLE_REASON, detail: "unresolvable_executable_path" };
+  }
+  const normalizedExecutablePath = resolvedExecutable.path;
+
+  if (executor.allowedExecutableRoots !== undefined) {
+    if (!Array.isArray(executor.allowedExecutableRoots) || executor.allowedExecutableRoots.length === 0) {
+      return { ok: false, reason: CONSUMER_UNAVAILABLE_REASON, detail: "no_authorized_executable_roots" };
+    }
+    const normalizedExecutableRoots: string[] = [];
+    for (const root of executor.allowedExecutableRoots) {
+      if (!isSafeAbsolutePath(root)) {
+        return { ok: false, reason: CONSUMER_UNAVAILABLE_REASON, detail: "invalid_executable_root" };
+      }
+      const resolvedRoot = tryResolveRealpath(root, realpathFn);
+      if (!resolvedRoot.ok) {
+        return { ok: false, reason: CONSUMER_UNAVAILABLE_REASON, detail: "unresolvable_executable_root" };
+      }
+      normalizedExecutableRoots.push(resolvedRoot.path);
+    }
+    const insideExecutableRoot = normalizedExecutableRoots.some((root) =>
+      isPathInsideRoot(normalizedExecutablePath, root),
+    );
+    if (!insideExecutableRoot) {
+      return { ok: false, reason: CONSUMER_UNAVAILABLE_REASON, detail: "executable_outside_allowed_roots" };
+    }
+  }
+
+  const resolvedScript = tryResolveRealpath(executor.scriptPath, realpathFn);
+  if (!resolvedScript.ok) {
+    return { ok: false, reason: CONSUMER_UNAVAILABLE_REASON, detail: "unresolvable_executor_path" };
+  }
+  const normalizedScriptPath = resolvedScript.path;
   if (basename(normalizedScriptPath) !== CAPACITY_CONSUMER_SCRIPT_NAME) {
     return { ok: false, reason: CONSUMER_UNAVAILABLE_REASON, detail: "unsafe_executor_symlink" };
   }
@@ -302,7 +338,11 @@ export function validateRegisteredExecutor(
       if (!isSafeAbsolutePath(root)) {
         return { ok: false, reason: CONSUMER_UNAVAILABLE_REASON, detail: "invalid_executor_root" };
       }
-      normalizedExecRoots.push(tryResolveRealpath(root, realpathFn));
+      const resolvedRoot = tryResolveRealpath(root, realpathFn);
+      if (!resolvedRoot.ok) {
+        return { ok: false, reason: CONSUMER_UNAVAILABLE_REASON, detail: "unresolvable_executor_root" };
+      }
+      normalizedExecRoots.push(resolvedRoot.path);
     }
     const insideExecRoot = normalizedExecRoots.some((root) => isPathInsideRoot(normalizedScriptPath, root));
     if (!insideExecRoot) {
@@ -327,6 +367,7 @@ export function validateRegisteredExecutor(
     reason: "ok",
     normalizedRoots,
     normalizedScriptPath,
+    normalizedExecutablePath,
   };
 }
 
@@ -591,6 +632,8 @@ export function createCapacityRuntime(deps: CapacityRuntimeDeps): CapacityRuntim
 
   let currentCursor: string | null = null;
   let lastCursorEpoch = 0;
+  let pendingCursor: string | null = null;
+  let pendingCursorEpoch = 0;
   let cursorWriteChain: Promise<void> = Promise.resolve();
   let hysteresisState: CapacityHysteresisState | null = null;
 
@@ -623,14 +666,26 @@ export function createCapacityRuntime(deps: CapacityRuntimeDeps): CapacityRuntim
   };
 
   async function resolveValidatedExecutor(): Promise<
-    | { ok: true; executor: RegisteredConsumerExecutor; normalizedRoots: readonly string[]; normalizedScriptPath: string }
+    | {
+        ok: true;
+        executor: RegisteredConsumerExecutor;
+        normalizedRoots: readonly string[];
+        normalizedScriptPath: string;
+        normalizedExecutablePath: string;
+      }
     | { ok: false; detail: string }
   > {
     const rawExecutor = deps.resolveExecutor
       ? await deps.resolveExecutor(deps.hostId)
       : (deps.executor ?? null);
     const validation = validateRegisteredExecutor(rawExecutor, deps.hostId, realpathFn);
-    if (!validation.ok || !rawExecutor || !validation.normalizedRoots || !validation.normalizedScriptPath) {
+    if (
+      !validation.ok ||
+      !rawExecutor ||
+      !validation.normalizedRoots ||
+      !validation.normalizedScriptPath ||
+      !validation.normalizedExecutablePath
+    ) {
       return { ok: false, detail: validation.detail ?? "consumer_unavailable" };
     }
     return {
@@ -638,6 +693,7 @@ export function createCapacityRuntime(deps: CapacityRuntimeDeps): CapacityRuntim
       executor: rawExecutor,
       normalizedRoots: validation.normalizedRoots,
       normalizedScriptPath: validation.normalizedScriptPath,
+      normalizedExecutablePath: validation.normalizedExecutablePath,
     };
   }
 
@@ -693,7 +749,7 @@ export function createCapacityRuntime(deps: CapacityRuntimeDeps): CapacityRuntim
     };
 
     const response = await commandRunner({
-      file: resolved.executor.executablePath,
+      file: resolved.normalizedExecutablePath,
       args: [resolved.normalizedScriptPath, command],
       shell: false,
       stdin: JSON.stringify(envelope),
@@ -834,6 +890,8 @@ export function createCapacityRuntime(deps: CapacityRuntimeDeps): CapacityRuntim
     timerScheduler: guardedTimerScheduler,
     readPolicy: deps.readPolicy,
     readSnapshot: async (_hostId, signal) => {
+      pendingCursor = null;
+      pendingCursorEpoch = lastCursorEpoch;
       const data = await invokeConsumerCommand<{ cursor: string | null }, SnapshotCommandData>(
         "snapshot",
         { cursor: currentCursor },
@@ -877,7 +935,8 @@ export function createCapacityRuntime(deps: CapacityRuntimeDeps): CapacityRuntim
         ? data.nextCursor.trim()
         : null;
       if (nextCursor !== null && !disposed) {
-        await persistCursorShortLock(nextCursor, data.snapshot.epoch ?? lastCursorEpoch);
+        pendingCursor = nextCursor;
+        pendingCursorEpoch = data.snapshot.epoch ?? lastCursorEpoch;
       }
 
       return {
@@ -966,6 +1025,14 @@ export function createCapacityRuntime(deps: CapacityRuntimeDeps): CapacityRuntim
       return { status: "rejected", reason: data?.reason ?? "draft_rejected" };
     },
     reconcileClaims: deps.reconcileClaims,
+    onTickComplete: async (outcome) => {
+      const cursorToCommit = pendingCursor;
+      const epochToCommit = pendingCursorEpoch;
+      pendingCursor = null;
+      if (cursorToCommit !== null && !disposed && (outcome.status === "ok" || outcome.status === "skipped")) {
+        await persistCursorShortLock(cursorToCommit, epochToCommit);
+      }
+    },
     onError: deps.onError,
   });
 

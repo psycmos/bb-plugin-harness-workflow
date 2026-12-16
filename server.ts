@@ -1,8 +1,10 @@
 import { createHash, randomUUID } from "node:crypto";
 import { execFile } from "node:child_process";
 import { constants, existsSync } from "node:fs";
+import * as nodeFs from "node:fs";
 import { lstat, mkdir, mkdtemp, open, readFile, readlink, realpath, rename, rm, stat, unlink, writeFile } from "node:fs/promises";
 import { homedir, tmpdir } from "node:os";
+import * as nodeOs from "node:os";
 import { basename, delimiter, dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
 import { fileURLToPath } from "node:url";
 import { isDeepStrictEqual } from "node:util";
@@ -65,9 +67,9 @@ import {
   type DispatchManifest, type DispatchReceiptPayload, type DispatchSkillCatalogSnapshot, type PrepareDispatchReady,
 } from "./src/dispatch";
 import {
-  DEFAULT_SKILL_POLICY_V1, ProjectDevServerV1Schema, ResolvedSkillV1Schema, SafeIdentifierSchema,
+  buildPreviewSkillPolicy, DEFAULT_SKILL_POLICY_V1, ProjectDevServerV1Schema, ResolvedSkillV1Schema, SafeIdentifierSchema,
   SkillPolicyV1Schema, SkillsRequestV1Schema, SkillsResultV1Schema, resolveSkillsV1,
-  type SkillCatalogV1, type SkillPolicyV1,
+  type SkillCatalogV1, type SkillPolicyV1, type SkillsRequestV1,
 } from "./src/engine/skill-policy";
 import {
   loadSkillCatalog, toPublicSkillCatalog,
@@ -134,8 +136,14 @@ import {
 import {
   readCapacitySample,
   type AuthorizedRootInput,
+  type BbThreadsPage,
   type CapacitySample as SensorCapacitySample,
   type CapacitySensorsDeps,
+  type ConcurrencyLimitStatus,
+  type FsAdapter,
+  type OsAdapter,
+  type PoolsReadResult,
+  type RawPoolEntry,
 } from "./src/server/capacity-sensors";
 import { SafeHostIdSchema } from "./src/server/storage";
 import type { IntakeTimerScheduler, IntakeWakeReason } from "./src/server/intake-tick";
@@ -438,7 +446,7 @@ const preparedDispatchSchema = z.discriminatedUnion("ready", [
   z.object({
     ...preparedFields,
     ready: z.literal(false),
-    blockedBy: z.union([DispatchBlockedReasonSchema, z.literal("capacity-draining")]),
+    blockedBy: z.union([DispatchBlockedReasonSchema, z.literal("capacity-draining"), z.literal("capacity-unavailable")]),
     reason: z.string(),
     triage: DispatchTriageRecordSchema.nullable(),
   }),
@@ -1121,6 +1129,10 @@ export const rpcContract = defineRpcContract({
     }),
   },
   skills_resolve: {
+    input: SkillsRequestV1Schema,
+    output: SkillsResultV1Schema,
+  },
+  skills_preview: {
     input: SkillsRequestV1Schema,
     output: SkillsResultV1Schema,
   },
@@ -2289,9 +2301,9 @@ function jsonItems(stdout: string): Record<string, unknown>[] {
 }
 const optionalString = (value: unknown) => typeof value === "string" && value.trim() !== "" ? value : null;
 
-function runBbJson(args: string[]): Promise<string> {
+function runBbJson(args: string[], signal?: AbortSignal): Promise<string> {
   return new Promise((resolveOutput, reject) => {
-    execFile(resolveBbCli(), args, { timeout: 10_000 }, (error, output) => {
+    execFile(resolveBbCli(), args, { timeout: 10_000, signal }, (error, output) => {
       if (error) reject(error);
       else resolveOutput(output);
     });
@@ -3190,6 +3202,44 @@ export function createHarnessService({
       // Best-effort BB project discovery lookup
     }
     return roots;
+  }
+
+  async function loadSkillsResolutionContext(request: SkillsRequestV1): Promise<{
+    basePolicy: SkillPolicyV1;
+    catalogV1: SkillCatalogV1;
+  }> {
+    const profiles = await store.readProfiles();
+    const basePolicy = profileStoreToSkillPolicy(profiles);
+    if (request.environmentId === "portable-package") {
+      const catalogV1 = (await buildPortableBundledCatalog(pluginDir, request.bbProjectId, request.environmentId)).catalog;
+      return { basePolicy, catalogV1 };
+    }
+    const catalogResult = await loadSkillCatalog({
+      bbProjectId: request.bbProjectId,
+      environmentId: request.environmentId,
+      runBbJson: bbJsonRunner,
+      fs: skillCatalogFs,
+      localHostId,
+      homeDir: skillCatalogHomeDir,
+      pluginDir,
+      authorizedRoots: skillCatalogAuthorizedRoots,
+    });
+    if (!catalogResult.ok) {
+      throw new SkillCatalogUnavailableError(catalogResult.code, catalogResult.message);
+    }
+    const catalogV1: SkillCatalogV1 = {
+      bbProjectId: catalogResult.bbProjectId,
+      environmentId: catalogResult.environmentId,
+      skills: catalogResult.skills.map((entry) => ({
+        id: entry.id,
+        name: entry.name,
+        scope: entry.scope,
+        providers: [...entry.providers],
+        path: entry.path,
+        sha256: entry.sha256,
+      })),
+    };
+    return { basePolicy, catalogV1 };
   }
 
   const readCapacitySampleForHost = capacityDeps?.readSample
@@ -5101,8 +5151,27 @@ export function createHarnessService({
         .flatMap(({ visit }) => visit ? [visit] : []);
       if (manifest.operationKind === "new-wave") {
         const legacyPolicy = await store.getStoredLegacyExecutionPolicy().catch(() => null);
-        const capCfg = await store.getCapacityConfig(capacityHostId, legacyPolicy).catch(() => null);
-        if (capCfg?.record.policy.mode === "draining") {
+        let capCfg: Awaited<ReturnType<typeof store.getCapacityConfig>>;
+        try {
+          capCfg = await store.getCapacityConfig(capacityHostId, legacyPolicy);
+        } catch {
+          const reason = "Host capacity configuration is unavailable: new-wave admissions are blocked fail-closed until capacity storage recovers.";
+          return {
+            prepared: {
+              ready: false as const,
+              blockedBy: "capacity-unavailable" as const,
+              reason,
+              contextDecision: null,
+              triage: null,
+              validation: null,
+              excludedProviders: normalizeExcludedProviders(manifest.excludeProviders),
+              warnings: [reason],
+            },
+            receipt: null,
+            overrideApprovalId: null,
+          };
+        }
+        if (capCfg.record.policy.mode === "draining") {
           const reason = "Host capacity is draining: new manual and automatic admissions are blocked until drain completes or mode is resumed.";
           return {
             prepared: {
@@ -7196,45 +7265,13 @@ export function createHarnessService({
     },
     async skills_resolve(input: RpcInput<"skills_resolve">) {
       const request = SkillsRequestV1Schema.parse(input);
-      const profiles = await store.readProfiles();
-      const basePolicy = profileStoreToSkillPolicy(profiles);
-      let catalogV1: SkillCatalogV1;
-      if (request.environmentId === "portable-package") {
-        catalogV1 = (await buildPortableBundledCatalog(pluginDir, request.bbProjectId, request.environmentId)).catalog;
-      } else {
-        const catalogResult = await loadSkillCatalog({
-          bbProjectId: request.bbProjectId,
-          environmentId: request.environmentId,
-          runBbJson: bbJsonRunner,
-          fs: skillCatalogFs,
-          localHostId,
-          homeDir: skillCatalogHomeDir,
-          pluginDir,
-          authorizedRoots: skillCatalogAuthorizedRoots,
-        });
-        if (!catalogResult.ok) {
-          throw new SkillCatalogUnavailableError(catalogResult.code, catalogResult.message);
-        }
-        catalogV1 = {
-          bbProjectId: catalogResult.bbProjectId,
-          environmentId: catalogResult.environmentId,
-          skills: catalogResult.skills.map((entry) => ({
-            id: entry.id,
-            name: entry.name,
-            scope: entry.scope,
-            providers: [...entry.providers],
-            path: entry.path,
-            sha256: entry.sha256,
-          })),
-        };
-      }
-      const policy = request.units.every((unit) => unit.unitKey.startsWith("preview:"))
-        ? {
-            ...basePolicy,
-            allowedExtraSkills: catalogV1.skills.map((entry) => entry.id),
-          }
-        : basePolicy;
-      return resolveSkillsV1(request, policy, catalogV1);
+      const { basePolicy, catalogV1 } = await loadSkillsResolutionContext(request);
+      return resolveSkillsV1(request, basePolicy, catalogV1);
+    },
+    async skills_preview(input: RpcInput<"skills_preview">) {
+      const request = SkillsRequestV1Schema.parse(input);
+      const { basePolicy, catalogV1 } = await loadSkillsResolutionContext(request);
+      return resolveSkillsV1(request, buildPreviewSkillPolicy(basePolicy, catalogV1), catalogV1);
     },
     async capacity_status(input: RpcInput<"capacity_status">) {
       const response = await capacityService.capacity_status(input);
@@ -7300,6 +7337,109 @@ export function resolveDefaultReleaseTrainStorageDir(env: NodeJS.ProcessEnv = pr
   return join(homedir(), ".bb", "plugin-data", "harness-workflow", "release-train");
 }
 
+function parseBbConcurrencyLimitStatus(raw: unknown): ConcurrencyLimitStatus | null {
+  if (!raw || typeof raw !== "object" || Array.isArray(raw)) return null;
+  return raw as ConcurrencyLimitStatus;
+}
+
+function parseBbThreadsPage(raw: unknown): BbThreadsPage | null {
+  if (Array.isArray(raw)) {
+    return { threads: raw, nextCursor: null, hasMore: false };
+  }
+  if (!raw || typeof raw !== "object") return null;
+  const obj = raw as Record<string, unknown>;
+  const threads = Array.isArray(obj.threads) ? obj.threads : Array.isArray(obj.items) ? obj.items : null;
+  if (!threads) return null;
+  const nextCursor = typeof obj.nextCursor === "string" && obj.nextCursor.trim() !== "" ? obj.nextCursor.trim() : null;
+  const hasMore = typeof obj.hasMore === "boolean" ? obj.hasMore : nextCursor !== null;
+  return { threads, nextCursor, hasMore };
+}
+
+function parseBbPoolsSummary(raw: unknown): PoolsReadResult {
+  if (Array.isArray(raw)) {
+    return { status: "ok", pools: raw as RawPoolEntry[] };
+  }
+  if (!raw || typeof raw !== "object") return { status: "unknown" };
+  const obj = raw as Record<string, unknown>;
+  if (Array.isArray(obj.pools)) {
+    return { status: "ok", pools: obj.pools as RawPoolEntry[] };
+  }
+  const mapSource = obj.pools && typeof obj.pools === "object"
+    ? (obj.pools as Record<string, unknown>)
+    : obj.providers && typeof obj.providers === "object"
+      ? (obj.providers as Record<string, unknown>)
+      : null;
+  if (!mapSource) return { status: "unknown" };
+  const pools: RawPoolEntry[] = [];
+  for (const [poolKey, value] of Object.entries(mapSource)) {
+    if (!value || typeof value !== "object" || Array.isArray(value)) continue;
+    pools.push({ poolKey, ...(value as Record<string, unknown>) });
+  }
+  return { status: "ok", pools };
+}
+
+const defaultCapacityFsAdapter: FsAdapter = {
+  readFileSync: (path, encoding) => nodeFs.readFileSync(path, encoding),
+  realpathSync: (path) => nodeFs.realpathSync(path),
+  lstatSync: (path) => nodeFs.lstatSync(path),
+  statSync: (path, options) => (options?.bigint ? nodeFs.statSync(path, { bigint: true }) : nodeFs.statSync(path)),
+  statfsSync: (path, options) => nodeFs.statfsSync(path, options),
+};
+
+export function createProductionCapacityDeps(options: {
+  localHostId?: string;
+  authorizedRoots?: readonly AuthorizedRootInput[];
+  runBbJson?: (args: string[], signal?: AbortSignal) => Promise<string>;
+  os?: OsAdapter;
+  fs?: FsAdapter;
+  enableBbCliProbes?: boolean;
+} = {}): HarnessCapacityDeps {
+  const hostId = resolveSafeCapacityHostId(options.localHostId);
+  const runCli = options.runBbJson ?? runBbJson;
+  const probeBb = options.enableBbCliProbes ?? (Boolean(options.runBbJson) || !process.env.VITEST);
+
+  const sensorsDeps: CapacitySensorsDeps = {
+    localHostId: hostId,
+    os: options.os ?? nodeOs,
+    fs: options.fs ?? defaultCapacityFsAdapter,
+    readConcurrencyLimitStatus: async (signal) => {
+      if (!probeBb) return null;
+      try {
+        const stdout = await runCli(["concurrency-limit", "status", "--json"], signal);
+        return parseBbConcurrencyLimitStatus(JSON.parse(stdout));
+      } catch {
+        return null;
+      }
+    },
+    listThreadsPage: async ({ cursor, limit, signal }) => {
+      if (!probeBb) return null;
+      try {
+        const args = ["thread", "list", "--json", "--limit", String(limit)];
+        if (cursor) args.push("--cursor", cursor);
+        const stdout = await runCli(args, signal);
+        return parseBbThreadsPage(JSON.parse(stdout));
+      } catch {
+        return null;
+      }
+    },
+    readPools: async (signal) => {
+      if (!probeBb) return null;
+      try {
+        const stdout = await runCli(["pool", "status", "--summary", "--json"], signal);
+        return parseBbPoolsSummary(JSON.parse(stdout));
+      } catch {
+        return { status: "unknown" };
+      }
+    },
+  };
+
+  return {
+    hostId,
+    authorizedRoots: options.authorizedRoots ? [...options.authorizedRoots] : [],
+    sensorsDeps,
+  };
+}
+
 export default async function plugin(bb: BbPluginApi) {
   const settings = bb.settings.define({
     defaultLocale: { type: "string", label: "Default language (en or pt)", default: "en" },
@@ -7329,9 +7469,13 @@ export default async function plugin(bb: BbPluginApi) {
     harvestDir: process.env.BB_HARNESS_HARVEST_DIR ?? null,
     promptRoots,
     listGraphStudioGraphs: cacheGraphStudioReader(readBbGraphStudioGraphs),
-    listDiscoveredProjects: readBbDiscoveredProjects,
+    listDiscoveredProjects: process.env.VITEST ? async () => ({ projects: [], warnings: [] }) : readBbDiscoveredProjects,
     roleCatalogPath,
     storageDir: resolveDefaultReleaseTrainStorageDir(process.env),
+    capacityDeps: createProductionCapacityDeps({
+      localHostId: process.env.BB_HOST_ID?.trim() || undefined,
+      authorizedRoots: [pluginDir],
+    }),
   });
   await purgeMappedRoleOverrides();
   bb.rpc.register(rpcContract, handlers);

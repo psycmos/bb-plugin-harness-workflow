@@ -1,6 +1,6 @@
 import { execFile } from "node:child_process";
 import { createHash } from "node:crypto";
-import { link, lstat, mkdir, mkdtemp, readdir, readFile, rename, rm, stat, symlink, writeFile } from "node:fs/promises";
+import { chmod, link, lstat, mkdir, mkdtemp, readdir, readFile, rename, rm, stat, symlink, writeFile } from "node:fs/promises";
 import { homedir, tmpdir } from "node:os";
 import { join } from "node:path";
 import { createFakePluginHost } from "@get-bb/plugin-sdk/testing";
@@ -8,6 +8,7 @@ import { afterAll, beforeAll, describe, expect, it, vi } from "vitest";
 import plugin, {
   archiveBbThread, cacheGraphStudioReader, createBbRuntimeProbe, createBbTaskRoundStore,
   createHarnessService as rawCreateHarnessService,
+  createProductionCapacityDeps,
   parseGraphStudioGraphs, readBbGraphStudioGraphs, readBbThreadContext,
   resolveDefaultReleaseTrainStorageDir, resolveDefaultRoleCatalogPath,
   ROUND_MARKER, rpcContract, writeSafeHarvestFile,
@@ -873,7 +874,7 @@ it("returns an empty Crew mirror when the SDK is unbound, listing fails or Crew 
   }
 });
 
-it("registers 60 RPCs and one CLI with the SDK, honors defaults and broadcasts mutations", async () => {
+it("registers 61 RPCs and one CLI with the SDK, honors defaults and broadcasts mutations", async () => {
   const { bb, harness } = createFakePluginHost({ settings: { defaultLocale: "pt", defaultGuardMode: "enforce" } });
   const registerCli = vi.spyOn(bb.cli, "register");
   const onDispose = vi.spyOn(bb, "onDispose");
@@ -888,7 +889,7 @@ it("registers 60 RPCs and one CLI with the SDK, honors defaults and broadcasts m
       ]),
     }));
     expect(harness.registrations.rpcMethods).toEqual(Object.keys(rpcContract));
-    expect(harness.registrations.rpcMethods).toHaveLength(60);
+    expect(harness.registrations.rpcMethods).toHaveLength(61);
     expect(harness.registrations.settingsDescriptors).toEqual({
       defaultLocale: { type: "string", label: "Default language (en or pt)", default: "en" },
     });
@@ -7286,6 +7287,251 @@ describe("CP-WIRE · capacity server wiring, real scheduler, CLI/RPC and lifecyc
       await service.disposeCapacityRuntime();
     } finally {
       await rm(dir, { recursive: true, force: true });
+    }
+  });
+
+  it("rejects unauthorized extraSkills in skills_resolve even when unitKey starts with preview:, while skills_preview resolves drafts (BBP-154)", async () => {
+    const kv = memoryKv();
+    const store = createHarnessStore(kv);
+    const service = createHarnessService({ store, pluginDir: process.cwd() });
+
+    const request = {
+      version: 1 as const,
+      bbProjectId: "portable-package",
+      environmentId: "portable-package",
+      units: [
+        {
+          unitKey: "preview:worker",
+          role: "worker" as const,
+          kind: "code" as const,
+          tier: "T2" as const,
+          domain: "general",
+          providerId: "generic",
+          isBug: false,
+          extraSkills: ["cross-review"],
+        },
+      ],
+    };
+
+    const strictRes = await service.skills_resolve(request);
+    const strictUnit = strictRes.units[0];
+    expect(strictUnit && "error" in strictUnit).toBe(true);
+    if (strictUnit && "error" in strictUnit) {
+      expect(strictUnit.error.code).toBe("skill_forbidden");
+    }
+
+    const cliRes = await runHarnessCli(
+      ["skills", "resolve", "--request-json", JSON.stringify(request), "--json"],
+      { service },
+    );
+    expect(cliRes.exitCode, cliRes.stderr).toBe(0);
+    const cliPayload = JSON.parse(cliRes.stdout!);
+    expect(cliPayload.units[0].error?.code).toBe("skill_forbidden");
+
+    const previewRes = await service.skills_preview(request);
+    const previewUnit = previewRes.units[0];
+    expect(previewUnit && "skills" in previewUnit).toBe(true);
+    if (previewUnit && "skills" in previewUnit) {
+      expect(previewUnit.skills.map((s) => s.name)).toContain("cross-review");
+    }
+  });
+
+  it("enforces owner uid and 0700 directory privacy for capacity decide --input-file and avoids shared tmpdir default (BBP-157)", async () => {
+    const dir = await mkdtemp(join(tmpdir(), "cp-input-perm-"));
+    const payload = JSON.stringify({
+      version: 1,
+      ledger: { epoch: 1, leases: [], tickets: [], claims: [] },
+      request: {
+        id: "req-perm-1",
+        phase: "worker",
+        runId: "run-perm-1",
+        tier: "T2",
+        routes: [{ modelId: "model-a", poolKey: "pool-a", lab: "lab-a" }],
+        authorLabs: [],
+        dualReview: false,
+        units: [{ id: "u1", tier: "T2" }],
+      },
+    });
+    try {
+      const kv = memoryKv();
+      const service = createHarnessService({ store: createHarnessStore(kv), localHostId: "host-perm" });
+
+      // 1. Directory with group/other permissions (0755) is rejected
+      const openDir = join(dir, "open-dir");
+      await mkdir(openDir, { mode: 0o755 });
+      await chmod(openDir, 0o755);
+      const fileInOpenDir = join(openDir, "req.json");
+      await writeFile(fileInOpenDir, payload, { mode: 0o600 });
+      await chmod(fileInOpenDir, 0o600);
+
+      const openDirRes = await runHarnessCli(
+        ["capacity", "decide", "--input-file", fileInOpenDir, "--json"],
+        { service, capacityInputDir: openDir },
+      );
+      expect(openDirRes.exitCode).toBe(1);
+      expect(JSON.parse(openDirRes.stderr!).code).toBe("insecure_dir_permissions");
+
+      // 2. Private 0700 directory + 0600 file owned by another uid is rejected
+      const privateDir = join(dir, "private-dir");
+      await mkdir(privateDir, { mode: 0o700 });
+      await chmod(privateDir, 0o700);
+      const validFile = join(privateDir, "req.json");
+      await writeFile(validFile, payload, { mode: 0o600 });
+      await chmod(validFile, 0o600);
+
+      if (typeof process.getuid === "function") {
+        const currentUid = process.getuid();
+        const uidSpy = vi.spyOn(process, "getuid").mockReturnValue(currentUid + 12345);
+        try {
+          const wrongOwnerRes = await runHarnessCli(
+            ["capacity", "decide", "--input-file", validFile, "--json"],
+            { service, capacityInputDir: privateDir },
+          );
+          expect(wrongOwnerRes.exitCode).toBe(1);
+          expect(["untrusted_dir_owner", "untrusted_file_owner"]).toContain(JSON.parse(wrongOwnerRes.stderr!).code);
+        } finally {
+          uidSpy.mockRestore();
+        }
+      }
+
+      // 3. Default directory (when capacityInputDir omitted) is NOT shared tmpdir/bb-harness-capacity
+      const sharedLegacyDir = join(tmpdir(), "bb-harness-capacity");
+      await mkdir(sharedLegacyDir, { recursive: true, mode: 0o700 });
+      const legacyFile = join(sharedLegacyDir, `legacy-${Date.now()}.json`);
+      await writeFile(legacyFile, payload, { mode: 0o600 });
+      try {
+        const legacyRes = await runHarnessCli(
+          ["capacity", "decide", "--input-file", legacyFile, "--json"],
+          { service },
+        );
+        expect(legacyRes.exitCode).toBe(1);
+        expect(JSON.parse(legacyRes.stderr!).code).toBe("path_outside_allowed_dir");
+      } finally {
+        await rm(legacyFile, { force: true });
+      }
+
+      // 4. Valid 0700 dir + 0600 file owned by current user succeeds
+      const okRes = await runHarnessCli(
+        ["capacity", "decide", "--input-file", validFile, "--json"],
+        { service, capacityInputDir: privateDir },
+      );
+      expect(okRes.exitCode, okRes.stderr).toBe(0);
+    } finally {
+      await rm(dir, { recursive: true, force: true });
+    }
+  });
+
+  it("wires real sensorsDeps in plugin(bb) so capacity_status reads live host CPU/RAM/volume telemetry (BBP-159)", async () => {
+    const { bb, harness } = createFakePluginHost();
+    await plugin(bb);
+    try {
+      expect(harness.registrations.rpcMethods).toContain("skills_preview");
+      const status = await harness.callRpc("capacity_status", null) as {
+        sample: {
+          cpu: { cores: number | null; load1: number | null };
+          ram: { total: number | null; available: number | null };
+          volumes: Array<{ id: string; free: number; total: number }>;
+        } | null;
+      };
+      expect(status.sample).not.toBeNull();
+      expect(status.sample!.cpu.cores).toBeGreaterThan(0);
+      expect(status.sample!.ram.total).toBeGreaterThan(0);
+      expect(status.sample!.volumes.length).toBeGreaterThan(0);
+    } finally {
+      await harness.dispose();
+    }
+
+    // Also prove createProductionCapacityDeps parses concurrency-limit, paginated threads and pool summary end-to-end
+    const bbCalls: string[][] = [];
+    const prodDeps = createProductionCapacityDeps({
+      localHostId: "host-prod-test",
+      authorizedRoots: [process.cwd()],
+      runBbJson: async (args) => {
+        bbCalls.push(args);
+        if (args[0] === "concurrency-limit") {
+          return JSON.stringify({
+            globalLimit: 22,
+            hosts: [{ id: "host-prod-test", effectiveLimit: 12, status: "online" }],
+          });
+        }
+        if (args[0] === "thread") {
+          if (!args.includes("--cursor")) {
+            return JSON.stringify({
+              threads: [{ id: "thr_1", hostId: "host-prod-test", status: "running" }],
+              nextCursor: "page-2",
+              hasMore: true,
+            });
+          }
+          return JSON.stringify({
+            threads: [{ id: "thr_2", hostId: "host-other", status: "running" }],
+            nextCursor: null,
+            hasMore: false,
+          });
+        }
+        if (args[0] === "pool") {
+          return JSON.stringify({
+            providers: {
+              "lab-alpha": { state: "green", usedPercent: 20, readyCount: 3, exhausted: false },
+            },
+          });
+        }
+        throw new Error(`Unexpected bb call: ${args.join(" ")}`);
+      },
+    });
+    const service = createHarnessService({
+      store: createHarnessStore(memoryKv()),
+      localHostId: "host-prod-test",
+      capacityDeps: prodDeps,
+    });
+    const prodStatus = await service.capacity_status(null);
+    expect(prodStatus.sample).not.toBeNull();
+    expect(prodStatus.sample!.bb.globalLimit).toBe(22);
+    expect(prodStatus.sample!.bb.hostLimit).toBe(12);
+    expect(prodStatus.sample!.bb.globalUsed).toBe(2);
+    expect(prodStatus.sample!.bb.hostUsed).toBe(1);
+    expect(prodStatus.sample!.bb.complete).toBe(true);
+    expect(prodStatus.sample!.volumes.length).toBeGreaterThan(0);
+    expect(bbCalls.some((c) => c[0] === "concurrency-limit")).toBe(true);
+    expect(bbCalls.some((c) => c[0] === "thread" && c.includes("page-2"))).toBe(true);
+    expect(bbCalls.some((c) => c[0] === "pool")).toBe(true);
+    await service.disposeCapacityRuntime();
+  });
+
+  it("fails closed in dispatch_prepare for new-wave when store.getCapacityConfig throws (BBP-161)", async () => {
+    const kv = memoryKv();
+    const store = createHarnessStore(kv);
+    const failingStore = Object.assign(Object.create(Object.getPrototypeOf(store)), store, {
+      getCapacityConfig: vi.fn(async () => {
+        throw new Error("KV backend temporarily unavailable");
+      }),
+    });
+    const service = createHarnessService({
+      store: failingStore,
+      localHostId: "host-fail-closed",
+    });
+
+    const prepared = await service.dispatch_prepare({
+      usedTokens: 1000,
+      modelContextWindow: 200_000,
+      manifest: {
+        taskKey: "CPW-161",
+        request: "New wave when capacity store fails",
+        operationKind: "new-wave",
+        units: [{
+          id: "u1",
+          title: "Unit 1",
+          kind: "code",
+          tier: "T2",
+          domain: "backend",
+          ownedPaths: ["src/a.ts"],
+          verifyCmd: "npm test",
+          prompt: "Do work",
+        }],
+      },
+    });
+    expect(prepared.ready).toBe(false);
+    if (!prepared.ready) {
+      expect(prepared.blockedBy).toBe("capacity-unavailable");
     }
   });
 });

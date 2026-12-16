@@ -633,6 +633,18 @@ function resolveUnit(
   };
 }
 
+export function buildPreviewSkillPolicy(
+  basePolicyInput: z.input<typeof SkillPolicyV1Schema>,
+  catalogInput: z.input<typeof SkillCatalogV1Schema>,
+): SkillPolicyV1 {
+  const basePolicy = SkillPolicyV1Schema.parse(basePolicyInput);
+  const catalog = SkillCatalogV1Schema.parse(catalogInput);
+  return {
+    ...basePolicy,
+    allowedExtraSkills: catalog.skills.map((entry) => entry.id),
+  };
+}
+
 export function resolveSkillsV1(
   requestInput: z.input<typeof SkillsRequestV1Schema>,
   policyInput: z.input<typeof SkillPolicyV1Schema>,

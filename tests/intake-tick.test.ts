@@ -933,4 +933,77 @@ describe("CP-TICK · two processes, timeout non-retry, stop invalidation, timer 
     });
     await tick.stop();
   });
+
+  it("treats 'completed' claim state as blocking locally to prevent re-emission, while 'released' and 'failed' still allow emission (BBP-152)", async () => {
+    const now = 6_500_000;
+    const candidate = makeCandidate(now);
+    const intentId = computeIntakeIntentKey({
+      host: "host-alpha",
+      project: candidate.project,
+      repo: candidate.repo,
+      task: candidate.task,
+      planHash: candidate.planRef.planHash,
+      baseSha: candidate.baseSha,
+      wave: candidate.wave,
+      targetRef: candidate.targetRef,
+    });
+
+    let claimCalls = 0;
+    let emitCalls = 0;
+
+    const completedTick = createIntakeTick({
+      hostId: "host-alpha",
+      nowMs: () => now,
+      debounceMs: 0,
+      readPolicy: () => makePolicy(),
+      readSnapshot: () =>
+        makeSnapshot(now, {
+          candidates: [candidate],
+          inFlightClaims: [{ intentId, state: "completed" }],
+        }),
+      decide: ({ candidates }) => ({ admit: candidates.map((c) => ({ task: c.task })) }),
+      claimIntent: () => {
+        claimCalls += 1;
+        return { status: "acquired", claimToken: "tok-should-not-happen" };
+      },
+      emitIntent: () => {
+        emitCalls += 1;
+        return { status: "acked", runId: "run-dup" };
+      },
+    });
+
+    const completedOutcome = await completedTick.wake("manual");
+    await completedTick.stop();
+
+    expect(claimCalls).toBe(0);
+    expect(emitCalls).toBe(0);
+    expect(completedOutcome.admitted).toEqual([]);
+    expect(completedOutcome.deduplicated).toEqual([intentId]);
+
+    // Verify 'released' and 'failed' remain non-blocking
+    for (const nonBlockingState of ["released", "failed"] as const) {
+      let emitsForState = 0;
+      const tick = createIntakeTick({
+        hostId: "host-alpha",
+        nowMs: () => now,
+        debounceMs: 0,
+        readPolicy: () => makePolicy(),
+        readSnapshot: () =>
+          makeSnapshot(now, {
+            candidates: [candidate],
+            inFlightClaims: [{ intentId, state: nonBlockingState }],
+          }),
+        decide: ({ candidates }) => ({ admit: candidates.map((c) => ({ task: c.task })) }),
+        claimIntent: () => ({ status: "acquired", claimToken: `tok-${nonBlockingState}` }),
+        emitIntent: () => {
+          emitsForState += 1;
+          return { status: "acked", runId: `run-${nonBlockingState}` };
+        },
+      });
+      const outcome = await tick.wake("manual");
+      await tick.stop();
+      expect(emitsForState).toBe(1);
+      expect(outcome.admitted).toEqual([intentId]);
+    }
+  });
 });
