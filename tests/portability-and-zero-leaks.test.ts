@@ -21,6 +21,13 @@ const skillNames = [
   "side-findings",
 ];
 
+async function assertDistLeakFreeIfPresent(dir: string): Promise<void> {
+  const hasDist = await access(join(dir, "dist")).then(() => true, () => false);
+  if (hasDist) {
+    expect(await scanRepositoryForLeaks(dir, { includeDist: true })).toEqual([]);
+  }
+}
+
 describe("zero-leak gate", () => {
   it("finds zero forbidden references in the repository", async () => {
     expect(await scanRepositoryForLeaks(root)).toEqual([]);
@@ -56,16 +63,30 @@ describe("zero-leak gate", () => {
       ]));
       expect(JSON.stringify(distLeaks)).not.toContain(secretPath);
       expect(JSON.stringify(distLeaks)).not.toContain(secretKey);
+      // Negative control: assertion outside try/catch must NOT swallow AssertionError when dist/ has a leak
+      await expect(assertDistLeakFreeIfPresent(fixtureDir)).rejects.toThrow();
     } finally {
       await rm(fixtureDir, { recursive: true, force: true });
     }
 
     // If dist/ is present in the workspace, it must also be 100% leak-free
+    await assertDistLeakFreeIfPresent(root);
+  });
+
+  it("skips cleanly when dist/ is absent and fails loudly when dist/ exists with a leak", async () => {
+    const fixtureDir = await mkdtemp(join(tmpdir(), "harness-dist-guard-"));
     try {
-      await access(join(root, "dist"));
-      expect(await scanRepositoryForLeaks(root, { includeDist: true })).toEqual([]);
-    } catch {
-      // dist/ not built yet in this checkout; clean fixture above still verified the dist scanner
+      await expect(assertDistLeakFreeIfPresent(fixtureDir)).resolves.toBeUndefined();
+
+      await mkdir(join(fixtureDir, "dist"), { recursive: true });
+      await writeFile(join(fixtureDir, "dist", "clean.js"), "export const ok = true;\n", "utf8");
+      await expect(assertDistLeakFreeIfPresent(fixtureDir)).resolves.toBeUndefined();
+
+      const secretPath = ["/root/", ".agents", "/leak.json"].join("");
+      await writeFile(join(fixtureDir, "dist", "leak.js"), `export const p = ${JSON.stringify(secretPath)};\n`, "utf8");
+      await expect(assertDistLeakFreeIfPresent(fixtureDir)).rejects.toThrow();
+    } finally {
+      await rm(fixtureDir, { recursive: true, force: true });
     }
   });
 
