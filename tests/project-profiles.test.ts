@@ -89,7 +89,7 @@ describe("project profile store", () => {
     expect(read.projects.proj_a.devServer).toBeUndefined();
   });
 
-  it("round-trips devServer only when an owner-approved adapter contract is bound", async () => {
+  it("isolates stored devServer fail-closed when adapter is absent while preserving revision, roles and skills", async () => {
     const kv = memoryKv();
     const storeWithAdapter = createHarnessStore(kv, undefined, { devServerAdapter: TEST_APPROVED_ADAPTER });
     const saved = await storeWithAdapter.updateProfiles(0, {
@@ -101,11 +101,102 @@ describe("project profile store", () => {
     expect(read).toEqual(saved);
     expect(read.projects.proj_a.devServer?.healthPath).toBe("/health");
 
-    // Without the bound adapter, stored devServer fails closed instead of being silently accepted or overwritten.
+    // Without the bound adapter, revision, roles and skills remain readable while devServer is isolated (undefined).
     const storeWithoutAdapter = createHarnessStore(kv);
-    expect((await storeWithoutAdapter.readProfiles()).revision).toBe(0);
+    const readWithoutAdapter = await storeWithoutAdapter.readProfiles();
+    expect(readWithoutAdapter).toEqual({
+      version: 1,
+      revision: 1,
+      roles: { worker: ["tdd"], reviewer: [], integrator: [], planner: [] },
+      projects: { proj_a: { skills: { always: ["x"], byDomain: { ui: ["y"] } } } },
+    });
+    expect(readWithoutAdapter.projects.proj_a.devServer).toBeUndefined();
+
+    // CAS still enforces the real stored revision (1), never accepting stale revision 0.
     await expect(storeWithoutAdapter.updateProfiles(0, { roles: { worker: ["other"] } }))
-      .rejects.toBeInstanceOf(ProfileStoreInvalidError);
+      .rejects.toBeInstanceOf(ProfileRevisionConflictError);
+
+    // Writing a devServer without a bound adapter remains rejected fail-closed.
+    await expect(storeWithoutAdapter.updateProfiles(1, {
+      projects: { proj_a: { skills: { always: ["x"], byDomain: {} }, devServer: server() } },
+    })).rejects.toThrow();
+
+    // Editing roles without an adapter succeeds, keeps devServer hidden in the returned view, and preserves it in KV.
+    const updatedRoles = await storeWithoutAdapter.updateProfiles(1, { roles: { worker: ["other"] } });
+    expect(updatedRoles.revision).toBe(2);
+    expect(updatedRoles.roles.worker).toEqual(["other"]);
+    expect(updatedRoles.projects.proj_a.skills).toEqual({ always: ["x"], byDomain: { ui: ["y"] } });
+    expect(updatedRoles.projects.proj_a.devServer).toBeUndefined();
+
+    // Editing only skills of the same project without an adapter succeeds and preserves the stored devServer in KV.
+    const updatedSkills = await storeWithoutAdapter.updateProfiles(2, {
+      projects: { proj_a: { skills: { always: ["x", "z"], byDomain: { api: ["w"] } } } },
+    });
+    expect(updatedSkills.revision).toBe(3);
+    expect(updatedSkills.projects.proj_a.skills).toEqual({ always: ["x", "z"], byDomain: { api: ["w"] } });
+    expect(updatedSkills.projects.proj_a.devServer).toBeUndefined();
+
+    // Reopening the same KV with the approved adapter recovers the preserved devServer intact alongside the edits.
+    const restored = await storeWithAdapter.readProfiles();
+    expect(restored.revision).toBe(3);
+    expect(restored.roles.worker).toEqual(["other"]);
+    expect(restored.projects.proj_a.skills).toEqual({ always: ["x", "z"], byDomain: { api: ["w"] } });
+    expect(restored.projects.proj_a.devServer).toEqual(saved.projects.proj_a.devServer);
+  });
+
+  it("isolates devServer when a different bound adapter no longer authorizes it and allows explicit removal when authorized", async () => {
+    const kv = memoryKv();
+    const storeWithAdapter = createHarnessStore(kv, undefined, { devServerAdapter: TEST_APPROVED_ADAPTER });
+    const saved = await storeWithAdapter.updateProfiles(0, {
+      roles: { worker: ["tdd"] },
+      projects: { proj_a: { skills: { always: ["x"], byDomain: {} }, devServer: server() } },
+    });
+
+    const otherAdapter: DevServerCommandAdapter = {
+      id: "other-adapter-v1",
+      approvedByOwner: true,
+      grammars: [
+        {
+          program: "astro-local",
+          args: [{ kind: "literal", value: "serve" }, { kind: "literal", value: "--port" }, { kind: "port" }],
+        },
+      ],
+    };
+    const storeWithOtherAdapter = createHarnessStore(kv, undefined, { devServerAdapter: otherAdapter });
+    const view = await storeWithOtherAdapter.readProfiles();
+    expect(view.revision).toBe(1);
+    expect(view.projects.proj_a.skills).toEqual({ always: ["x"], byDomain: {} });
+    expect(view.projects.proj_a.devServer).toBeUndefined();
+
+    // Updating skills under an adapter that cannot authorize the stored devServer still preserves it.
+    const afterSkillEdit = await storeWithOtherAdapter.updateProfiles(1, {
+      projects: { proj_a: { skills: { always: ["x2"], byDomain: {} } } },
+    });
+    expect(afterSkillEdit.revision).toBe(2);
+    expect(afterSkillEdit.projects.proj_a.devServer).toBeUndefined();
+    expect((await storeWithAdapter.readProfiles()).projects.proj_a.devServer).toEqual(saved.projects.proj_a.devServer);
+
+    // When the authorizing adapter is bound, omitting devServer in a project patch removes it as before.
+    const removedDevServer = await storeWithAdapter.updateProfiles(2, {
+      projects: { proj_a: { skills: { always: ["x2"], byDomain: {} } } },
+    });
+    expect(removedDevServer.revision).toBe(3);
+    expect(removedDevServer.projects.proj_a.devServer).toBeUndefined();
+    expect((await storeWithAdapter.readProfiles()).projects.proj_a.devServer).toBeUndefined();
+  });
+
+  it("deletes a project via null patch even without an adapter", async () => {
+    const kv = memoryKv();
+    const storeWithAdapter = createHarnessStore(kv, undefined, { devServerAdapter: TEST_APPROVED_ADAPTER });
+    await storeWithAdapter.updateProfiles(0, {
+      projects: { proj_a: { skills: { always: ["x"], byDomain: {} }, devServer: server() } },
+    });
+
+    const storeWithoutAdapter = createHarnessStore(kv);
+    const next = await storeWithoutAdapter.updateProfiles(1, { projects: { proj_a: null } });
+    expect(next.revision).toBe(2);
+    expect(next.projects).toEqual({});
+    expect((await storeWithAdapter.readProfiles()).projects).toEqual({});
   });
 
   it("makes the second of two editors with the same revision lose without overwriting", async () => {
@@ -127,6 +218,30 @@ describe("project profile store", () => {
     expect((await store.readProfiles()).revision).toBe(0);
     await expect(store.updateProfiles(0, { roles: { worker: ["a"] } })).rejects.toBeInstanceOf(ProfileStoreInvalidError);
     expect(kv.data.get("harness:profiles")).toEqual({ version: 7 });
+  });
+
+  it("fails closed on a structurally malformed stored devServer instead of overwriting it", async () => {
+    const malformedCases = [
+      server({ start: { program: "npm", args: ["run", "dev"] } }), // missing {{port}}
+      server({ healthPath: "http://evil.test/" }), // non-relative healthPath
+      server({ mode: "per-run" }), // invalid mode
+      server({ start: { program: "/usr/bin/npm", args: ["run", "dev", "--", "--port", "{{port}}"] } }), // path program
+    ];
+    for (const badServer of malformedCases) {
+      const kv = memoryKv();
+      const corrupt = {
+        version: 1,
+        revision: 4,
+        roles: { worker: ["tdd"], reviewer: [], integrator: [], planner: [] },
+        projects: { proj_a: { skills: { always: ["x"], byDomain: {} }, devServer: badServer } },
+      };
+      kv.data.set("harness:profiles", corrupt);
+      const store = createHarnessStore(kv);
+      expect((await store.readProfiles()).revision).toBe(0);
+      await expect(store.updateProfiles(0, { roles: { worker: ["a"] } })).rejects.toBeInstanceOf(ProfileStoreInvalidError);
+      await expect(store.updateProfiles(4, { roles: { worker: ["a"] } })).rejects.toBeInstanceOf(ProfileStoreInvalidError);
+      expect(kv.data.get("harness:profiles")).toEqual(corrupt);
+    }
   });
 
   it("resets one project in isolation and ignores a missing profile reset", async () => {
