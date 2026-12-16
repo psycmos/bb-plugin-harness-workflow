@@ -4,8 +4,10 @@ import { join } from "node:path";
 import { describe, expect, it, vi } from "vitest";
 import {
   CAPACITY_CONSUMER_PROTOCOL_VERSION,
+  CONSUMER_UNAVAILABLE_REASON,
   createCapacityRuntime,
   createChildProcessCommandRunner,
+  validateRegisteredExecutor,
   type CapacityCommandRunner,
   type CapacityCursorState,
   type CapacityCursorStore,
@@ -190,6 +192,7 @@ describe("capacity-runtime (CP-BRIDGE)", () => {
     const runtime = createCapacityRuntime({
       hostId: HOST_ID,
       executor: makeExecutor(),
+      realpathSync: (p) => p,
       readPolicy: () => makePolicy(),
       commandRunner: runner,
       nowMs: () => 1_000_000,
@@ -223,6 +226,7 @@ describe("capacity-runtime (CP-BRIDGE)", () => {
     const runtime = createCapacityRuntime({
       hostId: HOST_ID,
       executor: makeExecutor(),
+      realpathSync: (p) => p,
       readPolicy: () => makePolicy(),
       events: bus,
       commandRunner: runner,
@@ -268,6 +272,7 @@ describe("capacity-runtime (CP-BRIDGE)", () => {
     const truncRuntime = createCapacityRuntime({
       hostId: HOST_ID,
       executor: makeExecutor(),
+      realpathSync: (p) => p,
       readPolicy: () => makePolicy(),
       commandRunner: truncatedRunner,
       nowMs: () => 1_000_000,
@@ -327,6 +332,7 @@ describe("capacity-runtime (CP-BRIDGE)", () => {
     const safeRuntime = createCapacityRuntime({
       hostId: HOST_ID,
       executor: makeExecutor(),
+      realpathSync: (p) => p,
       readPolicy: () => makePolicy(),
       commandRunner: safeRunner,
       nowMs: () => 1_000_000,
@@ -401,6 +407,7 @@ describe("capacity-runtime (CP-BRIDGE)", () => {
     const runtime = createCapacityRuntime({
       hostId: HOST_ID,
       executor: makeExecutor(),
+      realpathSync: (p) => p,
       readPolicy: () => makePolicy(),
       cursorStore,
       timerScheduler,
@@ -462,6 +469,7 @@ describe("capacity-runtime (CP-BRIDGE)", () => {
     const runtime = createCapacityRuntime({
       hostId: HOST_ID,
       executor: makeExecutor(),
+      realpathSync: (p) => p,
       readPolicy: () => makePolicy(),
       events: bus,
       timerScheduler,
@@ -542,6 +550,7 @@ describe("capacity-runtime (CP-BRIDGE)", () => {
       const runtime = createCapacityRuntime({
         hostId: HOST_ID,
         executor: makeExecutor(),
+        realpathSync: (p) => p,
         readPolicy: () => makePolicy({ mode, pumpEnabled: true, autoPlanEnabled: true }),
         commandRunner: runner,
         nowMs: () => 1_000_000,
@@ -563,6 +572,7 @@ describe("capacity-runtime (CP-BRIDGE)", () => {
     const oldRespRuntime = createCapacityRuntime({
       hostId: HOST_ID,
       executor: makeExecutor(),
+      realpathSync: (p) => p,
       readPolicy: () => makePolicy(),
       commandRunner: async () => ({
         exitCode: 0,
@@ -587,6 +597,7 @@ describe("capacity-runtime (CP-BRIDGE)", () => {
     const repoCheckRuntime = createCapacityRuntime({
       hostId: HOST_ID,
       executor: makeExecutor({ allowedRoots: [REPO_ROOT] }),
+      realpathSync: (p) => p,
       readPolicy: () => makePolicy({ pumpEnabled: true, autoPlanEnabled: true }),
       onSecurityRejection: (reason) => securityEvents.push(reason),
       commandRunner: async (req) => {
@@ -649,6 +660,7 @@ describe("capacity-runtime (CP-BRIDGE)", () => {
     const runtime = createCapacityRuntime({
       hostId: HOST_ID,
       executor: makeExecutor(),
+      realpathSync: (p) => p,
       readPolicy: () => makePolicy({ pumpEnabled: false }),
       events: bus,
       timerScheduler,
@@ -717,6 +729,7 @@ describe("capacity-runtime (CP-BRIDGE)", () => {
     const runtime = createCapacityRuntime({
       hostId: HOST_ID,
       resolveExecutor: () => (available ? makeExecutor() : null),
+      realpathSync: (p) => p,
       readPolicy: () => makePolicy({ pumpEnabled: true, autoPlanEnabled: true }),
       commandRunner: async (req) => {
         const parsed = JSON.parse(req.stdin);
@@ -877,5 +890,149 @@ describe("capacity-runtime (CP-BRIDGE)", () => {
     } finally {
       await rm(dir, { recursive: true, force: true });
     }
+  });
+
+  it("commits nextCursor only after tick claims/acks complete, never before a mid-tick failure (BBP-156)", async () => {
+    const order: string[] = [];
+    let failOnClaim = true;
+
+    const cursorStore: CapacityCursorStore & { saved: CapacityCursorState[] } = {
+      saved: [],
+      async load() {
+        return null;
+      },
+      async save(state) {
+        order.push(`cursor_save:${state.cursor}`);
+        cursorStore.saved.push(state);
+      },
+    };
+
+    const runtime = createCapacityRuntime({
+      hostId: HOST_ID,
+      executor: makeExecutor(),
+      realpathSync: (p) => p,
+      readPolicy: () => makePolicy({ pumpEnabled: true }),
+      cursorStore,
+      claimIntent: () => {
+        order.push("claim");
+        if (failOnClaim) {
+          throw new Error("simulated_claim_crash");
+        }
+        return { status: "acquired", claimToken: "tok-1" };
+      },
+      ackIntent: () => {
+        order.push("ack");
+      },
+      commandRunner: async (req) => {
+        const parsed = JSON.parse(req.stdin) as { command: string };
+        order.push(`cmd:${parsed.command}`);
+        if (parsed.command === "snapshot") {
+          return {
+            exitCode: 0,
+            stderr: "",
+            stdout: JSON.stringify({
+              version: 1,
+              ok: true,
+              command: "snapshot",
+              hostId: HOST_ID,
+              data: {
+                snapshot: makeSnapshot(),
+                nextCursor: failOnClaim ? "cur-failed-tick" : "cur-committed-tick",
+              },
+            }),
+          };
+        }
+        if (parsed.command === "admit") {
+          return {
+            exitCode: 0,
+            stderr: "",
+            stdout: JSON.stringify({
+              version: 1,
+              ok: true,
+              command: "admit",
+              hostId: HOST_ID,
+              data: { status: "acked", runId: "run-1" },
+            }),
+          };
+        }
+        throw new Error(`unexpected ${parsed.command}`);
+      },
+      nowMs: () => 1_000_000,
+      debounceMs: 0,
+    });
+
+    // 1. Mid-tick error in claimIntent must NOT advance or persist cursor
+    const failedOutcome = await runtime.wake("manual");
+    expect(failedOutcome.status).toBe("error");
+    expect(cursorStore.saved).toEqual([]);
+
+    // 2. Successful tick commits cursor strictly AFTER claim -> admit -> ack
+    order.length = 0;
+    failOnClaim = false;
+    const okOutcome = await runtime.wake("manual");
+    expect(okOutcome.status).toBe("ok");
+    expect(okOutcome.admitted).toHaveLength(1);
+    expect(cursorStore.saved.map((s) => s.cursor)).toEqual(["cur-committed-tick"]);
+    expect(order).toEqual(["cmd:snapshot", "claim", "cmd:admit", "ack", "cursor_save:cur-committed-tick"]);
+
+    await runtime.dispose();
+  });
+
+  it("fails closed when realpathFn throws and validates executablePath against allowedExecutableRoots (BBP-158)", () => {
+    const enoent = Object.assign(new Error("no such file"), { code: "ENOENT" });
+    const eacces = Object.assign(new Error("permission denied"), { code: "EACCES" });
+    const eloop = Object.assign(new Error("symlink loop"), { code: "ELOOP" });
+
+    // 1. scriptPath realpath failure must fail closed (never fall back to resolve)
+    for (const err of [enoent, eacces, eloop]) {
+      const res = validateRegisteredExecutor(makeExecutor(), HOST_ID, (p) => {
+        if (p === SCRIPT_PATH) throw err;
+        return p;
+      });
+      expect(res.ok).toBe(false);
+      expect(res.reason).toBe(CONSUMER_UNAVAILABLE_REASON);
+    }
+
+    // 2. executablePath realpath failure must fail closed
+    const execErrRes = validateRegisteredExecutor(makeExecutor(), HOST_ID, (p) => {
+      if (p === "/usr/bin/node") throw enoent;
+      return p;
+    });
+    expect(execErrRes.ok).toBe(false);
+    expect(execErrRes.reason).toBe(CONSUMER_UNAVAILABLE_REASON);
+
+    // 3. allowedExecutorRoots realpath failure must fail closed
+    const rootErrRes = validateRegisteredExecutor(makeExecutor(), HOST_ID, (p) => {
+      if (p === EXEC_ROOT) throw eacces;
+      return p;
+    });
+    expect(rootErrRes.ok).toBe(false);
+    expect(rootErrRes.reason).toBe(CONSUMER_UNAVAILABLE_REASON);
+
+    // 4. executablePath validated against allowedExecutableRoots (accepts inside, rejects outside & symlink escape)
+    const allowedExec = makeExecutor({
+      executablePath: "/usr/bin/node",
+      allowedExecutableRoots: ["/usr/bin"],
+    });
+    const okRes = validateRegisteredExecutor(allowedExec, HOST_ID, (p) => p);
+    expect(okRes.ok).toBe(true);
+
+    const outsideExec = makeExecutor({
+      executablePath: "/opt/untrusted/node",
+      allowedExecutableRoots: ["/usr/bin"],
+    });
+    const outsideRes = validateRegisteredExecutor(outsideExec, HOST_ID, (p) => p);
+    expect(outsideRes.ok).toBe(false);
+    expect(outsideRes.reason).toBe(CONSUMER_UNAVAILABLE_REASON);
+
+    const symlinkEscapeExec = makeExecutor({
+      executablePath: "/usr/bin/node-link",
+      allowedExecutableRoots: ["/usr/bin"],
+    });
+    const symlinkEscapeRes = validateRegisteredExecutor(symlinkEscapeExec, HOST_ID, (p) =>
+      p === "/usr/bin/node-link" ? "/opt/untrusted/evil-node" : p,
+    );
+    expect(symlinkEscapeRes.ok).toBe(false);
+    expect(symlinkEscapeRes.reason).toBe(CONSUMER_UNAVAILABLE_REASON);
   });
 });

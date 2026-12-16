@@ -310,6 +310,7 @@ export interface IntakeTickDeps {
     hostId: string,
     signal: AbortSignal,
   ) => Promise<IntakeReconcileResult> | IntakeReconcileResult;
+  readonly onTickComplete?: (outcome: IntakeTickOutcome) => Promise<void> | void;
   readonly onError?: (error: unknown, phase: string) => void;
 }
 
@@ -546,7 +547,8 @@ function isBlockingClaimState(state: IntakeClaimState): boolean {
     state === "claimed" ||
     state === "dispatched" ||
     state === "acked" ||
-    state === "timeout_uncertain"
+    state === "timeout_uncertain" ||
+    state === "completed"
   );
 }
 
@@ -1010,7 +1012,7 @@ export function createIntakeTick(deps: IntakeTickDeps): IntakeTickController {
         }
       }
 
-      return {
+      const outcome: IntakeTickOutcome = {
         status,
         reason,
         hostId: deps.hostId,
@@ -1029,6 +1031,10 @@ export function createIntakeTick(deps: IntakeTickDeps): IntakeTickController {
         },
         nextWakeMs: requestedNextWakeMs,
       };
+      if (!stopped && !signal.aborted && expectedGen === generation) {
+        await deps.onTickComplete?.(outcome);
+      }
+      return outcome;
     } catch (error) {
       deps.onError?.(error, "tick_execute");
       return emptyOutcome(
