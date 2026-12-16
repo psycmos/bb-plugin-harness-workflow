@@ -1,13 +1,18 @@
 import { join } from "node:path";
 import { describe, expect, it, vi } from "vitest";
 import { DEFAULT_MODELS } from "../src/engine/index";
+import { resolveSkillsV1, type SkillPolicyV1 } from "../src/engine/skill-policy";
+import { createDefaultProfileStore } from "../src/server/project-profiles";
 import {
+  BUNDLED_PACKAGE_SKILLS,
   DispatchManifestSchema,
   DispatchModeSchema,
   DispatchOperationKindSchema,
   DispatchUnitInputSchema,
   DispatchUnitKindSchema,
   DispatchWorkspaceModeSchema,
+  SkillCatalogUnavailableError,
+  SkillResolutionError,
   buildSpawnArgv,
   computeDispatchIdempotencyKey,
   computeDispatchReceiptHash,
@@ -164,12 +169,12 @@ describe("resolveUnitSkills", () => {
       pluginDir,
     );
     expect(codeT3UiBug.skillNames).toEqual([
+      "global-agent-guardrails",
       "side-findings",
       "tdd",
-      "global-agent-guardrails",
+      "systematic-debugging",
       "risky-changes",
       "designs",
-      "systematic-debugging",
       "retro",
     ]);
     expect(codeT3UiBug.skillPaths).toEqual(
@@ -180,13 +185,13 @@ describe("resolveUnitSkills", () => {
     }
 
     const readonlyUnit = resolveUnitSkills({ kind: "readonly", tier: "T1", domain: "audit", extraSkills: [] }, pluginDir);
-    expect(readonlyUnit.skillNames).toEqual(["side-findings", "occams-razor"]);
+    expect(readonlyUnit.skillNames).toEqual(["global-agent-guardrails", "side-findings", "occams-razor"]);
 
     const uiArtifact = resolveUnitSkills({ kind: "artifact", tier: "T1", domain: "mockup-layout", extraSkills: [] }, pluginDir);
-    expect(uiArtifact.skillNames).toEqual(["side-findings", "designs"]);
+    expect(uiArtifact.skillNames).toEqual(["global-agent-guardrails", "side-findings", "designs"]);
 
     const docsArtifact = resolveUnitSkills({ kind: "artifact", tier: "T1", domain: "docs", extraSkills: [] }, pluginDir);
-    expect(docsArtifact.skillNames).toEqual(["side-findings"]);
+    expect(docsArtifact.skillNames).toEqual(["global-agent-guardrails", "side-findings"]);
   });
 });
 
@@ -585,7 +590,7 @@ describe("prepareDispatch", () => {
       expect(allowedReadonly.units[0].workspace.mode).toBe("personal-workspace");
       expect(allowedReadonly.units[0].requiresBlindReview).toBe(false);
       expect(allowedReadonly.units[1].ownedPaths).toEqual([]);
-      expect(allowedReadonly.units[1].skills.skillNames).toEqual(["side-findings", "designs"]);
+      expect(allowedReadonly.units[1].skills.skillNames).toEqual(["global-agent-guardrails", "side-findings", "designs"]);
       expect(allowedReadonly.units[1].requiresBlindReview).toBe(false);
     }
   });
@@ -708,7 +713,7 @@ describe("prepareDispatch", () => {
     }
     expect(uiUnit.requiresBlindReview).toBe(true);
     expect(uiUnit.workspace.mode).toBe("new-worktree");
-    expect(uiUnit.skills.skillNames).toEqual(["side-findings", "tdd", "global-agent-guardrails", "designs"]);
+    expect(uiUnit.skills.skillNames).toEqual(["global-agent-guardrails", "side-findings", "tdd", "designs"]);
     expect(uiUnit.promptText).toContain("Build the Filter widget with TDD.");
     expect(uiUnit.promptText).toContain(join(pluginDir, "skills", "designs", "SKILL.md"));
 
@@ -717,7 +722,7 @@ describe("prepareDispatch", () => {
     expect(bugUnit.spawnArgs).toContain("--environment");
     expect(bugUnit.spawnArgs).toContain("/workspaces/workspace-alpha");
     expect(bugUnit.skills.skillNames).toEqual([
-      "side-findings", "tdd", "global-agent-guardrails", "risky-changes", "systematic-debugging",
+      "global-agent-guardrails", "side-findings", "tdd", "systematic-debugging", "risky-changes",
     ]);
 
     expect(auditUnit.requiresBlindReview).toBe(false);
@@ -869,5 +874,444 @@ describe("prepareDispatch forwards cascades and dualReview", () => {
     expect((unknownTierPrepared.units[0].author as { serviceTier?: string | null }).serviceTier).toBeUndefined();
     expect(unknownTierPrepared.units[0].spawnArgs).not.toContain("--service-tier");
     expect((unknownTierPrepared.units[0].reviewers[0] as { serviceTier?: string | null }).serviceTier).toBe("fast");
+  });
+});
+
+describe("PR-DIS: resolveSkillsV1 integration, per-project profiles, catalog fail-closed and receipt/idempotency digests", () => {
+  const now = new Date("2026-06-01T12:00:00.000Z");
+  const hexSha = (ch: string) => ch.repeat(64);
+
+  it("resolves distinct skills for two units in the same manifest with different projectIds", () => {
+    const policy = {
+      version: 1 as const,
+      revision: 4,
+      roles: {
+        worker: { always: ["side-findings", "tdd"], onBug: ["systematic-debugging"], onT3: ["risky-changes"] },
+        reviewer: { always: ["cross-review", "side-findings"], onBug: [], onT3: ["risky-changes"] },
+        integrator: { always: ["side-findings"], onBug: [], onT3: ["risky-changes"] },
+        planner: { always: ["plan-wave", "before-building"], onBug: [], onT3: ["risky-changes"] },
+      },
+      projects: {
+        "proj-alpha": {
+          skills: { always: ["alpha-always"], byDomain: { ui: ["alpha-ui"] } },
+        },
+        "proj-beta": {
+          skills: { always: ["beta-always"], byDomain: { ui: ["beta-ui"] } },
+        },
+      },
+    };
+    const baseEntries = [
+      { id: "sk-guard", name: "global-agent-guardrails", scope: "bb-user", providers: [], path: "/skills/guard/SKILL.md", sha256: hexSha("1") },
+      { id: "sk-sf", name: "side-findings", scope: "bb-user", providers: [], path: "/skills/sf/SKILL.md", sha256: hexSha("2") },
+      { id: "sk-tdd", name: "tdd", scope: "bb-user", providers: [], path: "/skills/tdd/SKILL.md", sha256: hexSha("3") },
+    ];
+    const skillCatalogByProject = {
+      "proj-alpha": {
+        bbProjectId: "proj-alpha",
+        environmentId: "env-alpha",
+        skills: [
+          ...baseEntries,
+          { id: "sk-alpha-always", name: "alpha-always", scope: "bb-project", providers: [], path: "/alpha/always/SKILL.md", sha256: hexSha("a") },
+          { id: "sk-alpha-ui", name: "alpha-ui", scope: "bb-project", providers: [], path: "/alpha/ui/SKILL.md", sha256: hexSha("b") },
+        ],
+      },
+      "proj-beta": {
+        bbProjectId: "proj-beta",
+        environmentId: "env-beta",
+        skills: [
+          ...baseEntries,
+          { id: "sk-beta-always", name: "beta-always", scope: "bb-project", providers: [], path: "/beta/always/SKILL.md", sha256: hexSha("c") },
+          { id: "sk-beta-ui", name: "beta-ui", scope: "bb-project", providers: [], path: "/beta/ui/SKILL.md", sha256: hexSha("d") },
+        ],
+      },
+    };
+
+    const prepared = prepareDispatch(
+      {
+        taskKey: "BBP-136",
+        request: "Implement UI widgets across two projects",
+        projectId: "proj-alpha",
+        units: [
+          { id: "u-alpha", title: "Alpha UI", domain: "ui", projectId: "proj-alpha", ownedPaths: ["src/alpha.tsx"], prompt: "Build alpha UI" },
+          { id: "u-beta", title: "Beta UI", domain: "ui", projectId: "proj-beta", ownedPaths: ["src/beta.tsx"], prompt: "Build beta UI" },
+        ],
+      },
+      {
+        pluginDir,
+        models: DEFAULT_MODELS,
+        now,
+        projectProfiles: policy,
+        skillCatalogByProject,
+      },
+    );
+
+    expect(prepared.ready).toBe(true);
+    if (!prepared.ready) return;
+    expect(prepared.units[0].skills.skillNames).toEqual([
+      "global-agent-guardrails",
+      "side-findings",
+      "tdd",
+      "alpha-always",
+      "alpha-ui",
+    ]);
+    expect(prepared.units[1].skills.skillNames).toEqual([
+      "global-agent-guardrails",
+      "side-findings",
+      "tdd",
+      "beta-always",
+      "beta-ui",
+    ]);
+
+    // Exact parity of IDs, order, paths, scopes, reasons, and SHA-256 hashes with resolveSkillsV1 (PR-POL)
+    const directAlpha = resolveSkillsV1(
+      {
+        version: 1,
+        bbProjectId: "proj-alpha",
+        environmentId: "env-alpha",
+        units: [{
+          unitKey: "u-alpha",
+          role: "worker",
+          kind: "code",
+          tier: "T2",
+          domain: "ui",
+          providerId: prepared.units[0].author.provider,
+          isBug: false,
+          extraSkills: [],
+        }],
+      },
+      policy,
+      skillCatalogByProject["proj-alpha"],
+    );
+    const directBeta = resolveSkillsV1(
+      {
+        version: 1,
+        bbProjectId: "proj-beta",
+        environmentId: "env-beta",
+        units: [{
+          unitKey: "u-beta",
+          role: "worker",
+          kind: "code",
+          tier: "T2",
+          domain: "ui",
+          providerId: prepared.units[1].author.provider,
+          isBug: false,
+          extraSkills: [],
+        }],
+      },
+      policy,
+      skillCatalogByProject["proj-beta"],
+    );
+    expect("skills" in directAlpha.units[0] && "skills" in directBeta.units[0]).toBe(true);
+    if (!("skills" in directAlpha.units[0]) || !("skills" in directBeta.units[0])) return;
+    expect(prepared.units[0].skills.resolvedSkills).toEqual(directAlpha.units[0].skills);
+    expect(prepared.units[1].skills.resolvedSkills).toEqual(directBeta.units[0].skills);
+    expect(prepared.units[0].skills.skillIds).toEqual(directAlpha.units[0].skills.map((s) => s.id));
+    expect(prepared.units[0].skills.skillPaths).toEqual(directAlpha.units[0].skills.map((s) => s.path));
+    expect(prepared.skillPolicyRevision).toBe(4);
+    expect(prepared.skillResolutionVersion).toBe(1);
+    expect(prepared.skillResolutionDigest).toMatch(/^[a-f0-9]{64}$/);
+  });
+
+  it("changes resolutionDigest, receiptHash and idempotencyKey on skill content or policy revision change, and stays identical on replay", () => {
+    const makePolicy = (revision: number): SkillPolicyV1 => ({
+      version: 1,
+      revision,
+      roles: {
+        worker: { always: ["side-findings", "tdd"], onBug: ["systematic-debugging"], onT3: ["risky-changes"] },
+        reviewer: { always: ["cross-review", "side-findings"], onBug: [], onT3: ["risky-changes"] },
+        integrator: { always: ["side-findings"], onBug: [], onT3: ["risky-changes"] },
+        planner: { always: ["plan-wave", "before-building"], onBug: [], onT3: ["risky-changes"] },
+      },
+      projects: {
+        "proj-alpha": { skills: { always: ["alpha-always"], byDomain: {} } },
+      },
+    });
+    const makeCatalog = (alphaSha: string) => ({
+      "proj-alpha": {
+        ok: true as const,
+        bbProjectId: "proj-alpha",
+        environmentId: "env-alpha",
+        hostId: "host-local",
+        skills: [
+          { id: "sk-guard", name: "global-agent-guardrails", description: null, scope: "bb-user", providers: [], pluginId: null, filePath: "/s/g/SKILL.md", resolvedPath: "/s/g/SKILL.md", path: "/s/g/SKILL.md", sha256: hexSha("1") },
+          { id: "sk-sf", name: "side-findings", description: null, scope: "bb-user", providers: [], pluginId: null, filePath: "/s/sf/SKILL.md", resolvedPath: "/s/sf/SKILL.md", path: "/s/sf/SKILL.md", sha256: hexSha("2") },
+          { id: "sk-tdd", name: "tdd", description: null, scope: "bb-user", providers: [], pluginId: null, filePath: "/s/tdd/SKILL.md", resolvedPath: "/s/tdd/SKILL.md", path: "/s/tdd/SKILL.md", sha256: hexSha("3") },
+          { id: "sk-alpha", name: "alpha-always", description: null, scope: "bb-project", providers: [], pluginId: null, filePath: "/s/a/SKILL.md", resolvedPath: "/s/a/SKILL.md", path: "/s/a/SKILL.md", sha256: alphaSha },
+        ],
+        rejected: [],
+      },
+    });
+
+    const manifest = {
+      taskKey: "BBP-136",
+      request: "Build alpha helper",
+      projectId: "proj-alpha",
+      units: [
+        { id: "u1", title: "Helper A", ownedPaths: ["src/a.ts"], prompt: "Build A" },
+        { id: "u2", title: "Helper B", ownedPaths: ["src/b.ts"], prompt: "Build B" },
+      ],
+    };
+
+    const run1 = prepareDispatch(manifest, {
+      pluginDir, models: DEFAULT_MODELS, now,
+      projectProfiles: makePolicy(2),
+      skillCatalogByProject: makeCatalog(hexSha("a")),
+    });
+    const replayDifferentOrderAndProfile = prepareDispatch(
+      { ...manifest, profile: "quality", units: [manifest.units[1], manifest.units[0]] },
+      {
+        pluginDir, models: DEFAULT_MODELS, now, parentThreadId: "thread-other",
+        projectProfiles: makePolicy(2),
+        skillCatalogByProject: makeCatalog(hexSha("a")),
+      },
+    );
+    const contentChanged = prepareDispatch(manifest, {
+      pluginDir, models: DEFAULT_MODELS, now,
+      projectProfiles: makePolicy(2),
+      skillCatalogByProject: makeCatalog(hexSha("f")),
+    });
+    const revisionChanged = prepareDispatch(manifest, {
+      pluginDir, models: DEFAULT_MODELS, now,
+      projectProfiles: makePolicy(3),
+      skillCatalogByProject: makeCatalog(hexSha("a")),
+    });
+
+    expect(run1.ready && replayDifferentOrderAndProfile.ready && contentChanged.ready && revisionChanged.ready).toBe(true);
+    if (!run1.ready || !replayDifferentOrderAndProfile.ready || !contentChanged.ready || !revisionChanged.ready) return;
+
+    // Replay without extra spawn: identical idempotencyKey & skillResolutionDigest
+    expect(replayDifferentOrderAndProfile.skillResolutionDigest).toBe(run1.skillResolutionDigest);
+    expect(replayDifferentOrderAndProfile.idempotencyKey).toBe(run1.idempotencyKey);
+
+    // Content change invalidates digest, receiptHash, and idempotencyKey
+    expect(contentChanged.skillResolutionDigest).not.toBe(run1.skillResolutionDigest);
+    expect(contentChanged.receiptHash).not.toBe(run1.receiptHash);
+    expect(contentChanged.idempotencyKey).not.toBe(run1.idempotencyKey);
+
+    // Policy revision change invalidates digest, receiptHash, and idempotencyKey
+    expect(revisionChanged.skillPolicyRevision).toBe(3);
+    expect(revisionChanged.skillResolutionDigest).not.toBe(run1.skillResolutionDigest);
+    expect(revisionChanged.receiptHash).not.toBe(run1.receiptHash);
+    expect(revisionChanged.idempotencyKey).not.toBe(run1.idempotencyKey);
+
+    // Legacy v0 idempotencyKey (no skillResolution) differs cleanly from v1
+    const legacyKey = computeDispatchIdempotencyKey(manifest);
+    const v1Key = computeDispatchIdempotencyKey(manifest, {
+      skillResolution: {
+        version: 1,
+        policyRevision: run1.skillPolicyRevision,
+        resolutionDigest: run1.skillResolutionDigest,
+      },
+    });
+    expect(legacyKey).not.toBe(run1.idempotencyKey);
+    expect(v1Key).toBe(run1.idempotencyKey);
+  });
+
+  it("refuses invalid or unauthorized extraSkills fail-closed and never composes paths from free text", () => {
+    // Unknown extra skill in portable mode must NOT compose a path from free text
+    expect(() => resolveUnitSkills(
+      { kind: "code", tier: "T2", domain: "general", extraSkills: ["nonexistent-free-text-skill"] },
+      pluginDir,
+    )).toThrow(SkillResolutionError);
+
+    // Unauthorized extraSkill in configured mode blocks cleanly while preserving audit decisions
+    const contextDecision = {
+      action: "overridden" as const,
+      level: "soft" as const,
+      reason: { en: "Context override kept for audit", pt: "Excepção de contexto mantida para auditoria" },
+    };
+    const reworkDecision = {
+      action: "overridden" as const,
+      maxReworkRounds: 3,
+      overrideReason: "Owner approved rework",
+      exceededUnits: [{ unitId: "u1", priorRounds: 3, matchedReceiptIds: ["r1", "r2", "r3"] }],
+      reason: { en: "Rework override kept for audit", pt: "Excepção de rework mantida para auditoria" },
+    };
+    const policy: SkillPolicyV1 = {
+      version: 1,
+      revision: 1,
+      roles: {
+        worker: { always: ["side-findings", "tdd"], onBug: [], onT3: [] },
+        reviewer: { always: ["cross-review", "side-findings"], onBug: [], onT3: [] },
+        integrator: { always: ["side-findings"], onBug: [], onT3: [] },
+        planner: { always: ["plan-wave"], onBug: [], onT3: [] },
+      },
+      projects: {},
+    };
+    const catalog = {
+      "proj-alpha": {
+        bbProjectId: "proj-alpha",
+        environmentId: "env-alpha",
+        skills: [
+          { id: "sk-guard", name: "global-agent-guardrails", scope: "bb-user", providers: [], path: "/s/g/SKILL.md", sha256: hexSha("1") },
+          { id: "sk-sf", name: "side-findings", scope: "bb-user", providers: [], path: "/s/sf/SKILL.md", sha256: hexSha("2") },
+          { id: "sk-tdd", name: "tdd", scope: "bb-user", providers: [], path: "/s/tdd/SKILL.md", sha256: hexSha("3") },
+          { id: "sk-extra", name: "unapproved-extra", scope: "bb-user", providers: [], path: "/s/e/SKILL.md", sha256: hexSha("4") },
+        ],
+      },
+    };
+
+    const blocked = prepareDispatch(
+      {
+        taskKey: "BBP-136",
+        request: "Run with unauthorized extra skill",
+        projectId: "proj-alpha",
+        overrideContextLimit: "audit",
+        overrideReworkLimit: "Owner approved rework",
+        units: [{
+          id: "u1",
+          title: "Task",
+          ownedPaths: ["src/x.ts"],
+          prompt: "Do work",
+          extraSkills: ["unapproved-extra"],
+        }],
+      },
+      {
+        pluginDir,
+        models: DEFAULT_MODELS,
+        now,
+        projectProfiles: policy,
+        skillCatalogByProject: catalog,
+        contextCheck: () => contextDecision,
+        reworkCheck: () => reworkDecision,
+      },
+    );
+
+    expect(blocked.ready).toBe(false);
+    if (blocked.ready) return;
+    expect(blocked.blockedBy).toBe("skill-resolution");
+    expect(blocked.reason).toContain("skill_forbidden");
+    // Audit flow preserved
+    expect(blocked.contextDecision).toEqual(contextDecision);
+    expect(blocked.reworkDecision).toEqual(reworkDecision);
+    expect(blocked.triage).not.toBeNull();
+    expect(blocked.validation?.valid).toBe(true);
+    expect(blocked.warnings).toContain(contextDecision.reason.en);
+    expect(blocked.warnings).toContain(reworkDecision.reason.en);
+  });
+
+  it("never falls back to default policy or portable catalog after configured catalog failure or missing project catalog", () => {
+    const failedCatalog = {
+      "proj-alpha": {
+        ok: false as const,
+        bbProjectId: "proj-alpha",
+        environmentId: "env-alpha",
+        code: "environment_unavailable" as const,
+        message: "Target environment is offline",
+      },
+    };
+
+    expect(() => resolveUnitSkills(
+      { kind: "code", tier: "T2", domain: "ui", projectId: "proj-alpha", extraSkills: [] },
+      pluginDir,
+      { skillCatalogByProject: failedCatalog },
+    )).toThrow(SkillCatalogUnavailableError);
+
+    const blockedFailed = prepareDispatch(
+      {
+        taskKey: "BBP-136",
+        request: "Build UI",
+        projectId: "proj-alpha",
+        units: [{ id: "u1", title: "UI", domain: "ui", ownedPaths: ["src/ui.tsx"], prompt: "Build UI" }],
+      },
+      { pluginDir, models: DEFAULT_MODELS, now, skillCatalogByProject: failedCatalog },
+    );
+    expect(blockedFailed.ready).toBe(false);
+    if (!blockedFailed.ready) {
+      expect(blockedFailed.blockedBy).toBe("skill-catalog-unavailable");
+      expect(blockedFailed.reason).toContain("environment_unavailable");
+    }
+
+    const blockedMissing = prepareDispatch(
+      {
+        taskKey: "BBP-136",
+        request: "Build UI",
+        projectId: "proj-missing",
+        units: [{ id: "u1", title: "UI", domain: "ui", ownedPaths: ["src/ui.tsx"], prompt: "Build UI" }],
+      },
+      { pluginDir, models: DEFAULT_MODELS, now, skillCatalogByProject: {} },
+    );
+    expect(blockedMissing.ready).toBe(false);
+    if (!blockedMissing.ready) {
+      expect(blockedMissing.blockedBy).toBe("skill-catalog-unavailable");
+      expect(blockedMissing.reason).toContain("proj-missing");
+    }
+
+    const blockedMismatch = prepareDispatch(
+      {
+        taskKey: "BBP-136",
+        request: "Build UI",
+        projectId: "proj-alpha",
+        units: [{ id: "u1", title: "UI", domain: "ui", ownedPaths: ["src/ui.tsx"], prompt: "Build UI" }],
+      },
+      {
+        pluginDir,
+        models: DEFAULT_MODELS,
+        now,
+        skillCatalogByProject: {
+          "proj-alpha": {
+            bbProjectId: "proj-beta",
+            environmentId: "env-beta",
+            skills: [],
+          },
+        },
+      },
+    );
+    expect(blockedMismatch.ready).toBe(false);
+    if (!blockedMismatch.ready) {
+      expect(blockedMismatch.blockedBy).toBe("skill-catalog-unavailable");
+      expect(blockedMismatch.reason).toContain("proj-beta");
+    }
+  });
+
+  it("avoids repeating skills or the skills appendix in promptText and adapts ProfileStoreV1 snapshots", () => {
+    const profileStore = {
+      ...createDefaultProfileStore(),
+      revision: 5,
+      projects: {
+        "proj-alpha": {
+          skills: { always: ["tdd", "designs"], byDomain: { ui: ["designs"] } },
+        },
+      },
+    };
+
+    const first = prepareDispatch(
+      {
+        taskKey: "BBP-136",
+        request: "Build UI",
+        projectId: "proj-alpha",
+        units: [{ id: "u1", title: "UI", domain: "ui", ownedPaths: ["src/ui.tsx"], prompt: "Build UI component" }],
+      },
+      { pluginDir, models: DEFAULT_MODELS, now, projectProfiles: profileStore },
+    );
+    expect(first.ready).toBe(true);
+    if (!first.ready) return;
+    expect(first.skillPolicyRevision).toBe(5);
+    // "tdd" and "designs" appear only once despite overlap between role, project:always, and project:byDomain
+    expect(first.units[0].skills.skillNames).toEqual(["global-agent-guardrails", "side-findings", "tdd", "designs"]);
+    const headerMatches = first.units[0].promptText.match(/## Mandatory Skills \(auto-injected\)/g) ?? [];
+    expect(headerMatches).toHaveLength(1);
+
+    // Passing a prompt that already contains the appendix must not duplicate it
+    const replayPrompt = prepareDispatch(
+      {
+        taskKey: "BBP-136",
+        request: "Build UI",
+        projectId: "proj-alpha",
+        units: [{
+          id: "u1",
+          title: "UI",
+          domain: "ui",
+          ownedPaths: ["src/ui.tsx"],
+          prompt: `Build UI component\n\n${first.units[0].skills.promptAppendix}`,
+        }],
+      },
+      { pluginDir, models: DEFAULT_MODELS, now, projectProfiles: profileStore },
+    );
+    expect(replayPrompt.ready).toBe(true);
+    if (!replayPrompt.ready) return;
+    const replayMatches = replayPrompt.units[0].promptText.match(/## Mandatory Skills \(auto-injected\)/g) ?? [];
+    expect(replayMatches).toHaveLength(1);
+    expect(BUNDLED_PACKAGE_SKILLS).toContain("global-agent-guardrails");
   });
 });

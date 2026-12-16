@@ -16,9 +16,17 @@ import {
   type ValidationResult,
   type WaveAssignmentResult,
 } from "../engine/types";
+import {
+  SkillRefSchema,
+  type ResolvedSkillV1,
+  type SkillCatalogV1,
+  type SkillPolicyV1,
+  type SkillRoleV1,
+} from "../engine/skill-policy";
+import type { ProfileStoreV1 } from "../server/project-profiles";
+import type { SkillCatalogResult } from "../server/skill-catalog";
 import type { AssignmentCascades } from "../engine/wave-selector";
 
-const safeSkillSlug = /^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$/;
 const unitIdPattern = /^[A-Za-z0-9._-]{1,64}$/;
 const controlChars = /[\x00-\x1f]/;
 const projectIdSchema = z
@@ -42,6 +50,8 @@ export const DispatchBlockedReasonSchema = z.enum([
   "triage-approval",
   "missing-task-key",
   "invalid-owned-paths",
+  "skill-resolution",
+  "skill-catalog-unavailable",
 ]);
 
 export const DispatchUnitInputSchema = z.object({
@@ -72,7 +82,7 @@ export const DispatchUnitInputSchema = z.object({
     .refine((value) => !controlChars.test(value), "promptFile must not contain control characters")
     .optional(),
   extraSkills: z
-    .array(z.string().trim().regex(safeSkillSlug, "Skill name must be a safe slug"))
+    .array(z.string().trim().pipe(SkillRefSchema))
     .default([]),
 }).refine(
   (unit) => Boolean(unit.prompt?.trim() || unit.promptFile?.trim()),
@@ -148,9 +158,31 @@ export type ResolvedUnitWorkspace = {
   spawnArgs: string[];
 };
 
+export type DispatchProjectProfilesInput = SkillPolicyV1 | ProfileStoreV1;
+
+export type DispatchSkillCatalogSnapshot = SkillCatalogV1 | SkillCatalogResult;
+
+export type DispatchSkillResolutionDigestMeta = {
+  version: 1;
+  policyRevision: number;
+  resolutionDigest: string;
+};
+
+export type ResolveUnitSkillsOptions = {
+  projectId?: string;
+  providerId?: string;
+  role?: SkillRoleV1;
+  projectProfiles?: DispatchProjectProfilesInput;
+  skillCatalogByProject?: Readonly<Record<string, DispatchSkillCatalogSnapshot>>;
+};
+
 export type ResolvedUnitSkills = {
+  skillIds: string[];
   skillNames: string[];
   skillPaths: string[];
+  resolvedSkills: ResolvedSkillV1[];
+  policyRevision: number;
+  resolutionDigest: string;
   promptAppendix: string;
 };
 
@@ -185,6 +217,8 @@ export type DispatchReceiptUnitPayload = {
   serviceTier?: ServiceTier | null;
   requiresBlindReview: boolean;
   skillNames: string[];
+  skillPolicyRevision?: number;
+  skillResolutionDigest?: string;
 };
 
 export type DispatchReceiptPayload = {
@@ -194,6 +228,9 @@ export type DispatchReceiptPayload = {
   taskKey: string | null;
   profile: ProfileId;
   excludedProviders: string[];
+  skillResolutionVersion?: 1;
+  skillPolicyRevision?: number;
+  skillResolutionDigest?: string;
   units: DispatchReceiptUnitPayload[];
   executionScope?: {
     parentThreadId: string | null;
@@ -223,6 +260,10 @@ export type PrepareDispatchDeps = {
   /** Owner opt-in for a second T3 reviewer lab, forwarded to assignWave; omitted keeps the legacy count. */
   dualReview?: boolean;
   pluginDir: string;
+  /** Preloaded skill policy or project profiles snapshot for synchronous resolution via resolveSkillsV1. */
+  projectProfiles?: DispatchProjectProfilesInput;
+  /** Preloaded verified skill catalog snapshots keyed by bbProjectId for synchronous resolution. */
+  skillCatalogByProject?: Readonly<Record<string, DispatchSkillCatalogSnapshot>>;
   promptDir?: string;
   promptFileContents?: Readonly<Record<string, Buffer | string>>;
   parentThreadId?: string | null;
@@ -275,6 +316,9 @@ export type PrepareDispatchReady = {
   receiptId: string;
   receiptHash: string;
   idempotencyKey: string;
+  skillResolutionVersion: 1;
+  skillPolicyRevision: number;
+  skillResolutionDigest: string;
   mode: DispatchMode;
   operationKind: DispatchOperationKind;
   taskKey: string | null;
