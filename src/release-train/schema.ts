@@ -4,6 +4,7 @@ const nonBlank = z.string().trim().min(1);
 
 const SHELL_METACHAR_RE = /[;|&`$><\r\n\0]|\$\(/;
 const PATH_TRAVERSAL_RE = /(?:^|[\\/])\.\.(?:$|[\\/])/;
+const CONTROL_CHAR_RE = /[\x00-\x1f\x7f]/;
 
 const FORBIDDEN_PROGRAMS = new Set([
   "sh",
@@ -364,6 +365,72 @@ export const BlackoutWindowSchema = z.strictObject({
   minutesUtc: z.array(UtcMinuteRangeSchema).min(1),
 });
 
+export const PrAuthorAssociationSchema = z.enum(["OWNER", "MEMBER", "COLLABORATOR"]);
+
+const SafePrLabelSchema = nonBlank.max(64).refine((value) => !CONTROL_CHAR_RE.test(value), {
+  message: "PR label must not contain control characters",
+});
+
+const SafePrStatusNameSchema = nonBlank.max(128).refine((value) => !CONTROL_CHAR_RE.test(value), {
+  message: "Required status name must not contain control characters",
+});
+
+const SafeNoticeDirSchema = z
+  .string()
+  .trim()
+  .min(1)
+  .max(512)
+  .refine(
+    (value) => !PATH_TRAVERSAL_RE.test(value) && !SHELL_METACHAR_RE.test(value) && !CONTROL_CHAR_RE.test(value),
+    {
+      message: "postMergeNoticeDir must not contain path traversal, shell metacharacters, or control characters",
+    },
+  );
+
+export const DEFAULT_PR_SOURCE_CONFIG = {
+  enabled: false,
+  label: "ready",
+  requiredStatus: "ci-green",
+  scanIntervalSec: 30,
+  idleScanIntervalSec: 300,
+  requireUpToDateBranch: false,
+  skipVerifyIfUpToDate: false,
+  removeLabelOnEviction: true,
+  commentOnEviction: true,
+  allowedAuthorAssociations: ["OWNER", "MEMBER", "COLLABORATOR"] as const,
+} as const;
+
+export const ReleaseTrainPrSourceRepoFileSchema = z.strictObject({
+  enabled: z.boolean().optional(),
+  label: SafePrLabelSchema.optional(),
+  requiredStatus: SafePrStatusNameSchema.optional(),
+  scanIntervalSec: z.int().min(15).max(3600).optional(),
+  idleScanIntervalSec: z.int().min(30).max(3600).optional(),
+  requireUpToDateBranch: z.boolean().optional(),
+  skipVerifyIfUpToDate: z.boolean().optional(),
+  removeLabelOnEviction: z.boolean().optional(),
+  commentOnEviction: z.boolean().optional(),
+  allowedAuthorAssociations: z.array(PrAuthorAssociationSchema).min(1).optional(),
+  postMergeNoticeDir: SafeNoticeDirSchema.nullable().optional(),
+});
+
+export const ReleaseTrainPrSourceSchema = z.strictObject({
+  enabled: z.boolean().default(DEFAULT_PR_SOURCE_CONFIG.enabled),
+  label: SafePrLabelSchema.default(DEFAULT_PR_SOURCE_CONFIG.label),
+  requiredStatus: SafePrStatusNameSchema.default(DEFAULT_PR_SOURCE_CONFIG.requiredStatus),
+  scanIntervalSec: z.int().min(15).max(3600).default(DEFAULT_PR_SOURCE_CONFIG.scanIntervalSec),
+  idleScanIntervalSec: z.int().min(30).max(3600).default(DEFAULT_PR_SOURCE_CONFIG.idleScanIntervalSec),
+  requireUpToDateBranch: z.boolean().default(DEFAULT_PR_SOURCE_CONFIG.requireUpToDateBranch),
+  skipVerifyIfUpToDate: z.boolean().default(DEFAULT_PR_SOURCE_CONFIG.skipVerifyIfUpToDate),
+  removeLabelOnEviction: z.boolean().default(DEFAULT_PR_SOURCE_CONFIG.removeLabelOnEviction),
+  commentOnEviction: z.boolean().default(DEFAULT_PR_SOURCE_CONFIG.commentOnEviction),
+  allowedAuthorAssociations: z
+    .array(PrAuthorAssociationSchema)
+    .min(1)
+    .default(() => [...DEFAULT_PR_SOURCE_CONFIG.allowedAuthorAssociations]),
+  postMergeNoticeDir: SafeNoticeDirSchema.nullable().optional(),
+});
+
 export const ReleaseTrainRepoConfigSchema = z.strictObject({
   mode: ReleaseTrainModeSchema.default("off"),
   paused: z.boolean().default(false),
@@ -414,6 +481,10 @@ export const ReleaseTrainRepoConfigSchema = z.strictObject({
   verifyCommand: CommandSpecSchema.nullable().default(null),
   publishCommand: CommandSpecSchema.nullable().default(null),
   smokeConfig: SmokeConfigSchema.nullable().default(null),
+  prSource: ReleaseTrainPrSourceSchema.default(() => ({
+    ...DEFAULT_PR_SOURCE_CONFIG,
+    allowedAuthorAssociations: [...DEFAULT_PR_SOURCE_CONFIG.allowedAuthorAssociations],
+  })),
 });
 
 export const ReleaseTrainStoreSchema = z.strictObject({
@@ -434,6 +505,7 @@ export const ReleaseTrainRepoFileConfigSchema = z.strictObject({
   verifyCommand: CommandSpecSchema.nullable().optional(),
   publishCommand: CommandSpecSchema.nullable().optional(),
   smokeConfig: SmokeConfigSchema.nullable().optional(),
+  prSource: ReleaseTrainPrSourceRepoFileSchema.optional(),
 });
 
 export const ReleaseTrainPresetIdSchema = z.enum([
@@ -457,6 +529,8 @@ export type BisectionPolicy = z.infer<typeof BisectionPolicySchema>;
 export type LocalTruthGuard = z.infer<typeof LocalTruthGuardSchema>;
 export type PreMergeGuard = z.infer<typeof PreMergeGuardSchema>;
 export type BlackoutWindow = z.infer<typeof BlackoutWindowSchema>;
+export type PrAuthorAssociation = z.infer<typeof PrAuthorAssociationSchema>;
+export type ReleaseTrainPrSourceConfig = z.infer<typeof ReleaseTrainPrSourceSchema>;
 export type ReleaseTrainRepoConfig = z.infer<typeof ReleaseTrainRepoConfigSchema>;
 export type ReleaseTrainStore = z.infer<typeof ReleaseTrainStoreSchema>;
 export type ReleaseTrainRepoFileConfig = z.infer<typeof ReleaseTrainRepoFileConfigSchema>;
@@ -543,6 +617,27 @@ export function createDefaultReleaseTrainStore(): ReleaseTrainStore {
     configRevision: 0,
     projects: {},
   };
+}
+
+/**
+ * Parses a repository `.bb/release-train.json` payload fail-closed.
+ * Rejects malformed JSON, unknown keys, invalid modes (e.g. "propose-manual"),
+ * invalid/ReDoS regex patterns in pathClassifiers (e.g. glob "drizzle/**"),
+ * and unsafe commands or paths.
+ */
+export function parseRepoReleaseTrainFile(rawJson: string): ReleaseTrainRepoFileConfig {
+  if (typeof rawJson !== "string" || !rawJson.trim()) {
+    throw new Error("Repository release-train config must be a non-empty JSON string");
+  }
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(rawJson);
+  } catch (error) {
+    throw new Error(
+      `Invalid JSON in repository release-train config: ${error instanceof Error ? error.message : String(error)}`,
+    );
+  }
+  return ReleaseTrainRepoFileConfigSchema.parse(parsed);
 }
 
 export function applyReleaseTrainPreset(
@@ -711,6 +806,104 @@ export function resolveEffectiveRepoConfig(
     criticalPaths: mergeUniqueStrings(owner.risk.pathClassifiers.criticalPaths, repo.pathClassifiers?.criticalPaths),
   };
 
+  const effectivePrSource: ReleaseTrainPrSourceConfig = {
+    ...owner.prSource,
+    allowedAuthorAssociations: [...owner.prSource.allowedAuthorAssociations],
+  };
+  if (repo.prSource) {
+    if (repo.prSource.enabled !== undefined) {
+      if (!owner.prSource.enabled && repo.prSource.enabled) {
+        refusedOverrides.push("prSource.enabled: repo attempted to enable prSource while owner has it disabled");
+      } else {
+        effectivePrSource.enabled = owner.prSource.enabled && repo.prSource.enabled;
+      }
+    }
+
+    if (repo.prSource.skipVerifyIfUpToDate !== undefined) {
+      if (!owner.prSource.skipVerifyIfUpToDate && repo.prSource.skipVerifyIfUpToDate) {
+        refusedOverrides.push(
+          "prSource.skipVerifyIfUpToDate: repo attempted to enable skipVerifyIfUpToDate while owner has it disabled",
+        );
+      } else {
+        effectivePrSource.skipVerifyIfUpToDate =
+          owner.prSource.skipVerifyIfUpToDate && repo.prSource.skipVerifyIfUpToDate;
+      }
+    }
+
+    if (repo.prSource.requireUpToDateBranch !== undefined) {
+      if (owner.prSource.requireUpToDateBranch && !repo.prSource.requireUpToDateBranch) {
+        refusedOverrides.push(
+          "prSource.requireUpToDateBranch: repo attempted to relax requireUpToDateBranch below owner policy",
+        );
+      } else {
+        effectivePrSource.requireUpToDateBranch =
+          owner.prSource.requireUpToDateBranch || repo.prSource.requireUpToDateBranch;
+      }
+    }
+
+    if (repo.prSource.scanIntervalSec !== undefined) {
+      if (repo.prSource.scanIntervalSec < owner.prSource.scanIntervalSec) {
+        refusedOverrides.push(
+          `prSource.scanIntervalSec: repo attempted ${repo.prSource.scanIntervalSec} below owner floor ${owner.prSource.scanIntervalSec}`,
+        );
+      } else {
+        effectivePrSource.scanIntervalSec = repo.prSource.scanIntervalSec;
+      }
+    }
+
+    if (repo.prSource.idleScanIntervalSec !== undefined) {
+      if (repo.prSource.idleScanIntervalSec < owner.prSource.idleScanIntervalSec) {
+        refusedOverrides.push(
+          `prSource.idleScanIntervalSec: repo attempted ${repo.prSource.idleScanIntervalSec} below owner floor ${owner.prSource.idleScanIntervalSec}`,
+        );
+      } else {
+        effectivePrSource.idleScanIntervalSec = repo.prSource.idleScanIntervalSec;
+      }
+    }
+
+    if (repo.prSource.allowedAuthorAssociations !== undefined) {
+      const ownerAllowed = new Set(owner.prSource.allowedAuthorAssociations);
+      const widened = repo.prSource.allowedAuthorAssociations.filter((assoc) => !ownerAllowed.has(assoc));
+      if (widened.length > 0) {
+        refusedOverrides.push(
+          `prSource.allowedAuthorAssociations: repo attempted to widen beyond owner policy (${widened.join(", ")})`,
+        );
+      }
+      const restricted: PrAuthorAssociation[] = [];
+      const seen = new Set<PrAuthorAssociation>();
+      for (const assoc of repo.prSource.allowedAuthorAssociations) {
+        if (ownerAllowed.has(assoc) && !seen.has(assoc)) {
+          seen.add(assoc);
+          restricted.push(assoc);
+        }
+      }
+      if (restricted.length > 0) {
+        effectivePrSource.allowedAuthorAssociations = restricted;
+      } else {
+        effectivePrSource.enabled = false;
+        refusedOverrides.push(
+          "prSource.allowedAuthorAssociations: intersection with owner policy is empty; disabling prSource ingestion",
+        );
+      }
+    }
+
+    if (repo.prSource.label !== undefined) {
+      effectivePrSource.label = repo.prSource.label;
+    }
+    if (repo.prSource.requiredStatus !== undefined) {
+      effectivePrSource.requiredStatus = repo.prSource.requiredStatus;
+    }
+    if (repo.prSource.removeLabelOnEviction !== undefined) {
+      effectivePrSource.removeLabelOnEviction = repo.prSource.removeLabelOnEviction;
+    }
+    if (repo.prSource.commentOnEviction !== undefined) {
+      effectivePrSource.commentOnEviction = repo.prSource.commentOnEviction;
+    }
+    if (repo.prSource.postMergeNoticeDir !== undefined) {
+      effectivePrSource.postMergeNoticeDir = repo.prSource.postMergeNoticeDir;
+    }
+  }
+
   const config = ReleaseTrainRepoConfigSchema.parse({
     ...owner,
     mode: effectiveMode,
@@ -727,6 +920,7 @@ export function resolveEffectiveRepoConfig(
     verifyCommand: owner.verifyCommand ?? repo.verifyCommand ?? null,
     publishCommand: owner.publishCommand ?? repo.publishCommand ?? null,
     smokeConfig: owner.smokeConfig ?? repo.smokeConfig ?? null,
+    prSource: effectivePrSource,
   });
 
   return { config, refusedOverrides };
