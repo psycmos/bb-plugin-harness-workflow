@@ -104,7 +104,7 @@ const CASCADE_EDITABLE_ROLES = new Set<OverrideRoleId>(["worker", "reviewer"]);
 
 const roleCellClass = "block min-w-0 p-0 @3xl:table-cell @3xl:px-4 @3xl:py-2.5 @3xl:align-top";
 const cardLabelClass = "mb-1 block text-[11px] font-medium uppercase tracking-wide text-muted-foreground @3xl:hidden";
-const numericPolicyFields = ["maxSlots", "batchMinTasks", "batchMaxTasks", "batchMaxWaitMinutes", "maxReworkAttempts"] as const;
+const numericPolicyFields = ["batchMinTasks", "batchMaxTasks", "batchMaxWaitMinutes", "maxReworkAttempts"] as const;
 const intakePolicyFields = ["intakeBatchSize", "intakeMaxWaitMinutes"] as const;
 interface CascadeState {
   cascades: ViewCascades | null;
@@ -265,6 +265,23 @@ export function TeamTemplatesTab({ roleSkills }: { roleSkills?: RoleSkillsContro
                   }} />
                 {policyLabels.dualReviewOnRework}
               </label>
+            </div>
+            <div
+              data-testid="max-slots-guard-notice"
+              className="flex flex-wrap items-center justify-between gap-2 rounded-md border border-dashed border-border bg-muted/30 px-3 py-2 text-xs text-muted-foreground"
+            >
+              <span>
+                <strong className="font-medium text-foreground">{policyLabels.maxSlots}:</strong>{" "}
+                {m.capacityAndGuard.movedToGuardNotice}
+              </span>
+              <Button
+                type="button"
+                size="sm"
+                variant="outline"
+                onClick={() => document.getElementById("tab-guard")?.click()}
+              >
+                {m.capacityAndGuard.openCapacityGuard}
+              </Button>
             </div>
             <div className="grid gap-3 @xl:grid-cols-2">
               {numericPolicyFields.map((field) => (

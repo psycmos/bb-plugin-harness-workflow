@@ -566,6 +566,11 @@ describe("Parameters & Contracts", () => {
     }));
     const { panel } = await open(backend);
     expect(panel.getByRole<HTMLInputElement>("spinbutton", { name: en.parametersAndContracts.parameters.autofillMaxDispatchesPerTurn.label }).value).toBe("3");
+    expect(panel.getByRole<HTMLInputElement>("spinbutton", { name: en.parametersAndContracts.parameters.defaultMaxRuns.label })).toBeInTheDocument();
+    expect(panel.queryByRole("spinbutton", { name: en.parametersAndContracts.parameters.maxSlots.label })).toBeNull();
+    expect(panel.queryByRole("switch", { name: en.parametersAndContracts.parameters.intakeAutoLaunch.label })).toBeNull();
+    expect(within(panel.getByTestId("guard-managed-maxSlots")).getByText(en.capacityAndGuard.movedToGuardNotice)).toBeInTheDocument();
+    expect(within(panel.getByTestId("guard-managed-intakeAutoLaunch")).getByText(en.capacityAndGuard.movedToGuardNotice)).toBeInTheDocument();
     expect(panel.queryByTestId("discovery-project-XYZ")).toBeNull();
     expect(panel.queryByRole("region", { name: "Discovery loop projects" })).toBeNull();
     expect(panel.queryByRole("button", { name: "Refresh discovery" })).toBeNull();
@@ -808,11 +813,13 @@ describe("Team & Templates", () => {
     expect(english.checked).toBe(false);
     fireEvent.click(english);
     await waitFor(() => expect(english.checked).toBe(true));
-    fireEvent.change(view.getByRole("spinbutton", { name: "Maximum slots" }), { target: { value: "16" } });
+    expect(view.queryByRole("spinbutton", { name: "Maximum slots" })).toBeNull();
+    expect(within(view.getByTestId("max-slots-guard-notice")).getByText(en.capacityAndGuard.movedToGuardNotice)).toBeInTheDocument();
+    fireEvent.change(view.getByRole("spinbutton", { name: "Minimum tasks per batch" }), { target: { value: "3" } });
     expect(backend.calls.filter(({ method }) => method === "team_set_execution_policy")).toHaveLength(0);
     fireEvent.click(within(english.closest("form")!).getByRole("button", { name: "Save" }));
     await waitFor(() => expect(backend.calls.filter(({ method }) => method === "team_set_execution_policy").at(-1)?.input)
-      .toMatchObject({ dualReview: true, maxSlots: 16 }));
+      .toMatchObject({ dualReview: true, batchMinTasks: 3 }));
 
     fireEvent.click(view.getByTestId("locale-pt"));
     const portuguese = await view.findByRole<HTMLInputElement>("switch", { name: "Revisão dupla em T3 (2 revisores cross-lab)" });
@@ -1492,6 +1499,7 @@ describe("Capacity & Guard", () => {
     const checkboxes = await within(panel).findAllByRole("checkbox");
     expect(checkboxes).toHaveLength(6);
     for (const pack of GUARD_RULE_PACKS) expect(within(panel).getByRole("checkbox", { name: pack.title.en })).toBeInTheDocument();
+    expect(within(panel).getByTestId("host-capacity-panel")).toBeInTheDocument();
     expect(within(panel).getByText(/Audit log|Diário de auditoria/)).toBeInTheDocument();
   });
 
