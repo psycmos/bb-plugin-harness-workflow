@@ -446,6 +446,14 @@ function computePoolCaps(
   return { poolCaps, poolViews };
 }
 
+function isBbInventoryComplete(sample: SensorCapacitySample | null): boolean {
+  if (!sample || !sample.bb) return false;
+  const explicitComplete = (sample.bb as { complete?: unknown }).complete;
+  if (explicitComplete === false) return false;
+  if (sample.quality?.bb !== "ok") return false;
+  return typeof sample.bb.hostUsed === "number" && Number.isFinite(sample.bb.hostUsed);
+}
+
 function toSampleView(
   sample: SensorCapacitySample,
   poolViews: CapacityPoolPhaseCap[],
@@ -485,7 +493,7 @@ function toSampleView(
       hostLimit: sample.bb?.hostLimit ?? null,
       globalUsed: sample.bb?.globalUsed ?? null,
       hostUsed: sample.bb?.hostUsed ?? null,
-      complete: sample.quality?.bb === "ok",
+      complete: isBbInventoryComplete(sample),
       quality: sample.quality ? toSignalQuality(sample.quality.bb) : undefined,
     },
     pools: poolViews,
@@ -620,12 +628,17 @@ export function createCapacityService(deps: CapacityServiceDeps): CapacityServic
       throw new CapacityHostMismatchError(hostId, sensorSample.hostId);
     }
 
+    const drainTargetCount = config.drain?.targetCount ?? 0;
+    const drainInventoryComplete = isBbInventoryComplete(sensorSample) && queue.complete !== false;
+    const drainActiveCount = drainInventoryComplete
+      ? Math.max(queue.running, sensorSample!.bb.hostUsed!)
+      : null;
     const drain: CapacityDrainProgress | undefined =
       policy.mode === "draining" || config.drain
         ? {
-            activeCount: queue.running,
-            targetCount: config.drain?.targetCount ?? 0,
-            complete: queue.running <= (config.drain?.targetCount ?? 0),
+            activeCount: drainActiveCount,
+            targetCount: drainTargetCount,
+            complete: drainInventoryComplete && drainActiveCount !== null && drainActiveCount <= drainTargetCount,
           }
         : undefined;
 

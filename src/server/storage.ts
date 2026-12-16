@@ -1,6 +1,6 @@
-import { createHash } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
 import { constants as fsConstants } from "node:fs";
-import { mkdir, open, stat, unlink } from "node:fs/promises";
+import { mkdir, open, readFile, stat, unlink } from "node:fs/promises";
 import { join } from "node:path";
 import { z } from "zod";
 import { AttentionItemSchema, HISTORY_LIMIT, SafeThreadIdSchema, sanitizeAttentionItem, type AttentionItem } from "../attention";
@@ -206,6 +206,7 @@ export function createFileInterprocessLock(
 
       while (true) {
         try {
+          const token = randomUUID();
           const handle = await open(
             lockPath,
             fsConstants.O_CREAT | fsConstants.O_EXCL | fsConstants.O_WRONLY,
@@ -213,7 +214,7 @@ export function createFileInterprocessLock(
           );
           try {
             await handle.writeFile(
-              JSON.stringify({ pid: process.pid, hostId, acquiredAtMs: Date.now() }),
+              JSON.stringify({ token, pid: process.pid, hostId, acquiredAtMs: Date.now() }),
               "utf8",
             );
           } finally {
@@ -223,7 +224,16 @@ export function createFileInterprocessLock(
           return async () => {
             if (released) return;
             released = true;
-            await unlink(lockPath).catch(() => undefined);
+            try {
+              const raw = await readFile(lockPath, "utf8");
+              const parsed = JSON.parse(raw) as { token?: unknown } | null;
+              if (!parsed || typeof parsed !== "object" || parsed.token !== token) {
+                return;
+              }
+              await unlink(lockPath).catch(() => undefined);
+            } catch {
+              // Lock file already missing, unreadable, or invalid: never unlink another holder's lock.
+            }
           };
         } catch (error) {
           const code = (error as NodeJS.ErrnoException | undefined)?.code;
