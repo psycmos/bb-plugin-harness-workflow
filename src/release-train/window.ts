@@ -9,6 +9,7 @@ export interface WindowLot {
   files?: number;
   lines?: number;
   urgent?: boolean;
+  domain?: string | null;
 }
 
 export interface RiskPolicy {
@@ -114,6 +115,12 @@ function blackoutEndMinute(utcDate: Date, lotClasses: string[], windows: Blackou
 const isolated = (classes: RiskClass[], r: RiskPolicy) =>
   classes.includes("migration") || (classes.includes("t3-critical") && r.t3Policy !== "groupable-with-approval");
 
+function normalizeLotDomain(domain?: string | null): string | null {
+  if (typeof domain !== "string") return null;
+  const trimmed = domain.trim();
+  return trimmed.length > 0 ? trimmed : null;
+}
+
 export function evaluateWindowDecision(input: {
   pendingLots: WindowLot[];
   policy: WindowPolicy;
@@ -148,7 +155,11 @@ export function evaluateWindowDecision(input: {
   }
   if (riskPolicy.testsOnlyFastTrack) {
     const t = lots.filter((l) => cls(l).includes("tests-only") && !isolated(cls(l), riskPolicy));
-    if (t.length > 0) return dispatch(t, "tests-only-fast-track");
+    if (t.length > 0) {
+      const targetDomain = normalizeLotDomain(t[0].domain);
+      const sameDomain = t.filter((l) => normalizeLotDomain(l.domain) === targetDomain);
+      return dispatch(sameDomain, "tests-only-fast-track");
+    }
   }
   const solo = lots.find((l) => isolated(cls(l), riskPolicy));
   if (solo) return dispatch([solo], "risk-isolation");
@@ -156,28 +167,62 @@ export function evaluateWindowDecision(input: {
   const code = lots.filter((l) => !cls(l).includes("tests-only") || !riskPolicy.testsOnlyFastTrack);
   if (code.length === 0) return { action: "wait", reason: "empty", batch: [], nextWakeAtMs: null, localTruthAlert };
 
-  const first = code[0].sealedAtMs;
-  const last = code[code.length - 1].sealedAtMs;
-  const batch: WindowLot[] = [];
-  let files = 0, diff = 0, ceiling = false;
+  // Group by normalized domain (preserving FIFO order of oldest lot per domain) so lots from
+  // different domains are never mixed in a single train and one domain cannot head-of-line block another.
+  const domainGroups: WindowLot[][] = [];
+  const groupIndex = new Map<string, number>();
   for (const l of code) {
-    if (batch.length >= policy.maxLots) break;
-    const nf = files + (l.files ?? 0), nl = diff + (l.lines ?? 0);
-    if (batch.length > 0 && (nf > policy.maxFilesPerTrain || nl > policy.maxDiffLinesPerTrain)) { ceiling = true; break; }
-    batch.push(l); files = nf; diff = nl;
-    if (files >= policy.maxFilesPerTrain || diff >= policy.maxDiffLinesPerTrain) { ceiling = true; break; }
+    const key = normalizeLotDomain(l.domain) ?? "";
+    let idx = groupIndex.get(key);
+    if (idx === undefined) {
+      idx = domainGroups.length;
+      groupIndex.set(key, idx);
+      domainGroups.push([]);
+    }
+    domainGroups[idx].push(l);
   }
-  const deadline = first + policy.maxWaitMinutes * 60_000;
-  const quiescentAt = last + policy.quiescenceSeconds * 1000;
-  let reason: WindowReason | null = null;
-  if (code.length >= policy.maxLots) reason = "max-lots";
-  else if (ceiling) reason = "size-ceiling";
-  else if (activeRepoRuns === 0 && (policy.dispatchOnRepoIdle || code.length >= policy.minLots)) reason = "repo-idle";
-  else if (nowMs >= deadline) reason = "max-wait";
-  else if (code.length >= policy.minLots && nowMs >= quiescentAt) reason = "quiescence";
-  if (reason) return dispatch(batch, reason);
-  // Only strictly-future wake candidates (never a wake time already in the past).
-  const future = [quiescentAt, deadline].filter((t) => t > nowMs);
-  const nextWake = future.length > 0 ? Math.min(...future) : nowMs + 1;
-  return { action: "wait", reason: "collecting", batch: [], nextWakeAtMs: nextWake, localTruthAlert };
+
+  let earliestWake: number | null = null;
+  let blackoutDecision: WindowDecision | null = null;
+
+  for (const group of domainGroups) {
+    const first = group[0].sealedAtMs;
+    const last = group[group.length - 1].sealedAtMs;
+    const batch: WindowLot[] = [];
+    let files = 0, diff = 0, ceiling = false;
+    for (const l of group) {
+      if (batch.length >= policy.maxLots) break;
+      const nf = files + (l.files ?? 0), nl = diff + (l.lines ?? 0);
+      if (batch.length > 0 && (nf > policy.maxFilesPerTrain || nl > policy.maxDiffLinesPerTrain)) { ceiling = true; break; }
+      batch.push(l); files = nf; diff = nl;
+      if (files >= policy.maxFilesPerTrain || diff >= policy.maxDiffLinesPerTrain) { ceiling = true; break; }
+    }
+    const deadline = first + policy.maxWaitMinutes * 60_000;
+    const quiescentAt = last + policy.quiescenceSeconds * 1000;
+    let reason: WindowReason | null = null;
+    if (group.length >= policy.maxLots) reason = "max-lots";
+    else if (ceiling) reason = "size-ceiling";
+    else if (activeRepoRuns === 0 && (policy.dispatchOnRepoIdle || group.length >= policy.minLots)) reason = "repo-idle";
+    else if (nowMs >= deadline) reason = "max-wait";
+    else if (group.length >= policy.minLots && nowMs >= quiescentAt) reason = "quiescence";
+
+    if (reason) {
+      const result = dispatch(batch, reason);
+      if (result.action === "dispatch") return result;
+      if (!blackoutDecision || (result.nextWakeAtMs !== null && (blackoutDecision.nextWakeAtMs === null || result.nextWakeAtMs < blackoutDecision.nextWakeAtMs))) {
+        blackoutDecision = result;
+      }
+      continue;
+    }
+
+    // Only strictly-future wake candidates (never a wake time already in the past).
+    const future = [quiescentAt, deadline].filter((t) => t > nowMs);
+    const groupWake = future.length > 0 ? Math.min(...future) : nowMs + 1;
+    earliestWake = earliestWake === null ? groupWake : Math.min(earliestWake, groupWake);
+  }
+
+  if (blackoutDecision) {
+    return blackoutDecision;
+  }
+  return { action: "wait", reason: "collecting", batch: [], nextWakeAtMs: earliestWake ?? nowMs + 1, localTruthAlert };
 }
