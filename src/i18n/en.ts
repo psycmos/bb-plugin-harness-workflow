@@ -12,6 +12,7 @@ export const en = {
   },
   tabs: {
     overview: "Overview",
+    cockpit: "Cockpit",
     teamAndTemplates: "Team & Templates",
     shadowDecider: "Shadow Decider",
     capacityAndGuard: "Capacity & Guard",
@@ -845,6 +846,48 @@ export const en = {
     },
     releaseTrain: {
       unavailable: "Release train status is currently unavailable.",
+    },
+  },
+  deliveryRouting: {
+    title: "Delivery & Deploy Routing",
+    description: "Explicit domain isolation and delivery targets for this project.",
+    domainLabel: "Routing domain",
+    domainPlaceholder: "e.g. ecommerce, harness, deploy",
+    domainHelp: "Isolates queues and deploy targets between domains.",
+    profiles: {
+      sealLocal: "Seal local",
+      mergeMain: "Merge main",
+      deployProd: "Deploy production",
+      legacyIntegrator: "Legacy integrator",
+    },
+    kinds: {
+      none: "None (unconfigured)",
+      "deterministic-seal": "Deterministic seal",
+      "release-train": "Release train",
+      "crew-member": "Crew member",
+      "ephemeral-integrator-thread": "Ephemeral integrator thread",
+      disabled: "Disabled",
+      "package-install": "Package install",
+      "external-command": "External command",
+      "graph-studio-flow": "Graph Studio flow",
+    },
+    fields: {
+      crew: "Crew",
+      memberAddress: "Member address",
+      program: "Program",
+      args: "Arguments (one per line, or JSON array)",
+      rollbackProgram: "Rollback program (optional)",
+      graphId: "Graph ID",
+    },
+    actions: {
+      save: "Save delivery routing",
+      saving: "Saving…",
+    },
+    status: {
+      saved: "Delivery routing saved.",
+      revisionConflict: "Revision conflict: delivery routing changed elsewhere. Refresh and try again.",
+      validationError: "Fix the routing fields before saving:",
+      unavailable: "Delivery routing configuration is currently unavailable.",
     },
   },
   common: {

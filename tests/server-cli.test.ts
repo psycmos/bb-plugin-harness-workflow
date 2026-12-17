@@ -14,6 +14,12 @@ import plugin, {
   ROUND_MARKER, rpcContract, writeSafeHarvestFile,
 } from "../server";
 import { runHarnessCli } from "../src/cli";
+import {
+  createDeliveryRoutingService,
+  createRoutingRpcHandlers,
+  runRoutingCli,
+  serializeRoutingService,
+} from "../src/delivery-routing";
 import { computeDispatchReceiptHash, DispatchManifestSchema, type PrepareDispatchReady } from "../src/dispatch";
 import { DEFAULT_GUARD_CONFIG } from "../src/guard";
 import { DEFAULT_MODELS, DEFAULT_TEAM_TEMPLATES } from "../src/engine";
@@ -874,7 +880,7 @@ it("returns an empty Crew mirror when the SDK is unbound, listing fails or Crew 
   }
 });
 
-it("registers 64 RPCs and one CLI with the SDK, honors defaults and broadcasts mutations", async () => {
+it("registers 66 RPCs and one CLI with the SDK, honors defaults and broadcasts mutations", async () => {
   const { bb, harness } = createFakePluginHost({ settings: { defaultLocale: "pt", defaultGuardMode: "enforce" } });
   const registerCli = vi.spyOn(bb.cli, "register");
   const onDispose = vi.spyOn(bb, "onDispose");
@@ -889,11 +895,13 @@ it("registers 64 RPCs and one CLI with the SDK, honors defaults and broadcasts m
       ]),
     }));
     expect(harness.registrations.rpcMethods).toEqual(Object.keys(rpcContract));
-    expect(harness.registrations.rpcMethods).toHaveLength(64);
+    expect(harness.registrations.rpcMethods).toHaveLength(66);
     expect(harness.registrations.rpcMethods).toEqual(expect.arrayContaining([
       "nodes_status",
       "nodes_config_get",
       "nodes_config_upsert",
+      "routing_config_get",
+      "routing_config_upsert",
     ]));
     expect(harness.registrations.settingsDescriptors).toEqual({
       defaultLocale: { type: "string", label: "Default language (en or pt)", default: "en" },
@@ -7539,4 +7547,38 @@ describe("CP-WIRE · capacity server wiring, real scheduler, CLI/RPC and lifecyc
       expect(prepared.blockedBy).toBe("capacity-unavailable");
     }
   });
+});
+
+
+it("serializes an RPC routing upsert racing a CLI routing set on the shared service", async () => {
+  const map = new Map<string, unknown>();
+  const kv = {
+    async get(key: string) {
+      const v = map.get(key);
+      await new Promise((r) => setTimeout(r, 5));
+      return v;
+    },
+    async set(key: string, value: unknown) {
+      await new Promise((r) => setTimeout(r, 5));
+      map.set(key, value);
+    },
+  };
+  const service = serializeRoutingService(createDeliveryRoutingService(kv as never));
+  const handlers = createRoutingRpcHandlers(service);
+  const empty = {
+    version: 1,
+    profiles: { local: null, queued: null, draft: null, pushed: null, published: null },
+  };
+  const rpc = handlers.routing_config_upsert({ bbProjectId: "proj-a", routing: empty as never }).catch((e) => e);
+  const cli = service
+    .setProfileTarget({ bbProjectId: "proj-b", profile: "local", target: { kind: "none" } as never })
+    .catch((e) => e);
+  await Promise.all([rpc, cli]);
+  const store = await service.getStore();
+  const keys = Object.keys(store.projects);
+  // Either both landed (serialised) or the loser failed explicitly; never a silent lost write.
+  const results = await Promise.all([rpc, cli]);
+  const failures = results.filter((r) => r instanceof Error).length;
+  expect(keys.length + failures).toBeGreaterThanOrEqual(2);
+  expect(typeof runRoutingCli).toBe("function");
 });

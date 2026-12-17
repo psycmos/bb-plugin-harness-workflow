@@ -12,6 +12,7 @@ export const pt: Messages = {
   },
   tabs: {
     overview: "Resumo",
+    cockpit: "Cockpit",
     teamAndTemplates: "Equipa & Templates",
     shadowDecider: "Decisor Sombra",
     capacityAndGuard: "Capacidade & Guarda",
@@ -845,6 +846,48 @@ export const pt: Messages = {
     },
     releaseTrain: {
       unavailable: "O estado do comboio de entrega está indisponível de momento.",
+    },
+  },
+  deliveryRouting: {
+    title: "Encaminhamento de Entrega & Deploy",
+    description: "Isolamento explícito de domínio e destinos de entrega para este projecto.",
+    domainLabel: "Domínio de encaminhamento",
+    domainPlaceholder: "ex.: ecommerce, harness, deploy",
+    domainHelp: "Isola filas e destinos de deploy entre domínios.",
+    profiles: {
+      sealLocal: "Selo local",
+      mergeMain: "Fusão em main",
+      deployProd: "Deploy em produção",
+      legacyIntegrator: "Integrador legado",
+    },
+    kinds: {
+      none: "Nenhum (por configurar)",
+      "deterministic-seal": "Selo determinístico",
+      "release-train": "Comboio de entrega",
+      "crew-member": "Membro de crew",
+      "ephemeral-integrator-thread": "Thread integradora efémera",
+      disabled: "Desactivado",
+      "package-install": "Instalação de pacote",
+      "external-command": "Comando externo",
+      "graph-studio-flow": "Fluxo Graph Studio",
+    },
+    fields: {
+      crew: "Crew",
+      memberAddress: "Endereço do membro",
+      program: "Programa",
+      args: "Argumentos (um por linha, ou array JSON)",
+      rollbackProgram: "Programa de rollback (opcional)",
+      graphId: "ID do grafo",
+    },
+    actions: {
+      save: "Guardar encaminhamento",
+      saving: "A guardar…",
+    },
+    status: {
+      saved: "Encaminhamento guardado.",
+      revisionConflict: "Conflito de revisão: o encaminhamento mudou entretanto. Actualize e tente novamente.",
+      validationError: "Corrija os campos antes de guardar:",
+      unavailable: "A configuração de encaminhamento está indisponível de momento.",
     },
   },
   common: {

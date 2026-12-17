@@ -303,8 +303,8 @@ describe("bilingual messages", () => {
 
   it("has identical recursive keys and nonempty messages in both languages", () => {
     expect(messagePaths(en).sort()).toEqual(messagePaths(pt).sort());
-    expect(Object.values(en.tabs)).toEqual(["Overview", "Team & Templates", "Shadow Decider", "Capacity & Guard", "Parameters & Contracts", "Projects"]);
-    expect(Object.values(pt.tabs)).toEqual(["Resumo", "Equipa & Templates", "Decisor Sombra", "Capacidade & Guarda", "Parâmetros & Contratos", "Projectos"]);
+    expect(Object.values(en.tabs)).toEqual(["Overview", "Cockpit", "Team & Templates", "Shadow Decider", "Capacity & Guard", "Parameters & Contracts", "Projects"]);
+    expect(Object.values(pt.tabs)).toEqual(["Resumo", "Cockpit", "Equipa & Templates", "Decisor Sombra", "Capacidade & Guarda", "Parâmetros & Contratos", "Projectos"]);
   });
 
   it.each([
