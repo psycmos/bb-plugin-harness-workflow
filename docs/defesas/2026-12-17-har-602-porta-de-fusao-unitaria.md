@@ -27,7 +27,7 @@
 
 **Pré-condição a confirmar pelo dono/integrador:** a `main` da loja aceita `git push` directo do comboio. Com `streaming-train-pr` o comboio abriria um PR de comboio cujo `pr-verde` seria uma 2.ª verificação (e a fusão ficaria `pending-pr`); por isso a porta usa `local-merge-push`. Leitura de apoio: `gh api repos/<dono>/<loja>/branches/main/protection` (só leitura).
 
-**Dono** (`release_train_config_upsert`, RPC; a CLI e a UI não expõem `skipVerifyIfUpToDate` nem `idleScanIntervalSec`). Partir da configuração actual (`bb harness release-train config --json`, entrada `proj_vf58xbccm3`) e mudar só estes campos:
+**Dono** (`release_train_config_upsert`, RPC; a CLI e a UI não expõem `skipVerifyIfUpToDate` nem `idleScanIntervalSec`). Defina `TRAIN_PROJECT_ID` com o ID do projecto da loja indicado por `bb project list`. Partir da configuração actual (`bb harness release-train config --json`, entrada com o ID em `TRAIN_PROJECT_ID`) e mudar só estes campos:
 
 ```json
 {
@@ -57,13 +57,13 @@ Manter o resto do ficheiro (`pathClassifiers`, `verifyCommand`, `postMergeNotice
 ### Ligar
 1. `runs-activos` limpo e recarga do plugin pelo integrador do harness (fora deste ramo).
 2. Aplicar a configuração do dono (RPC) e fundir o PR do ficheiro da loja.
-3. Ensaio em seco: `bb harness release-train status --project proj_vf58xbccm3 --json` (tem de mostrar `mode: "auto"` efectivo) e `bb harness release-train evaluate --project proj_vf58xbccm3 --json` com 1 PR de baixo risco etiquetado.
+3. Ensaio em seco: `bb harness release-train status --project "${TRAIN_PROJECT_ID:?Defina TRAIN_PROJECT_ID}" --json` (tem de mostrar `mode: "auto"` efectivo) e `bb harness release-train evaluate --project "${TRAIN_PROJECT_ID:?Defina TRAIN_PROJECT_ID}" --json` com 1 PR de baixo risco etiquetado.
 
 ### Desligar (reversão imediata, por ordem de rapidez)
-- `bb harness release-train pause proj_vf58xbccm3` (pára despachos já).
-- `bb harness release-train set proj_vf58xbccm3 --mode propose` (volta a só propor) ou `--mode off`.
-- `bb harness release-train set proj_vf58xbccm3 --pr-source-enabled false` (pára a ingestão de PRs).
-- Repor `skipVerifyIfUpToDate: false` via RPC; `bb harness release-train reset proj_vf58xbccm3` repõe os valores por omissão.
+- `bb harness release-train pause "${TRAIN_PROJECT_ID:?Defina TRAIN_PROJECT_ID}"` (pára despachos já).
+- `bb harness release-train set "${TRAIN_PROJECT_ID:?Defina TRAIN_PROJECT_ID}" --mode propose` (volta a só propor) ou `--mode off`.
+- `bb harness release-train set "${TRAIN_PROJECT_ID:?Defina TRAIN_PROJECT_ID}" --pr-source-enabled false` (pára a ingestão de PRs).
+- Repor `skipVerifyIfUpToDate: false` via RPC; `bb harness release-train reset "${TRAIN_PROJECT_ID:?Defina TRAIN_PROJECT_ID}"` repõe os valores por omissão.
 - Uma fusão feita é um commit normal na `main`: reverte-se com `git revert`, sem migração de dados.
 
 ## 4. Alternativas refutadas
