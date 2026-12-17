@@ -34,6 +34,17 @@ export interface RoutingRpcHandlers {
 }
 
 export function createRoutingRpcHandlers(service: DeliveryRoutingService): RoutingRpcHandlers {
+  let mutationTail: Promise<unknown> = Promise.resolve();
+
+  function runSerializedMutation<T>(fn: () => Promise<T>): Promise<T> {
+    const next = mutationTail.then(fn, fn);
+    mutationTail = next.then(
+      () => undefined,
+      () => undefined,
+    );
+    return next;
+  }
+
   return {
     async routing_config_get(_input: null): Promise<DeliveryRoutingStoreV1> {
       return service.getStore();
@@ -41,7 +52,7 @@ export function createRoutingRpcHandlers(service: DeliveryRoutingService): Routi
 
     async routing_config_upsert(input: RoutingConfigUpsertInput): Promise<DeliveryRoutingStoreV1> {
       const parsed = RoutingConfigUpsertInputSchema.parse(input);
-      return service.upsertProject(parsed);
+      return runSerializedMutation(() => service.upsertProject(parsed));
     },
   };
 }

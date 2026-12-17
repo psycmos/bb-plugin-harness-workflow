@@ -875,7 +875,7 @@ export const pt: Messages = {
       crew: "Crew",
       memberAddress: "Endereço do membro",
       program: "Programa",
-      args: "Argumentos (um por linha)",
+      args: "Argumentos (um por linha, ou array JSON)",
       rollbackProgram: "Programa de rollback (opcional)",
       graphId: "ID do grafo",
     },

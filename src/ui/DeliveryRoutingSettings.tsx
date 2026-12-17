@@ -7,6 +7,7 @@ import {
   createEmptyProjectDeliveryRouting,
   type CrewMemberTarget,
   type DeployProdTarget,
+  type EphemeralIntegratorTarget,
   type MergeMainTarget,
   type ProjectDeliveryRouting,
   type SealLocalTarget,
@@ -32,6 +33,7 @@ interface DeployProdDraft {
   memberAddress: string;
   program: string;
   argsText: string;
+  argsDirty: boolean;
   rollbackProgram: string;
   graphId: string;
 }
@@ -54,6 +56,35 @@ function toCrewDraft(target: { kind: string; crew?: string; memberAddress?: stri
   return { crew: "", memberAddress: "" };
 }
 
+function formatArgs(args: readonly string[]): string {
+  if (args.length === 0) return "";
+  const canUsePlainLines =
+    !args[0]!.trimStart().startsWith("[") &&
+    args.every((arg) => arg.length > 0 && arg === arg.trim());
+  return canUsePlainLines ? args.join("\n") : JSON.stringify(args);
+}
+
+type ParseArgsResult = { ok: true; args: string[] } | { ok: false; error: string };
+
+function parseArgsText(raw: string): ParseArgsResult {
+  if (raw === "") {
+    return { ok: true, args: [] };
+  }
+  if (raw.trimStart().startsWith("[")) {
+    try {
+      const parsed: unknown = JSON.parse(raw);
+      if (Array.isArray(parsed) && parsed.every((item): item is string => typeof item === "string")) {
+        return { ok: true, args: parsed };
+      }
+      return { ok: false, error: "deployProd.args: JSON array must contain only strings" };
+    } catch (error) {
+      const message = error instanceof Error ? error.message : String(error);
+      return { ok: false, error: `deployProd.args: invalid JSON array (${message})` };
+    }
+  }
+  return { ok: true, args: raw.split(/\r?\n/) };
+}
+
 function toFormState(routing: ProjectDeliveryRouting | null): RoutingFormState {
   const base = routing ?? createEmptyProjectDeliveryRouting();
   const dp = base.deployProd;
@@ -68,7 +99,8 @@ function toFormState(routing: ProjectDeliveryRouting | null): RoutingFormState {
       crew: dp?.kind === "crew-member" ? dp.crew : "",
       memberAddress: dp?.kind === "crew-member" ? dp.memberAddress : "",
       program: dp?.kind === "package-install" || dp?.kind === "external-command" ? dp.program : "",
-      argsText: dp?.kind === "package-install" || dp?.kind === "external-command" ? dp.args.join("\n") : "",
+      argsText: dp?.kind === "package-install" || dp?.kind === "external-command" ? formatArgs(dp.args) : "",
+      argsDirty: false,
       rollbackProgram: dp?.kind === "package-install" ? (dp.preconditions.rollbackProgram ?? "") : "",
       graphId: dp?.kind === "graph-studio-flow" ? dp.graphId : "",
     },
@@ -77,43 +109,59 @@ function toFormState(routing: ProjectDeliveryRouting | null): RoutingFormState {
   };
 }
 
-function splitArgs(raw: string): string[] {
-  return raw
-    .split(/\r?\n/)
-    .map((line) => line.trim())
-    .filter((line) => line.length > 0);
+function buildCrewTarget(
+  draft: CrewDraft,
+  existingTarget: { kind: string; projectId?: string | null } | null | undefined,
+): CrewMemberTarget {
+  const target: CrewMemberTarget = {
+    kind: "crew-member",
+    crew: draft.crew.trim(),
+    memberAddress: draft.memberAddress.trim(),
+  };
+  if (existingTarget?.kind === "crew-member" && existingTarget.projectId !== undefined) {
+    target.projectId = existingTarget.projectId;
+  }
+  return target;
 }
+
+function buildEphemeralTarget(
+  existingTarget: { kind: string; modelOverride?: string | null } | null | undefined,
+): EphemeralIntegratorTarget {
+  const target: EphemeralIntegratorTarget = {
+    kind: "ephemeral-integrator-thread",
+  };
+  if (existingTarget?.kind === "ephemeral-integrator-thread" && existingTarget.modelOverride !== undefined) {
+    target.modelOverride = existingTarget.modelOverride;
+  }
+  return target;
+}
+
+type BuildCandidateResult =
+  | { ok: true; candidate: ProjectDeliveryRouting }
+  | { ok: false; error: string };
 
 function buildCandidateRouting(
   state: RoutingFormState,
   existing: ProjectDeliveryRouting | null,
-): ProjectDeliveryRouting {
+): BuildCandidateResult {
   const base = existing ?? createEmptyProjectDeliveryRouting();
 
   let sealLocal: SealLocalTarget | null = null;
   if (state.sealLocalKind === "deterministic-seal") {
     sealLocal = { kind: "deterministic-seal" };
   } else if (state.sealLocalKind === "crew-member") {
-    sealLocal = {
-      kind: "crew-member",
-      crew: state.sealLocalCrew.crew.trim(),
-      memberAddress: state.sealLocalCrew.memberAddress.trim(),
-    };
+    sealLocal = buildCrewTarget(state.sealLocalCrew, base.sealLocal);
   } else if (state.sealLocalKind === "ephemeral-integrator-thread") {
-    sealLocal = { kind: "ephemeral-integrator-thread" };
+    sealLocal = buildEphemeralTarget(base.sealLocal);
   }
 
   let mergeMain: MergeMainTarget | null = null;
   if (state.mergeMainKind === "release-train") {
     mergeMain = { kind: "release-train" };
   } else if (state.mergeMainKind === "crew-member") {
-    mergeMain = {
-      kind: "crew-member",
-      crew: state.mergeMainCrew.crew.trim(),
-      memberAddress: state.mergeMainCrew.memberAddress.trim(),
-    };
+    mergeMain = buildCrewTarget(state.mergeMainCrew, base.mergeMain);
   } else if (state.mergeMainKind === "ephemeral-integrator-thread") {
-    mergeMain = { kind: "ephemeral-integrator-thread" };
+    mergeMain = buildEphemeralTarget(base.mergeMain);
   }
 
   let deployProd: DeployProdTarget | null = null;
@@ -121,12 +169,16 @@ function buildCandidateRouting(
   if (dp.kind === "disabled") {
     deployProd = { kind: "disabled" };
   } else if (dp.kind === "crew-member") {
-    deployProd = {
-      kind: "crew-member",
-      crew: dp.crew.trim(),
-      memberAddress: dp.memberAddress.trim(),
-    };
+    deployProd = buildCrewTarget({ crew: dp.crew, memberAddress: dp.memberAddress }, base.deployProd);
   } else if (dp.kind === "package-install") {
+    let args: string[];
+    if (!dp.argsDirty && base.deployProd?.kind === "package-install") {
+      args = [...base.deployProd.args];
+    } else {
+      const parsedArgs = parseArgsText(dp.argsText);
+      if (!parsedArgs.ok) return parsedArgs;
+      args = parsedArgs.args;
+    }
     const existingPre =
       base.deployProd?.kind === "package-install"
         ? base.deployProd.preconditions
@@ -139,7 +191,7 @@ function buildCandidateRouting(
     deployProd = {
       kind: "package-install",
       program: dp.program.trim(),
-      args: splitArgs(dp.argsText),
+      args,
       timeoutMs: existingTimeout,
       preconditions: {
         ...existingPre,
@@ -148,40 +200,51 @@ function buildCandidateRouting(
       },
     };
   } else if (dp.kind === "external-command") {
+    let args: string[];
+    if (!dp.argsDirty && base.deployProd?.kind === "external-command") {
+      args = [...base.deployProd.args];
+    } else {
+      const parsedArgs = parseArgsText(dp.argsText);
+      if (!parsedArgs.ok) return parsedArgs;
+      args = parsedArgs.args;
+    }
     const existingTimeout =
       base.deployProd?.kind === "external-command" ? base.deployProd.timeoutMs : 900_000;
     deployProd = {
       kind: "external-command",
       program: dp.program.trim(),
-      args: splitArgs(dp.argsText),
+      args,
       timeoutMs: existingTimeout,
     };
   } else if (dp.kind === "graph-studio-flow") {
-    deployProd = {
+    const graphTarget: Extract<DeployProdTarget, { kind: "graph-studio-flow" }> = {
       kind: "graph-studio-flow",
       graphId: dp.graphId.trim(),
     };
+    if (base.deployProd?.kind === "graph-studio-flow" && base.deployProd.projectId !== undefined) {
+      graphTarget.projectId = base.deployProd.projectId;
+    }
+    deployProd = graphTarget;
   }
 
   let legacyIntegrator: CrewMemberTarget | null = null;
   if (state.legacyKind === "crew-member") {
-    legacyIntegrator = {
-      kind: "crew-member",
-      crew: state.legacyCrew.crew.trim(),
-      memberAddress: state.legacyCrew.memberAddress.trim(),
-    };
+    legacyIntegrator = buildCrewTarget(state.legacyCrew, base.legacyIntegrator);
   }
 
   return {
-    domain: state.domain.trim() || null,
-    preferredNode: base.preferredNode,
-    capabilities: [...base.capabilities],
-    holdUntil: base.holdUntil ? { allOf: [...base.holdUntil.allOf] } : null,
-    sealLocal,
-    sealLocalSmokeFallback: base.sealLocalSmokeFallback ? { ...base.sealLocalSmokeFallback } : null,
-    mergeMain,
-    deployProd,
-    legacyIntegrator,
+    ok: true,
+    candidate: {
+      domain: state.domain.trim() || null,
+      preferredNode: base.preferredNode,
+      capabilities: [...base.capabilities],
+      holdUntil: base.holdUntil ? { allOf: [...base.holdUntil.allOf] } : null,
+      sealLocal,
+      sealLocalSmokeFallback: base.sealLocalSmokeFallback ? { ...base.sealLocalSmokeFallback } : null,
+      mergeMain,
+      deployProd,
+      legacyIntegrator,
+    },
   };
 }
 
@@ -221,8 +284,12 @@ export function DeliveryRoutingSettings({
     setValidationError(null);
     setSavedNotice(false);
 
-    const candidate = buildCandidateRouting(form, routing);
-    const parsed = ProjectDeliveryRoutingSchema.safeParse(candidate);
+    const built = buildCandidateRouting(form, routing);
+    if (!built.ok) {
+      setValidationError(`${labels.status.validationError} ${built.error}`);
+      return;
+    }
+    const parsed = ProjectDeliveryRoutingSchema.safeParse(built.candidate);
     if (!parsed.success) {
       const details = parsed.error.issues
         .map((issue) => `${issue.path.join(".") || "routing"}: ${issue.message}`)
@@ -484,7 +551,7 @@ export function DeliveryRoutingSettings({
                   const value = event.currentTarget.value;
                   setForm((prev) => ({
                     ...prev,
-                    deployProd: { ...prev.deployProd, argsText: value },
+                    deployProd: { ...prev.deployProd, argsText: value, argsDirty: true },
                   }));
                 }}
               />

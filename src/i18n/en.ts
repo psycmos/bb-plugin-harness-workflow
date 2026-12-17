@@ -875,7 +875,7 @@ export const en = {
       crew: "Crew",
       memberAddress: "Member address",
       program: "Program",
-      args: "Arguments (one per line)",
+      args: "Arguments (one per line, or JSON array)",
       rollbackProgram: "Rollback program (optional)",
       graphId: "Graph ID",
     },
