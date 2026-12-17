@@ -45,8 +45,12 @@ import {
 import {
   createHarnessStore, HARNESS_CHANGED_CHANNEL, KV_VALUE_LIMIT, NativeHarvestReceiptSchema, NativeHarvestStatusSchema,
   overrideRoleSchema, roleOverridesSchema,
-  type DispatchIdempotencyRecord, type HarnessTeam, type NativeHarvestReceipt, type PendingTaskVisit,
+  type DispatchIdempotencyRecord, type HarnessTeam, type KvLike, type NativeHarvestReceipt, type PendingTaskVisit,
 } from "./src/server/storage";
+import { createNodesStore, type NodesStore } from "./src/server/nodes-store";
+import { createNodesConnector, type NodeRealtimeEvent, type NodesConnector } from "./src/server/nodes-conector";
+import { createNodesRpcHandlers, nodesRpcContract } from "./src/server/nodes-rpc";
+import { createDeliveryRoutingService, type DeliveryRoutingService } from "./src/delivery-routing";
 
 import {
   buildHandoverBriefing, ContextOperationKindSchema, evaluateContextBudget, summarizeWatchdog,
@@ -654,6 +658,9 @@ const capacityDecideResultSchema = z.object({
   expiresAtMs: z.number().nullable(),
 });
 
+export const CAPACITY_SAMPLE_INTERVAL_MS = 5_000;
+export const HARNESS_CAPACITY_CHANNEL = "harness-capacity";
+
 export const rpcContract = defineRpcContract({
   get_overview: {
     input: z.null(),
@@ -1154,6 +1161,7 @@ export const rpcContract = defineRpcContract({
     input: CapacityDecideInputSchema,
     output: capacityDecideResultSchema,
   },
+  ...nodesRpcContract,
 });
 
 type RpcInput<K extends keyof typeof rpcContract> = z.input<(typeof rpcContract)[K]["input"]>;
@@ -3011,6 +3019,29 @@ export interface HarnessCapacityDeps {
   eligibleLabel?: string;
   onSecurityRejection?: (reason: string, detail: Record<string, unknown>) => void;
   onError?: (error: unknown, phase: string) => void;
+  sampleIntervalMs?: number;
+}
+
+export interface HarnessNodesDeps {
+  store?: NodesStore;
+  connector?: NodesConnector;
+  kv?: KvLike;
+  fetchImpl?: typeof fetch;
+  reconnectBaseMs?: number;
+  reconnectMaxMs?: number;
+  publish?: (channel: string, payload: NodeRealtimeEvent) => void;
+}
+
+function createEphemeralKv(): KvLike {
+  const data = new Map<string, unknown>();
+  return {
+    async get<T>(key: string) {
+      return data.get(key) as T | undefined;
+    },
+    async set(key: string, value: unknown) {
+      data.set(key, value);
+    },
+  };
 }
 
 function resolveSafeCapacityHostId(raw?: string | null): string {
@@ -3117,6 +3148,10 @@ export function createHarnessService({
   skillCatalogAuthorizedRoots,
   skillCatalogHomeDir,
   capacityDeps,
+  kv,
+  publishRealtime,
+  nodesDeps,
+  deliveryRouting,
 }: {
   store: ReturnType<typeof createHarnessStore>;
   probe?: BbRuntimeProbe;
@@ -3158,6 +3193,14 @@ export function createHarnessService({
   skillCatalogHomeDir?: string;
   /** Optional host capacity service & runtime dependencies. */
   capacityDeps?: HarnessCapacityDeps;
+  /** Optional raw KV handle shared with nodes store and delivery routing store. */
+  kv?: KvLike;
+  /** Optional realtime publisher for capacity and node snapshots. */
+  publishRealtime?: (channel: string, payload: unknown) => void;
+  /** Optional bb-deploy nodes store and SSE connector dependencies. */
+  nodesDeps?: HarnessNodesDeps;
+  /** Optional declarative delivery routing service (BBP-163). */
+  deliveryRouting?: DeliveryRoutingService;
 }) {
   const releaseTrainStorageDir = storageDir?.trim() || join(tmpdir(), "bb-harness-release-train", randomUUID());
   const releaseTrainRepos = new Map<string, { repo: string; projectName?: string }>();
@@ -3186,6 +3229,15 @@ export function createHarnessService({
     };
     for (const root of capacityDeps?.authorizedRoots ?? []) {
       addRoot(root);
+    }
+    try {
+      const legacy = await store.getStoredLegacyExecutionPolicy().catch(() => null);
+      const { record } = await store.getCapacityConfig(capacityHostId, legacy);
+      for (const declaredRoot of record.policy.declaredRoots ?? []) {
+        addRoot(declaredRoot);
+      }
+    } catch {
+      // Best-effort declaredRoots lookup
     }
     for (const info of releaseTrainRepos.values()) {
       addRoot(info.repo);
@@ -3265,6 +3317,29 @@ export function createHarnessService({
     now,
     readSample: readCapacitySampleForHost,
   });
+
+  const sharedKv = kv ?? nodesDeps?.kv ?? createEphemeralKv();
+  const nodesStore = nodesDeps?.store ?? createNodesStore(
+    sharedKv,
+    (topic) => {
+      publishRealtime?.(HARNESS_CHANGED_CHANNEL, { topic });
+    },
+    now,
+  );
+  const nodesConnector = nodesDeps?.connector ?? createNodesConnector({
+    publish: nodesDeps?.publish ?? ((channel, payload) => {
+      publishRealtime?.(channel, payload);
+    }),
+    fetchImpl: nodesDeps?.fetchImpl,
+    now,
+    reconnectBaseMs: nodesDeps?.reconnectBaseMs,
+    reconnectMaxMs: nodesDeps?.reconnectMaxMs,
+  });
+  const nodesRpcHandlers = createNodesRpcHandlers({
+    store: nodesStore,
+    connector: nodesConnector,
+  });
+  const deliveryRoutingService = deliveryRouting ?? createDeliveryRoutingService(sharedKv);
 
   const capacityTimerScheduler: IntakeTimerScheduler =
     capacityDeps?.timerScheduler ?? createServerOneShotTimerScheduler();
@@ -7350,7 +7425,62 @@ export function createHarnessService({
     async capacity_decide(input: RpcInput<"capacity_decide">) {
       return capacityService.capacity_decide(input);
     },
+    ...nodesRpcHandlers,
   };
+
+  const capacitySampleIntervalMs = Math.max(
+    100,
+    Math.trunc(capacityDeps?.sampleIntervalMs ?? CAPACITY_SAMPLE_INTERVAL_MS),
+  );
+  let capacitySamplerTimer: ReturnType<typeof setInterval> | null = null;
+  let capacitySampleInFlight = false;
+  let capacitySamplerStopped = false;
+
+  async function sampleCapacityOnce(): Promise<CapacityStatusResponse | null> {
+    if (capacitySampleInFlight) return null;
+    capacitySampleInFlight = true;
+    try {
+      const status = await handlers.capacity_status({ hostId: capacityHostId });
+      if (!capacitySamplerStopped) {
+        publishRealtime?.(HARNESS_CAPACITY_CHANNEL, status);
+      }
+      return status;
+    } catch (error) {
+      capacityDeps?.onError?.(error, "capacity-sampler");
+      return null;
+    } finally {
+      capacitySampleInFlight = false;
+    }
+  }
+
+  function startCapacitySampler(): void {
+    if (capacitySamplerTimer !== null) return;
+    capacitySamplerStopped = false;
+    const timer = setInterval(() => {
+      if (capacitySamplerStopped) return;
+      void sampleCapacityOnce();
+    }, capacitySampleIntervalMs);
+    timer.unref?.();
+    capacitySamplerTimer = timer;
+  }
+
+  function stopCapacitySampler(): void {
+    capacitySamplerStopped = true;
+    if (capacitySamplerTimer !== null) {
+      clearInterval(capacitySamplerTimer);
+      capacitySamplerTimer = null;
+    }
+  }
+
+  async function startNodesConnector() {
+    const config = await nodesStore.getConfig();
+    nodesConnector.syncNodes(config.nodes);
+    return config;
+  }
+
+  function stopNodesConnector(): void {
+    nodesConnector.stop();
+  }
 
   async function diagnostics() {
     await ensureStartupPurge();
@@ -7390,6 +7520,12 @@ export function createHarnessService({
     wakeCapacityRuntime: (reason?: IntakeWakeReason, options?: { readonly immediate?: boolean }) =>
       capacityRuntime.wake(reason, options),
     capacityHostId,
+    deliveryRouting: deliveryRoutingService,
+    startNodesConnector,
+    stopNodesConnector,
+    sampleCapacityOnce,
+    startCapacitySampler,
+    stopCapacitySampler,
   };
 }
 
@@ -7591,9 +7727,16 @@ export default async function plugin(bb: BbPluginApi) {
     evaluateReleaseTrainByRepoKey,
     startCapacityRuntime, disposeCapacityRuntime, wakeCapacityRuntime: _wakeCapacityRuntime,
     capacityHostId: _capacityHostId,
+    deliveryRouting,
+    startNodesConnector, stopNodesConnector,
+    sampleCapacityOnce: _sampleCapacityOnce, startCapacitySampler, stopCapacitySampler,
     ...handlers
   } = createHarnessService({
     store, pluginDir, probe: createBbRuntimeProbe(bb), defaultLocale: localeSchema.safeParse(defaultLocale).data,
+    kv: bb.storage.kv,
+    publishRealtime: (channel, payload) => {
+      if (active) bb.realtime.publish(channel, payload);
+    },
     readThreadContext: readBbThreadContext, archiveThread: archiveBbThread,
     isThreadAlive: readBbThreadAlive,
     monitorThreadAlive: process.env.VITEST ? undefined : readBbThreadAlive,
@@ -7614,7 +7757,7 @@ export default async function plugin(bb: BbPluginApi) {
   await purgeMappedRoleOverrides();
   bb.rpc.register(rpcContract, handlers);
   const service = {
-    ...handlers, checkGuard, diagnostics, purgeMappedRoleOverrides,
+    ...handlers, checkGuard, diagnostics, purgeMappedRoleOverrides, deliveryRouting,
     // The CLI prints the integrations, so it waits for the memoised probe; the RPC answers from the store at once.
     async get_overview(input: null) {
       await handlers.get_overview_runtime(null).catch(() => undefined);
@@ -7740,13 +7883,17 @@ export default async function plugin(bb: BbPluginApi) {
     rendersHelp: true,
     run: (argv, context) => runHarnessCli(argv, { service, ...context, pluginDir }),
   });
+  await startNodesConnector().catch(() => undefined);
   if (!process.env.VITEST) {
     startPrSourceScanner();
+    startCapacitySampler();
     void startCapacityRuntime({ wakeImmediately: false }).catch(() => undefined);
   }
   bb.onDispose(async () => {
     active = false;
     stopPrSourceScanner();
+    stopCapacitySampler();
+    stopNodesConnector();
     releaseTrainTimerScheduler?.dispose();
     await disposeCapacityRuntime();
     try { await unsubscribe(); } catch { /* Optional host subscription. */ }

@@ -6,6 +6,8 @@ export type {
   IntegrationStrategy,
   LocalTruthGuard,
   LotRiskClass,
+  PackageInstallDeployStage,
+  PackageInstallPreconditions,
   PathClassifiers,
   PostReleaseLocalSync,
   PrAuthorAssociation,

@@ -874,7 +874,7 @@ it("returns an empty Crew mirror when the SDK is unbound, listing fails or Crew 
   }
 });
 
-it("registers 61 RPCs and one CLI with the SDK, honors defaults and broadcasts mutations", async () => {
+it("registers 64 RPCs and one CLI with the SDK, honors defaults and broadcasts mutations", async () => {
   const { bb, harness } = createFakePluginHost({ settings: { defaultLocale: "pt", defaultGuardMode: "enforce" } });
   const registerCli = vi.spyOn(bb.cli, "register");
   const onDispose = vi.spyOn(bb, "onDispose");
@@ -889,7 +889,12 @@ it("registers 61 RPCs and one CLI with the SDK, honors defaults and broadcasts m
       ]),
     }));
     expect(harness.registrations.rpcMethods).toEqual(Object.keys(rpcContract));
-    expect(harness.registrations.rpcMethods).toHaveLength(61);
+    expect(harness.registrations.rpcMethods).toHaveLength(64);
+    expect(harness.registrations.rpcMethods).toEqual(expect.arrayContaining([
+      "nodes_status",
+      "nodes_config_get",
+      "nodes_config_upsert",
+    ]));
     expect(harness.registrations.settingsDescriptors).toEqual({
       defaultLocale: { type: "string", label: "Default language (en or pt)", default: "en" },
     });

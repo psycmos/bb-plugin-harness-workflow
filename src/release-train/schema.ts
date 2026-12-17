@@ -178,6 +178,56 @@ const SafeIdentifierSchema = nonBlank
   .max(64)
   .regex(/^[a-z0-9][a-z0-9._-]*$/i, "Identifier must start with an alphanumeric character and use only [a-z0-9._-]");
 
+const SafeRelativeHttpPathSchema = nonBlank
+  .max(256)
+  .refine(
+    (path) => path.startsWith("/") && !path.startsWith("//") && !/[?#\\\s\x00-\x1f]/.test(path) && !PATH_TRAVERSAL_RE.test(path),
+    { message: "Path must be a clean relative HTTP path starting with /" },
+  );
+
+export const DEFAULT_PACKAGE_INSTALL_READBACK_PATHS = ["/saude", "/metrics", "/ao-vivo"] as const;
+
+export const PackageInstallPreconditionsSchema = z.strictObject({
+  requireChecksumFile: z.boolean().default(true),
+  requireDefesa: z.boolean().default(true),
+  requireZeroActiveJobs: z.boolean().default(true),
+  requireBackup: z.boolean().default(true),
+  readbackPaths: z
+    .array(SafeRelativeHttpPathSchema)
+    .min(1)
+    .max(16)
+    .default(() => [...DEFAULT_PACKAGE_INSTALL_READBACK_PATHS]),
+  rollbackProgram: SafeProgramSchema.nullable().default(null),
+});
+
+export const PackageInstallDeployStageSchema = z
+  .strictObject({
+    kind: z.literal("package-install"),
+    program: SafeProgramSchema,
+    args: z.array(SafeArgSchema).default([]),
+    timeoutMs: z.int().min(1_000).max(3_600_000).default(900_000),
+    preconditions: PackageInstallPreconditionsSchema.default(() => ({
+      requireChecksumFile: true,
+      requireDefesa: true,
+      requireZeroActiveJobs: true,
+      requireBackup: true,
+      readbackPaths: [...DEFAULT_PACKAGE_INSTALL_READBACK_PATHS],
+      rollbackProgram: null,
+    })),
+  })
+  .superRefine((stage, ctx) => {
+    const reason = findUnsafeCommandReason(stage.program, stage.args);
+    if (reason) {
+      ctx.addIssue({ code: "custom", path: ["program"], message: reason });
+    }
+    if (stage.preconditions.rollbackProgram) {
+      const rollbackReason = findUnsafeCommandReason(stage.preconditions.rollbackProgram, []);
+      if (rollbackReason) {
+        ctx.addIssue({ code: "custom", path: ["preconditions", "rollbackProgram"], message: rollbackReason });
+      }
+    }
+  });
+
 const SafeBranchNameSchema = nonBlank
   .max(128)
   .regex(/^[a-zA-Z0-9._/-]+$/, "Branch name contains unsupported characters")
@@ -434,6 +484,7 @@ export const ReleaseTrainPrSourceSchema = z.strictObject({
 export const ReleaseTrainRepoConfigSchema = z.strictObject({
   mode: ReleaseTrainModeSchema.default("off"),
   paused: z.boolean().default(false),
+  domain: SafeIdentifierSchema.nullable().default(null),
   targetBranch: SafeBranchNameSchema.default("main"),
   remote: SafeRemoteNameSchema.default("origin"),
   deliveryExecutor: DeliveryExecutorSchema.default(() => ({ kind: "deterministic-git" as const })),
@@ -480,6 +531,7 @@ export const ReleaseTrainRepoConfigSchema = z.strictObject({
   blackoutWindows: z.array(BlackoutWindowSchema).default(() => []),
   verifyCommand: CommandSpecSchema.nullable().default(null),
   publishCommand: CommandSpecSchema.nullable().default(null),
+  deployProd: PackageInstallDeployStageSchema.nullable().default(null),
   smokeConfig: SmokeConfigSchema.nullable().default(null),
   prSource: ReleaseTrainPrSourceSchema.default(() => ({
     ...DEFAULT_PR_SOURCE_CONFIG,
@@ -496,6 +548,7 @@ export const ReleaseTrainStoreSchema = z.strictObject({
 export const ReleaseTrainRepoFileConfigSchema = z.strictObject({
   mode: ReleaseTrainModeSchema.optional(),
   paused: z.boolean().optional(),
+  domain: SafeIdentifierSchema.nullable().optional(),
   targetBranch: SafeBranchNameSchema.optional(),
   remote: SafeRemoteNameSchema.optional(),
   window: WindowPolicyFieldsSchema.partial().optional(),
@@ -504,6 +557,7 @@ export const ReleaseTrainRepoFileConfigSchema = z.strictObject({
   blackoutWindows: z.array(BlackoutWindowSchema).optional(),
   verifyCommand: CommandSpecSchema.nullable().optional(),
   publishCommand: CommandSpecSchema.nullable().optional(),
+  deployProd: PackageInstallDeployStageSchema.nullable().optional(),
   smokeConfig: SmokeConfigSchema.nullable().optional(),
   prSource: ReleaseTrainPrSourceRepoFileSchema.optional(),
 });
@@ -518,6 +572,8 @@ export const ReleaseTrainPresetIdSchema = z.enum([
 export type ReleaseTrainMode = z.infer<typeof ReleaseTrainModeSchema>;
 export type LotRiskClass = z.infer<typeof LotRiskClassSchema>;
 export type CommandSpec = z.infer<typeof CommandSpecSchema>;
+export type PackageInstallPreconditions = z.infer<typeof PackageInstallPreconditionsSchema>;
+export type PackageInstallDeployStage = z.infer<typeof PackageInstallDeployStageSchema>;
 export type SmokeConfig = z.infer<typeof SmokeConfigSchema>;
 export type DeliveryExecutor = z.infer<typeof DeliveryExecutorSchema>;
 export type IntegrationStrategy = z.infer<typeof IntegrationStrategySchema>;
@@ -904,10 +960,23 @@ export function resolveEffectiveRepoConfig(
     }
   }
 
+  // Domain: owner pinning wins; repo may supply domain only when owner has not pinned one.
+  let effectiveDomain = owner.domain;
+  if (repo.domain !== undefined && repo.domain !== null) {
+    if (owner.domain !== null && repo.domain !== owner.domain) {
+      refusedOverrides.push(
+        `domain: repo attempted "${repo.domain}" overriding owner domain "${owner.domain}"`,
+      );
+    } else if (owner.domain === null) {
+      effectiveDomain = repo.domain;
+    }
+  }
+
   const config = ReleaseTrainRepoConfigSchema.parse({
     ...owner,
     mode: effectiveMode,
     paused: effectivePaused,
+    domain: effectiveDomain,
     targetBranch: owner.targetBranch,
     remote: owner.remote,
     window: effectiveWindow,
@@ -919,6 +988,7 @@ export function resolveEffectiveRepoConfig(
     blackoutWindows: mergeByIdOwnerWins(owner.blackoutWindows, repo.blackoutWindows),
     verifyCommand: owner.verifyCommand ?? repo.verifyCommand ?? null,
     publishCommand: owner.publishCommand ?? repo.publishCommand ?? null,
+    deployProd: owner.deployProd ?? repo.deployProd ?? null,
     smokeConfig: owner.smokeConfig ?? repo.smokeConfig ?? null,
     prSource: effectivePrSource,
   });

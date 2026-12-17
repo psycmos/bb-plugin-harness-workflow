@@ -26,3 +26,4 @@ export type ParametersAndContractsMessages = {
 
 export type SkillEditorsMessages = (typeof en)["skillEditors"];
 export type HostCapacityMessages = (typeof en)["hostCapacity"];
+export type CockpitMessages = (typeof en)["cockpit"];

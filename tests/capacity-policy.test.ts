@@ -3,6 +3,7 @@ import { readCapacitySample } from "../src/server/capacity-sensors";
 import {
   CAPACITY_GIB_BYTES,
   CAPACITY_PRESETS,
+  DEFAULT_DISK_FLOOR_GIB,
   CapacityPolicyV1Schema,
   DEFAULT_CAPACITY_POLICY,
   applyCapacityPolicyPatch,
@@ -12,6 +13,7 @@ import {
   createDefaultCapacityPolicy,
   decideCapacity,
   migrateLegacyExecutionPolicy,
+  resolveDeclaredDiskRoots,
   type CapacityPolicyV1,
   type CapacitySample,
 } from "../src/engine/capacity-policy";
@@ -34,8 +36,9 @@ function healthySample(overrides: Partial<CapacitySample> = {}): CapacitySample 
 }
 
 describe("CapacityPolicyV1Schema and presets", () => {
-  it("provides the exact default balanced policy with switches OFF", () => {
+  it("provides the exact default balanced policy with 40 GiB disk floor, empty declaredRoots, and switches OFF", () => {
     const policy = createDefaultCapacityPolicy();
+    expect(DEFAULT_DISK_FLOOR_GIB).toBe(40);
     expect(CapacityPolicyV1Schema.parse(policy)).toEqual(DEFAULT_CAPACITY_POLICY);
     expect(policy).toEqual({
       version: 1,
@@ -43,7 +46,7 @@ describe("CapacityPolicyV1Schema and presets", () => {
       profile: "balanced",
       targetPct: 75,
       ramFloor: { pct: 25, gib: 0 },
-      diskFloor: { pct: 25, gib: 0 },
+      diskFloor: { pct: 25, gib: 40 },
       pidMaxPct: 75,
       maxRuns: 6,
       maxWorkers: 16,
@@ -52,27 +55,28 @@ describe("CapacityPolicyV1Schema and presets", () => {
       pumpEnabled: false,
       autoPlanEnabled: false,
       mode: "ready",
+      declaredRoots: [],
     });
   });
 
-  it("defines eco/balanced/turbo presets as 50/75/90 with 100-target floors and gib=0", () => {
+  it("defines eco/balanced/turbo presets as 50/75/90 with 100-target floors and 40 GiB disk floor", () => {
     expect(CAPACITY_PRESETS.eco).toEqual({
       targetPct: 50,
       pidMaxPct: 50,
       ramFloor: { pct: 50, gib: 0 },
-      diskFloor: { pct: 50, gib: 0 },
+      diskFloor: { pct: 50, gib: 40 },
     });
     expect(CAPACITY_PRESETS.balanced).toEqual({
       targetPct: 75,
       pidMaxPct: 75,
       ramFloor: { pct: 25, gib: 0 },
-      diskFloor: { pct: 25, gib: 0 },
+      diskFloor: { pct: 25, gib: 40 },
     });
     expect(CAPACITY_PRESETS.turbo).toEqual({
       targetPct: 90,
       pidMaxPct: 90,
       ramFloor: { pct: 10, gib: 0 },
-      diskFloor: { pct: 10, gib: 0 },
+      diskFloor: { pct: 10, gib: 40 },
     });
   });
 
@@ -178,7 +182,7 @@ describe("CapacityPolicyV1Schema and presets", () => {
     expect(eco.targetPct).toBe(50);
     expect(eco.pidMaxPct).toBe(50);
     expect(eco.ramFloor).toEqual({ pct: 50, gib: 0 });
-    expect(eco.diskFloor).toEqual({ pct: 50, gib: 0 });
+    expect(eco.diskFloor).toEqual({ pct: 50, gib: 40 });
     expect(eco.maxRuns).toBe(8);
     expect(eco.maxWorkers).toBe(20);
     expect(eco.slotsPerReadyAccount).toBe(3);
@@ -187,11 +191,47 @@ describe("CapacityPolicyV1Schema and presets", () => {
     expect(eco.mode).toBe("paused");
     expect(eco.hysteresis).toEqual({ gapPct: 4, recoverSamples: 5 });
 
-    // Patching diskFloor.gib away from 0 switches profile back to custom
-    const customGib = applyCapacityPolicyPatch(eco, { diskFloor: { pct: 50, gib: 40 } });
+    // Patching diskFloor.gib away from preset default (40) switches profile back to custom
+    const customGib = applyCapacityPolicyPatch(eco, { diskFloor: { pct: 50, gib: 60 } });
     expect(customGib.revision).toBe(4);
     expect(customGib.profile).toBe("custom");
-    expect(customGib.diskFloor).toEqual({ pct: 50, gib: 40 });
+    expect(customGib.diskFloor).toEqual({ pct: 50, gib: 60 });
+  });
+
+  it("validates, normalizes, and preserves declaredRoots without altering preset profile", () => {
+    const base = createDefaultCapacityPolicy();
+
+    // Backwards compatibility: persisted policy without declaredRoots defaults to []
+    const { declaredRoots: _omit, ...legacyStored } = base;
+    expect(CapacityPolicyV1Schema.parse(legacyStored).declaredRoots).toEqual([]);
+
+    // Valid absolute roots normalize trailing slashes and deduplicate while preserving preset profile
+    const withRoots = applyCapacityPolicyPatch(base, {
+      declaredRoots: ["/srv/work/", "/srv/cache", "/srv/work"],
+    });
+    expect(withRoots.profile).toBe("balanced");
+    expect(withRoots.declaredRoots).toEqual(["/srv/work", "/srv/cache"]);
+
+    // Applying a preset preserves declaredRoots
+    const turbo = applyCapacityProfile(withRoots, "turbo");
+    expect(turbo.profile).toBe("turbo");
+    expect(turbo.diskFloor).toEqual({ pct: 10, gib: 40 });
+    expect(turbo.declaredRoots).toEqual(["/srv/work", "/srv/cache"]);
+
+    // Invalid roots rejected fail-closed (relative, traversal, empty, NUL, newline)
+    expect(CapacityPolicyV1Schema.safeParse({ ...base, declaredRoots: ["relative/path"] }).success).toBe(false);
+    expect(CapacityPolicyV1Schema.safeParse({ ...base, declaredRoots: ["/srv/../etc"] }).success).toBe(false);
+    expect(CapacityPolicyV1Schema.safeParse({ ...base, declaredRoots: [""] }).success).toBe(false);
+    expect(CapacityPolicyV1Schema.safeParse({ ...base, declaredRoots: ["/srv/bad\0root"] }).success).toBe(false);
+    expect(CapacityPolicyV1Schema.safeParse({ ...base, declaredRoots: ["/srv/bad\nroot"] }).success).toBe(false);
+
+    // Helper merges and deduplicates declaredRoots with extra roots and rejects invalid entries
+    expect(resolveDeclaredDiskRoots(withRoots, ["/srv/cache/", "/srv/repos/"])).toEqual([
+      "/srv/work",
+      "/srv/cache",
+      "/srv/repos",
+    ]);
+    expect(() => resolveDeclaredDiskRoots(withRoots, ["not-absolute"])).toThrow();
   });
 });
 
@@ -556,7 +596,7 @@ describe("decideCapacity — multiple volumes, state isolation, critical failure
         observedAtMs: 2_000,
         volumes: [
           { id: "vol-a", free: 24 * GIB, total: 100 * GIB },
-          { id: "vol-b", free: 40 * GIB, total: 100 * GIB },
+          { id: "vol-b", free: 50 * GIB, total: 100 * GIB },
         ],
       }),
       s1.state,
@@ -593,8 +633,8 @@ describe("decideCapacity — multiple volumes, state isolation, critical failure
         hostId: "host-a",
         observedAtMs: 3_000,
         volumes: [
-          { id: "vol-a", free: 26 * GIB, total: 100 * GIB }, // inside old deadband, but > 25% floor
-          { id: "vol-b", free: 26 * GIB, total: 100 * GIB },
+          { id: "vol-a", free: 41 * GIB, total: 100 * GIB }, // inside old deadband (40..43 GiB), but > 40 GiB floor
+          { id: "vol-b", free: 41 * GIB, total: 100 * GIB },
         ],
       }),
       s2.state,
@@ -849,5 +889,46 @@ describe("decideCapacity — multiple volumes, state isolation, critical failure
     expect(decision.reason).toBe("disk_unknown");
     expect(decision.allowNewEntries).toBe(false);
     expect(decision.allowAutomation).toBe(false);
+  });
+
+  it("fails closed as disk_unknown when a declaredRoot is missing from observedRoots (F12)", () => {
+    const policy = applyCapacityPolicyPatch(createDefaultCapacityPolicy(), {
+      declaredRoots: ["/srv/work", "/srv/repos"],
+    });
+
+    // Missing one declared root in observedRoots -> critical disk_unknown
+    const missingRoot = decideCapacity(
+      policy,
+      healthySample({
+        sampleId: "s-missing-root",
+        observedRoots: ["/srv/work"],
+      }),
+    );
+    expect(missingRoot.severity).toBe("critical");
+    expect(missingRoot.reason).toBe("disk_unknown");
+    expect(missingRoot.allowNewEntries).toBe(false);
+
+    // Empty observedRoots with declaredRoots configured -> critical disk_unknown
+    const emptyObserved = decideCapacity(
+      policy,
+      healthySample({
+        sampleId: "s-empty-roots",
+        observedRoots: [],
+      }),
+    );
+    expect(emptyObserved.severity).toBe("critical");
+    expect(emptyObserved.reason).toBe("disk_unknown");
+    expect(emptyObserved.allowNewEntries).toBe(false);
+
+    // All declared roots covered (even with trailing slash normalization) -> normal
+    const covered = decideCapacity(
+      policy,
+      healthySample({
+        sampleId: "s-all-roots",
+        observedRoots: ["/srv/work/", "/srv/repos"],
+      }),
+    );
+    expect(covered.severity).toBe("normal");
+    expect(covered.allowNewEntries).toBe(true);
   });
 });

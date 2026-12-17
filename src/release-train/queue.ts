@@ -31,6 +31,7 @@ import {
   type ReleaseTrainRepoFileConfig,
   type ReleaseTrainStore,
 } from "./schema";
+import type { DeliveryRoutingStoreV1 } from "../delivery-routing/schema";
 import {
   classifyLotRisk,
   evaluateWindowDecision,
@@ -63,6 +64,28 @@ export class ReleaseTrainLockLostError extends Error {
     this.lockPath = lockPath;
     this.owner = owner;
   }
+}
+
+export class ReleaseTrainDomainMismatchError extends Error {
+  readonly code = "DOMAIN_MISMATCH" as const;
+  readonly expectedDomain: string;
+  readonly actualDomain: string;
+
+  constructor(expectedDomain: string, actualDomain: string, context?: string) {
+    super(
+      context ??
+        `Release train domain mismatch: expected "${expectedDomain}", received "${actualDomain}"`,
+    );
+    this.name = "ReleaseTrainDomainMismatchError";
+    this.expectedDomain = expectedDomain;
+    this.actualDomain = actualDomain;
+  }
+}
+
+function normalizeQueueDomain(value?: string | null): string | null {
+  if (typeof value !== "string") return null;
+  const trimmed = value.trim();
+  return trimmed.length > 0 ? trimmed : null;
 }
 
 export interface AtomicFileLockHandle {
@@ -117,6 +140,7 @@ export interface QueuedLot extends TrainLotInput {
   files?: number;
   lines?: number;
   urgent?: boolean;
+  domain?: string | null;
   mergeTreeOk?: boolean | null;
   attestation: VerifyLotAttestationResult;
   source?: PrLotSourceMetadata;
@@ -153,6 +177,7 @@ export interface RepoQueueState {
   version: 1;
   projectId: string;
   projectName: string;
+  domain?: string | null;
   repo: string;
   targetBranch: string;
   paused: boolean;
@@ -209,6 +234,7 @@ export interface ReleaseTrainTimerScheduler {
 export interface ReleaseTrainEngineOptions {
   storageDir: string;
   getConfig: () => Promise<ReleaseTrainStore> | ReleaseTrainStore;
+  getDeliveryRouting?: () => Promise<DeliveryRoutingStoreV1> | DeliveryRoutingStoreV1;
   nowMs?: () => number;
   deps?: ExecutorDeps;
   attentionSink?: ReleaseTrainAttentionSink;
@@ -235,6 +261,7 @@ export interface IngestLotInput {
     files?: number;
     lines?: number;
     urgent?: boolean;
+    domain?: string | null;
     passedCount?: number;
     c1Count: number;
     securityActive: readonly string[];
@@ -264,6 +291,7 @@ export interface EvaluateRepoInput {
 export interface EvaluateRepoResult {
   action: "noop" | "wait" | "proposed" | "executed";
   reason: string;
+  domain?: string | null;
   decision?: WindowDecision;
   trainId?: string;
   dedupeKey?: string;
@@ -275,6 +303,7 @@ export interface EvaluateRepoResult {
 export interface FlushNowInput {
   projectId: string;
   repo?: string;
+  domain?: string;
   baseSha?: string;
   forceApproveProposal?: boolean;
   repoFileConfig?: unknown;
@@ -307,6 +336,7 @@ export interface ReleaseTrainStatusLot {
   headSha: string;
   risk: RiskClass;
   ageMinutes: number;
+  domain?: string | null;
   mergeTreeOk: boolean | null;
   source?: PrLotSourceMetadata;
 }
@@ -320,6 +350,7 @@ export interface ReleaseTrainStatusGuard {
 export interface ReleaseTrainStatusEntry {
   projectId: string;
   projectName: string;
+  domain?: string | null;
   repo: string;
   targetBranch: string;
   mode: ReleaseTrainMode;
@@ -730,6 +761,7 @@ function toWindowLots(lots: readonly QueuedLot[]): WindowLot[] {
     files: lot.files,
     lines: lot.lines,
     urgent: lot.urgent,
+    domain: normalizeQueueDomain(lot.domain),
   }));
 }
 
@@ -833,7 +865,26 @@ export function createReleaseTrainEngine(options: ReleaseTrainEngineOptions) {
     const ownerCfg = store.projects[projectId] ?? createDefaultRepoConfig();
     const effectiveRepoFile =
       repoFileConfig !== undefined ? repoFileConfig : (repo ? loadRepoReleaseTrainFile(repo) : null);
-    return resolveEffectiveRepoConfig(ownerCfg, effectiveRepoFile);
+    const resolved = resolveEffectiveRepoConfig(ownerCfg, effectiveRepoFile);
+    if (options.getDeliveryRouting) {
+      const routingStore = await options.getDeliveryRouting();
+      const routedDomain = normalizeQueueDomain(routingStore.projects[projectId]?.domain);
+      const configDomain = normalizeQueueDomain(resolved.config.domain);
+      if (configDomain !== null && routedDomain !== null && configDomain !== routedDomain) {
+        throw new ReleaseTrainDomainMismatchError(
+          routedDomain,
+          configDomain,
+          `Project "${projectId}" delivery routing domain "${routedDomain}" conflicts with release-train config domain "${configDomain}"`,
+        );
+      }
+      if (configDomain === null && routedDomain !== null) {
+        return {
+          config: { ...resolved.config, domain: routedDomain },
+          refusedOverrides: resolved.refusedOverrides,
+        };
+      }
+    }
+    return resolved;
   }
 
   function resolveRepoEntry(projectId: string, repo?: string, targetBranch?: string): {
@@ -998,6 +1049,16 @@ export function createReleaseTrainEngine(options: ReleaseTrainEngineOptions) {
 
   async function ingestLot(input: IngestLotInput): Promise<IngestLotResult> {
     const { config } = await resolveProjectConfig(input.projectId);
+    const repoDomain = normalizeQueueDomain(config.domain);
+    const incomingDomain = normalizeQueueDomain(input.lot.domain);
+    if (repoDomain !== null && incomingDomain !== null && incomingDomain !== repoDomain) {
+      throw new ReleaseTrainDomainMismatchError(
+        repoDomain,
+        incomingDomain,
+        `Cannot ingest lot "${input.lot.id}" with domain "${incomingDomain}" into project "${input.projectId}" pinned to domain "${repoDomain}"`,
+      );
+    }
+    const effectiveLotDomain = incomingDomain ?? repoDomain;
     const targetBranch = input.targetBranch ?? config.targetBranch;
     const projectName = input.projectName ?? input.projectId;
     const repoTargetHash = computeRepoTargetHash(input.repo, targetBranch);
@@ -1012,6 +1073,7 @@ export function createReleaseTrainEngine(options: ReleaseTrainEngineOptions) {
       });
 
       const state = loadOrInitState(input.projectId, projectName, input.repo, targetBranch);
+      state.domain = repoDomain;
       const existingPending = state.pendingLots.find(
         (lot) => lot.manifestDigest === input.lot.manifestDigest,
       );
@@ -1097,6 +1159,7 @@ export function createReleaseTrainEngine(options: ReleaseTrainEngineOptions) {
         files: input.lot.files,
         lines: input.lot.lines,
         urgent: input.lot.urgent,
+        domain: effectiveLotDomain,
         mergeTreeOk: null,
         attestation,
         ...(input.lot.source ? { source: input.lot.source } : {}),
@@ -1243,6 +1306,9 @@ export function createReleaseTrainEngine(options: ReleaseTrainEngineOptions) {
       // decision.action === "dispatch"
       const batchIds = new Set(decision.batch.map((lot) => lot.id));
       const batchLots = state.pendingLots.filter((lot) => batchIds.has(lot.id));
+      const batchDomain = normalizeQueueDomain(batchLots[0]?.domain) ?? normalizeQueueDomain(config.domain);
+      const effectiveConfig: ReleaseTrainRepoConfig =
+        batchDomain !== config.domain ? { ...config, domain: batchDomain } : config;
       const trainId = computeDeterministicTrainId(input.repo, targetBranch, batchLots);
       const dedupeKey = `release-train:${trainId}`;
 
@@ -1327,7 +1393,7 @@ export function createReleaseTrainEngine(options: ReleaseTrainEngineOptions) {
         baseSha,
         trainId,
         lots: batchLots,
-        config,
+        config: effectiveConfig,
         manifestPath,
         deps: { ...options.deps, nowMs },
         assertLockHeld: () => lock.assertHeld(),
@@ -1335,14 +1401,14 @@ export function createReleaseTrainEngine(options: ReleaseTrainEngineOptions) {
 
       lock.assertHeld();
       const completedAtMs = nowMs();
-      applyDeliveryOutcome(state, batchLots, config, delivery, completedAtMs);
+      applyDeliveryOutcome(state, batchLots, effectiveConfig, delivery, completedAtMs);
       saveState(state, lock);
 
-      if (delivery.status === "delivered" && config.prSource.postMergeNoticeDir) {
+      if (delivery.status === "delivered" && effectiveConfig.prSource.postMergeNoticeDir) {
         const includedSet = new Set(delivery.includedLotIds);
         const deliveredLots = batchLots.filter((lot) => includedSet.has(lot.id));
         writePostMergeNotice({
-          noticeDir: config.prSource.postMergeNoticeDir,
+          noticeDir: effectiveConfig.prSource.postMergeNoticeDir,
           trainId,
           projectId: input.projectId,
           repo: input.repo,
@@ -1369,6 +1435,7 @@ export function createReleaseTrainEngine(options: ReleaseTrainEngineOptions) {
       return {
         action: "executed",
         reason: decision.reason,
+        domain: batchDomain,
         decision,
         trainId,
         delivery,
@@ -1604,14 +1671,31 @@ export function createReleaseTrainEngine(options: ReleaseTrainEngineOptions) {
         if (matched.length > 0) batchLots = matched;
       }
 
+      // Enforce domain isolation on flush: never mix lots from different domains in one train.
+      const requestedDomain = normalizeQueueDomain(input.domain);
+      if (requestedDomain !== null) {
+        batchLots = batchLots.filter((lot) => normalizeQueueDomain(lot.domain) === requestedDomain);
+      } else if (batchLots.length > 1) {
+        const oldestDomain = normalizeQueueDomain(batchLots[0]?.domain);
+        batchLots = batchLots.filter((lot) => normalizeQueueDomain(lot.domain) === oldestDomain);
+      }
+
+      const batchDomain =
+        requestedDomain ??
+        normalizeQueueDomain(batchLots[0]?.domain) ??
+        normalizeQueueDomain(config.domain);
+      const effectiveConfig: ReleaseTrainRepoConfig =
+        batchDomain !== config.domain ? { ...config, domain: batchDomain } : config;
+
       if (batchLots.length === 0) {
         state.nextWakeAtMs = null;
         state.runtimeState = state.paused ? "paused" : "idle";
         saveState(state, lock);
         return {
           status: "no-op",
-          executorKind: config.deliveryExecutor.kind,
+          executorKind: effectiveConfig.deliveryExecutor.kind,
           trainId: `tr-empty-${nowMs()}`,
+          domain: batchDomain,
           includedLotIds: [],
           evictedLotIds: [],
           deferredLotIds: [],
@@ -1665,7 +1749,7 @@ export function createReleaseTrainEngine(options: ReleaseTrainEngineOptions) {
         baseSha,
         trainId,
         lots: batchLots,
-        config,
+        config: effectiveConfig,
         manifestPath,
         deps: { ...options.deps, nowMs },
         assertLockHeld: () => lock.assertHeld(),
@@ -1673,7 +1757,7 @@ export function createReleaseTrainEngine(options: ReleaseTrainEngineOptions) {
 
       lock.assertHeld();
       const completedAtMs = nowMs();
-      applyDeliveryOutcome(state, batchLots, config, delivery, completedAtMs);
+      applyDeliveryOutcome(state, batchLots, effectiveConfig, delivery, completedAtMs);
       saveState(state, lock);
 
       if (delivery.status === "delivered" && config.prSource.postMergeNoticeDir) {
@@ -1802,14 +1886,19 @@ export function createReleaseTrainEngine(options: ReleaseTrainEngineOptions) {
     });
   }
 
-  async function getStatus(projectId?: string): Promise<ReleaseTrainStatusSummary> {
+  async function getStatus(
+    projectId?: string,
+    filter?: { domain?: string },
+  ): Promise<ReleaseTrainStatusSummary> {
     const store = await options.getConfig();
+    const routingStore = options.getDeliveryRouting ? await options.getDeliveryRouting() : null;
     const registry = readRegistry();
     const projectIds = new Set<string>([
       ...Object.keys(registry.entries),
       ...Object.keys(store.projects),
     ]);
     const targetIds = projectId ? [projectId] : [...projectIds];
+    const filterDomain = normalizeQueueDomain(filter?.domain);
     const now = nowMs();
 
     const trains: ReleaseTrainStatusEntry[] = [];
@@ -1818,6 +1907,9 @@ export function createReleaseTrainEngine(options: ReleaseTrainEngineOptions) {
     for (const pid of targetIds) {
       const reg = registry.entries[pid];
       const cfg = store.projects[pid] ?? createDefaultRepoConfig();
+      const entryDomain =
+        normalizeQueueDomain(cfg.domain) ??
+        normalizeQueueDomain(routingStore?.projects[pid]?.domain);
       const repo = reg?.repo ?? "";
       const targetBranch = reg?.targetBranch ?? cfg.targetBranch;
       const state = repo
@@ -1826,6 +1918,7 @@ export function createReleaseTrainEngine(options: ReleaseTrainEngineOptions) {
             version: 1 as const,
             projectId: pid,
             projectName: pid,
+            domain: entryDomain,
             repo: "",
             targetBranch,
             paused: cfg.paused,
@@ -1839,16 +1932,27 @@ export function createReleaseTrainEngine(options: ReleaseTrainEngineOptions) {
             updatedAtMs: now,
           };
 
+      if (filterDomain !== null) {
+        const matchesProject = entryDomain === filterDomain;
+        const matchesLot = state.pendingLots.some((lot) => normalizeQueueDomain(lot.domain) === filterDomain);
+        if (!matchesProject && !matchesLot) continue;
+      }
+
+      const visibleLots =
+        filterDomain !== null
+          ? state.pendingLots.filter((lot) => normalizeQueueDomain(lot.domain) === filterDomain)
+          : state.pendingLots;
+
       const oldestSealedAt =
-        state.pendingLots.length > 0
-          ? Math.min(...state.pendingLots.map((lot) => lot.sealedAtMs))
+        visibleLots.length > 0
+          ? Math.min(...visibleLots.map((lot) => lot.sealedAtMs))
           : null;
       const ageMinutes =
         oldestSealedAt !== null ? Math.max(0, Math.floor((now - oldestSealedAt) / 60_000)) : null;
       const localTruthMinutes =
         oldestSealedAt !== null &&
         (state.localTruthAlert ||
-          state.pendingLots.length > cfg.localTruthGuard.alertAfterPendingLots ||
+          visibleLots.length > cfg.localTruthGuard.alertAfterPendingLots ||
           (ageMinutes !== null && ageMinutes >= cfg.localTruthGuard.alertAfterMinutes))
           ? ageMinutes
           : null;
@@ -1869,21 +1973,23 @@ export function createReleaseTrainEngine(options: ReleaseTrainEngineOptions) {
       trains.push({
         projectId: pid,
         projectName: state.projectName,
+        domain: entryDomain ?? normalizeQueueDomain(state.domain),
         repo,
         targetBranch,
         mode: cfg.mode,
         state: effectiveState,
-        collected: state.pendingLots.length,
+        collected: visibleLots.length,
         maxLots: cfg.window.maxLots,
         paused: effectivePaused,
         guards: cfg.preMergeGuards.map((g) => ({ id: g.id, label: g.id, ok: true })),
         localTruthMinutes,
-        lots: state.pendingLots.map((lot) => ({
+        lots: visibleLots.map((lot) => ({
           id: lot.id,
           taskKey: lot.taskKey,
           headSha: lot.headSha,
           risk: primaryRiskClass(lot, cfg),
           ageMinutes: Math.max(0, Math.floor((now - lot.sealedAtMs) / 60_000)),
+          domain: normalizeQueueDomain(lot.domain),
           mergeTreeOk: lot.mergeTreeOk ?? null,
           ...(lot.source ? { source: lot.source } : {}),
         })),
