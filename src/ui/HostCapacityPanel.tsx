@@ -1,4 +1,9 @@
 import { useEffect, useId, useMemo, useState, type FormEvent } from "react";
+import {
+  CAPACITY_GIB_BYTES,
+  CAPACITY_LIMIT_BOUNDS,
+  CAPACITY_PRESETS,
+} from "../engine/capacity-policy";
 import { getMessages, type Locale, type Messages } from "../i18n/index";
 import { Button } from "../../components/ui/button";
 import { cn } from "../../lib/utils";
@@ -18,20 +23,7 @@ import {
   type Severity,
 } from "./shared";
 
-const GIB = 1024 ** 3;
-
 const PROFILE_ORDER: readonly CapacityProfileId[] = ["eco", "balanced", "turbo", "custom"];
-
-const PROFILE_PRESETS: Record<Exclude<CapacityProfileId, "custom">, {
-  targetPct: number;
-  ramFloorPct: number;
-  diskFloorPct: number;
-  pidMaxPct: number;
-}> = {
-  eco: { targetPct: 50, ramFloorPct: 50, diskFloorPct: 50, pidMaxPct: 50 },
-  balanced: { targetPct: 75, ramFloorPct: 25, diskFloorPct: 25, pidMaxPct: 75 },
-  turbo: { targetPct: 90, ramFloorPct: 10, diskFloorPct: 10, pidMaxPct: 90 },
-};
 
 interface CapacityDraft {
   profile: CapacityProfileId;
@@ -102,9 +94,17 @@ function validateDraft(draft: CapacityDraft): {
   if (!isIntInRange(diskFloorPct, 5, 90)) invalidFields.add("diskFloorPct");
   if (!Number.isFinite(diskFloorGib) || diskFloorGib < 0) invalidFields.add("diskFloorGib");
   if (!isIntInRange(pidMaxPct, 10, 95)) invalidFields.add("pidMaxPct");
-  if (!isIntInRange(maxRuns, 1, 12)) invalidFields.add("maxRuns");
-  if (!isIntInRange(maxWorkers, 1, 24)) invalidFields.add("maxWorkers");
-  if (!isIntInRange(slotsPerReadyAccount, 1, 4)) invalidFields.add("slotsPerReadyAccount");
+  if (!isIntInRange(maxRuns, CAPACITY_LIMIT_BOUNDS.maxRuns.min, CAPACITY_LIMIT_BOUNDS.maxRuns.max)) invalidFields.add("maxRuns");
+  if (!isIntInRange(maxWorkers, CAPACITY_LIMIT_BOUNDS.maxWorkers.min, CAPACITY_LIMIT_BOUNDS.maxWorkers.max)) invalidFields.add("maxWorkers");
+  if (
+    !isIntInRange(
+      slotsPerReadyAccount,
+      CAPACITY_LIMIT_BOUNDS.slotsPerReadyAccount.min,
+      CAPACITY_LIMIT_BOUNDS.slotsPerReadyAccount.max,
+    )
+  ) {
+    invalidFields.add("slotsPerReadyAccount");
+  }
   if (!isIntInRange(gapPct, 1, 25)) invalidFields.add("gapPct");
   if (!isIntInRange(recoverSamples, 1, 10)) invalidFields.add("recoverSamples");
 
@@ -175,7 +175,7 @@ function qualityTone(quality: CapacitySignalQuality): Severity {
 
 function formatGib(bytes: number | null): string {
   if (bytes === null || !Number.isFinite(bytes)) return "–";
-  return `${(bytes / GIB).toFixed(1)} GiB`;
+  return `${(bytes / CAPACITY_GIB_BYTES).toFixed(1)} GiB`;
 }
 
 function heldReasonEntries(status: CapacityStatusResponse, unknownLabel: string): Array<[string, number]> {
@@ -224,41 +224,52 @@ export function HostCapacityPanel({ adapter, locale: localeProp, messages: messa
     }
   }, [status]);
 
+  const effectiveDraft = draft ?? (status ? draftFromPolicy(status.policy) : null);
+
   const validation = useMemo(
-    () => (draft ? validateDraft(draft) : { invalidFields: new Set<keyof CapacityDraft>(), recoveryImpossible: false, patch: null }),
-    [draft],
+    () => (effectiveDraft ? validateDraft(effectiveDraft) : { invalidFields: new Set<keyof CapacityDraft>(), recoveryImpossible: false, patch: null }),
+    [effectiveDraft],
   );
-  const dirty = Boolean(status && draft && isDraftDirty(draft, status.policy));
+  const dirty = Boolean(status && effectiveDraft && isDraftDirty(effectiveDraft, status.policy));
   const drainTargetNum = parseNum(drainTarget);
-  const drainTargetValid = isIntInRange(drainTargetNum, 0, 24);
+  const drainTargetValid = isIntInRange(drainTargetNum, 0, CAPACITY_LIMIT_BOUNDS.maxWorkers.max);
 
   const selectProfile = (profile: CapacityProfileId) => {
     setDraft((prev) => {
-      if (!prev) return prev;
-      if (profile === "custom") return { ...prev, profile: "custom" };
-      const preset = PROFILE_PRESETS[profile];
+      const base = prev ?? (status ? draftFromPolicy(status.policy) : null);
+      if (!base) return base;
+      if (profile === "custom") return { ...base, profile: "custom" };
+      const preset = CAPACITY_PRESETS[profile];
       return {
-        ...prev,
+        ...base,
         profile,
         targetPct: String(preset.targetPct),
-        ramFloorPct: String(preset.ramFloorPct),
-        diskFloorPct: String(preset.diskFloorPct),
+        ramFloorPct: String(preset.ramFloor.pct),
+        ramFloorGib: String(preset.ramFloor.gib),
+        diskFloorPct: String(preset.diskFloor.pct),
+        diskFloorGib: String(preset.diskFloor.gib),
         pidMaxPct: String(preset.pidMaxPct),
       };
     });
   };
 
   const editThreshold = (field: "targetPct" | "ramFloorPct" | "ramFloorGib" | "diskFloorPct" | "diskFloorGib" | "pidMaxPct", value: string) => {
-    setDraft((prev) => (prev ? { ...prev, profile: "custom", [field]: value } : prev));
+    setDraft((prev) => {
+      const base = prev ?? (status ? draftFromPolicy(status.policy) : null);
+      return base ? { ...base, profile: "custom", [field]: value } : base;
+    });
   };
 
   const editField = <K extends keyof CapacityDraft>(field: K, value: CapacityDraft[K]) => {
-    setDraft((prev) => (prev ? { ...prev, [field]: value } : prev));
+    setDraft((prev) => {
+      const base = prev ?? (status ? draftFromPolicy(status.policy) : null);
+      return base ? { ...base, [field]: value } : base;
+    });
   };
 
   const handleSave = async (event: FormEvent<HTMLFormElement>) => {
     event.preventDefault();
-    if (!status || !draft || !dirty || busy || !validation.patch) return;
+    if (!status || !effectiveDraft || !dirty || busy || !validation.patch) return;
     await update({
       hostId: status.hostId,
       expectedRevision: status.revision,
@@ -325,7 +336,7 @@ export function HostCapacityPanel({ adapter, locale: localeProp, messages: messa
           <p role="status" className="text-sm text-muted-foreground">{m.common.loading}</p>
         ) : null}
 
-        {unavailable || !status || !draft ? (
+        {unavailable || !status || !effectiveDraft ? (
           !loading || unavailable ? (
             <div role="status" className="rounded-md border border-dashed border-border px-4 py-4 text-sm text-muted-foreground">
               {labels.unavailable}
@@ -526,7 +537,7 @@ export function HostCapacityPanel({ adapter, locale: localeProp, messages: messa
                       <input
                         type="number"
                         min={0}
-                        max={24}
+                        max={CAPACITY_LIMIT_BOUNDS.maxWorkers.max}
                         step={1}
                         disabled={busy}
                         aria-invalid={!drainTargetValid || undefined}
@@ -578,7 +589,7 @@ export function HostCapacityPanel({ adapter, locale: localeProp, messages: messa
                           type="radio"
                           name={profileGroupId}
                           value={profile}
-                          checked={draft.profile === profile}
+                          checked={effectiveDraft.profile === profile}
                           onChange={() => selectProfile(profile)}
                           className="size-4 shrink-0 accent-primary"
                         />
@@ -598,9 +609,15 @@ export function HostCapacityPanel({ adapter, locale: localeProp, messages: messa
                       ["diskFloorPct", 5, 90, 1, true],
                       ["diskFloorGib", 0, undefined, "any", true],
                       ["pidMaxPct", 10, 95, 1, true],
-                      ["maxRuns", 1, 12, 1, false],
-                      ["maxWorkers", 1, 24, 1, false],
-                      ["slotsPerReadyAccount", 1, 4, 1, false],
+                      ["maxRuns", CAPACITY_LIMIT_BOUNDS.maxRuns.min, CAPACITY_LIMIT_BOUNDS.maxRuns.max, 1, false],
+                      ["maxWorkers", CAPACITY_LIMIT_BOUNDS.maxWorkers.min, CAPACITY_LIMIT_BOUNDS.maxWorkers.max, 1, false],
+                      [
+                        "slotsPerReadyAccount",
+                        CAPACITY_LIMIT_BOUNDS.slotsPerReadyAccount.min,
+                        CAPACITY_LIMIT_BOUNDS.slotsPerReadyAccount.max,
+                        1,
+                        false,
+                      ],
                       ["gapPct", 1, 25, 1, false],
                       ["recoverSamples", 1, 10, 1, false],
                     ] as const).map(([field, min, max, step, isThreshold]) => {
@@ -616,7 +633,7 @@ export function HostCapacityPanel({ adapter, locale: localeProp, messages: messa
                             step={step}
                             required
                             aria-invalid={invalid || undefined}
-                            value={draft[field]}
+                            value={effectiveDraft[field]}
                             onChange={(event) => {
                               const nextVal = event.target.value;
                               if (isThreshold) {
@@ -639,7 +656,7 @@ export function HostCapacityPanel({ adapter, locale: localeProp, messages: messa
                       <input
                         type="checkbox"
                         role="switch"
-                        checked={draft.pumpEnabled}
+                        checked={effectiveDraft.pumpEnabled}
                         onChange={(event) => editField("pumpEnabled", event.currentTarget.checked)}
                         className="mt-0.5 size-4 shrink-0 accent-primary"
                       />
@@ -652,7 +669,7 @@ export function HostCapacityPanel({ adapter, locale: localeProp, messages: messa
                       <input
                         type="checkbox"
                         role="switch"
-                        checked={draft.autoPlanEnabled}
+                        checked={effectiveDraft.autoPlanEnabled}
                         onChange={(event) => editField("autoPlanEnabled", event.currentTarget.checked)}
                         className="mt-0.5 size-4 shrink-0 accent-primary"
                       />

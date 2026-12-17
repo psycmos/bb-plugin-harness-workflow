@@ -1,6 +1,57 @@
 import { z } from "zod";
 
 export const CAPACITY_GIB_BYTES = 1024 ** 3;
+export const DEFAULT_DISK_FLOOR_GIB = 40;
+export const MAX_DECLARED_ROOTS = 32;
+export const MAX_DECLARED_ROOT_LENGTH = 512;
+
+const WINDOWS_ABS_ROOT_RE = /^[A-Za-z]:[\\/]/;
+const CONTROL_CHAR_RE = /[\x00-\x1f\x7f]/;
+const TRAVERSAL_SEGMENT_RE = /(?:^|[\\/])\.\.(?:[\\/]|$)/;
+
+export function isValidDeclaredRoot(raw: string): boolean {
+  if (typeof raw !== "string") return false;
+  const trimmed = raw.trim();
+  if (trimmed.length === 0 || trimmed.length > MAX_DECLARED_ROOT_LENGTH) return false;
+  if (CONTROL_CHAR_RE.test(trimmed)) return false;
+  if (TRAVERSAL_SEGMENT_RE.test(trimmed)) return false;
+  return trimmed.startsWith("/") || WINDOWS_ABS_ROOT_RE.test(trimmed);
+}
+
+export function normalizeDeclaredRoot(raw: string): string {
+  const trimmed = raw.trim();
+  if (!isValidDeclaredRoot(trimmed)) {
+    throw new Error(`Invalid declared root path: ${raw}`);
+  }
+  if (trimmed === "/") return "/";
+  if (WINDOWS_ABS_ROOT_RE.test(trimmed)) {
+    const normalized = trimmed.replace(/[\\/]+$/, "");
+    return normalized.length === 2 ? `${normalized}\\` : normalized;
+  }
+  return trimmed.replace(/\/+$/, "") || "/";
+}
+
+export const DeclaredRootSchema = z
+  .string()
+  .refine((value) => isValidDeclaredRoot(value), {
+    message: "Declared root must be a safe absolute path without traversal or control characters.",
+  })
+  .transform((value) => normalizeDeclaredRoot(value));
+
+export const DeclaredRootsSchema = z
+  .array(DeclaredRootSchema)
+  .max(MAX_DECLARED_ROOTS)
+  .transform((roots) => {
+    const unique: string[] = [];
+    const seen = new Set<string>();
+    for (const root of roots) {
+      if (!seen.has(root)) {
+        seen.add(root);
+        unique.push(root);
+      }
+    }
+    return unique;
+  });
 
 export const CAPACITY_LIMIT_BOUNDS = {
   maxRuns: { min: 1, max: 12 },
@@ -44,19 +95,19 @@ export const CAPACITY_PRESETS: Readonly<Record<CapacityPresetProfile, CapacityPr
     targetPct: 50,
     pidMaxPct: 50,
     ramFloor: { pct: 50, gib: 0 },
-    diskFloor: { pct: 50, gib: 0 },
+    diskFloor: { pct: 50, gib: DEFAULT_DISK_FLOOR_GIB },
   },
   balanced: {
     targetPct: 75,
     pidMaxPct: 75,
     ramFloor: { pct: 25, gib: 0 },
-    diskFloor: { pct: 25, gib: 0 },
+    diskFloor: { pct: 25, gib: DEFAULT_DISK_FLOOR_GIB },
   },
   turbo: {
     targetPct: 90,
     pidMaxPct: 90,
     ramFloor: { pct: 10, gib: 0 },
-    diskFloor: { pct: 10, gib: 0 },
+    diskFloor: { pct: 10, gib: DEFAULT_DISK_FLOOR_GIB },
   },
 };
 
@@ -79,6 +130,7 @@ export const CapacityPolicyV1FieldsSchema = z.strictObject({
   pumpEnabled: z.boolean(),
   autoPlanEnabled: z.boolean(),
   mode: CapacityModeSchema,
+  declaredRoots: DeclaredRootsSchema.default([]),
 });
 
 export const CapacityPolicyV1Schema = CapacityPolicyV1FieldsSchema.superRefine((policy, ctx) => {
@@ -139,6 +191,7 @@ export const CapacityPolicyPatchSchema = z.strictObject({
   pumpEnabled: z.boolean().optional(),
   autoPlanEnabled: z.boolean().optional(),
   mode: CapacityModeSchema.optional(),
+  declaredRoots: DeclaredRootsSchema.optional(),
 });
 
 export type CapacityPolicyPatch = z.infer<typeof CapacityPolicyPatchSchema>;
@@ -161,7 +214,15 @@ export const DEFAULT_CAPACITY_POLICY: Readonly<CapacityPolicyV1> = Object.freeze
   pumpEnabled: false,
   autoPlanEnabled: false,
   mode: "ready",
+  declaredRoots: [],
 });
+
+export function resolveDeclaredDiskRoots(
+  policy: Pick<CapacityPolicyV1, "declaredRoots">,
+  extraRoots: readonly string[] = [],
+): string[] {
+  return DeclaredRootsSchema.parse([...(policy.declaredRoots ?? []), ...extraRoots]);
+}
 
 export function createDefaultCapacityPolicy(): CapacityPolicyV1 {
   return structuredClone(DEFAULT_CAPACITY_POLICY);
@@ -263,6 +324,7 @@ export function applyCapacityPolicyPatch(
   if (patch.pumpEnabled !== undefined) next.pumpEnabled = patch.pumpEnabled;
   if (patch.autoPlanEnabled !== undefined) next.autoPlanEnabled = patch.autoPlanEnabled;
   if (patch.mode !== undefined) next.mode = patch.mode;
+  if (patch.declaredRoots !== undefined) next.declaredRoots = [...patch.declaredRoots];
 
   next.revision = validCurrent.revision + 1;
   return CapacityPolicyV1Schema.parse(next);
@@ -388,6 +450,7 @@ export interface CapacitySampleVolume {
   id: string;
   free: number;
   total: number;
+  roots?: readonly string[];
 }
 
 export interface CapacitySamplePids {
@@ -422,6 +485,7 @@ export interface CapacitySample {
   cpu?: CapacitySampleCpu | null;
   ram?: CapacitySampleRam | null;
   volumes?: ReadonlyArray<CapacitySampleVolume>;
+  observedRoots?: readonly string[];
   pids?: CapacitySamplePids | null;
   bb?: CapacitySampleBb | null;
   pools?: unknown;
@@ -897,6 +961,39 @@ export function decideCapacity(
       unit: "bytes",
     });
   } else {
+    // Fail closed if declaredRoots are configured and observedRoots/volume roots omit any declared root.
+    const hasObservedRoots =
+      Array.isArray(sample.observedRoots) ||
+      sample.volumes.some((vol) => Array.isArray(vol?.roots));
+    if (validPolicy.declaredRoots.length > 0 && hasObservedRoots) {
+      const observedSet = new Set<string>();
+      const addObserved = (raw: string) => {
+        if (isValidDeclaredRoot(raw)) {
+          observedSet.add(normalizeDeclaredRoot(raw));
+        }
+      };
+      if (Array.isArray(sample.observedRoots)) {
+        for (const r of sample.observedRoots) addObserved(r);
+      }
+      for (const vol of sample.volumes) {
+        if (Array.isArray(vol?.roots)) {
+          for (const r of vol.roots) addObserved(r);
+        }
+      }
+      const missingDeclaredRoot = validPolicy.declaredRoots.some((root) => !observedSet.has(root));
+      if (missingDeclaredRoot) {
+        signals.push({
+          resource: "disk",
+          severity: "critical",
+          reason: "disk_unknown",
+          observedValue: null,
+          limitValue: null,
+          recoverValue: null,
+          unit: "bytes",
+        });
+      }
+    }
+
     // Deduplicate duplicate volume IDs conservatively (lowest free ratio / bytes).
     const volumesById = new Map<string, CapacitySampleVolume>();
     let invalidVolume = false;

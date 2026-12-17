@@ -1,6 +1,7 @@
 // @vitest-environment jsdom
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { cleanup, fireEvent, render, waitFor, within } from "@testing-library/react";
+import { CAPACITY_PRESETS } from "../src/engine/capacity-policy";
 import { HostCapacityPanel } from "../src/ui/HostCapacityPanel";
 import type {
   CapacityControlInput,
@@ -374,5 +375,58 @@ describe("HostCapacityPanel", () => {
       expect(updated.textContent).toMatch(/unknown/i);
       expect(updated.textContent).not.toMatch(/3\/5/);
     });
+  });
+
+  it("derives preset thresholds including GiB floors directly from engine CAPACITY_PRESETS", async () => {
+    const { adapter, updateMock } = createAdapter(makeStatus({
+      policy: {
+        ...makeStatus().policy,
+        profile: "custom",
+        targetPct: 68,
+        ramFloor: { pct: 32, gib: 8 },
+        diskFloor: { pct: 18, gib: 15 },
+        pidMaxPct: 68,
+      },
+    }));
+    const view = render(<HostCapacityPanel adapter={adapter} locale="en" />);
+    const panel = await view.findByTestId("host-capacity-panel");
+
+    const ecoRadio = await within(panel).findByRole<HTMLInputElement>("radio", { name: /eco/i });
+    const balancedRadio = within(panel).getByRole<HTMLInputElement>("radio", { name: /balanced/i });
+    const turboRadio = within(panel).getByRole<HTMLInputElement>("radio", { name: /turbo/i });
+
+    const targetInput = within(panel).getByRole<HTMLInputElement>("spinbutton", { name: /target load/i });
+    const ramPctInput = within(panel).getByRole<HTMLInputElement>("spinbutton", { name: /ram free floor \(%\)/i });
+    const ramGibInput = within(panel).getByRole<HTMLInputElement>("spinbutton", { name: /ram free floor \(gib\)/i });
+    const diskPctInput = within(panel).getByRole<HTMLInputElement>("spinbutton", { name: /disk free floor \(%\)/i });
+    const diskGibInput = within(panel).getByRole<HTMLInputElement>("spinbutton", { name: /disk free floor \(gib\)/i });
+    const pidInput = within(panel).getByRole<HTMLInputElement>("spinbutton", { name: /pid ceiling/i });
+
+    for (const [radio, presetKey] of [
+      [ecoRadio, "eco"],
+      [balancedRadio, "balanced"],
+      [turboRadio, "turbo"],
+    ] as const) {
+      fireEvent.click(radio);
+      const expected = CAPACITY_PRESETS[presetKey];
+      expect(targetInput.value).toBe(String(expected.targetPct));
+      expect(ramPctInput.value).toBe(String(expected.ramFloor.pct));
+      expect(ramGibInput.value).toBe(String(expected.ramFloor.gib));
+      expect(diskPctInput.value).toBe(String(expected.diskFloor.pct));
+      expect(diskGibInput.value).toBe(String(expected.diskFloor.gib));
+      expect(pidInput.value).toBe(String(expected.pidMaxPct));
+    }
+
+    fireEvent.click(within(panel).getByRole("button", { name: /^save$/i }));
+    await waitFor(() => expect(updateMock).toHaveBeenCalledTimes(1));
+    expect(updateMock).toHaveBeenCalledWith(expect.objectContaining({
+      patch: expect.objectContaining({
+        profile: "turbo",
+        targetPct: CAPACITY_PRESETS.turbo.targetPct,
+        ramFloor: { ...CAPACITY_PRESETS.turbo.ramFloor },
+        diskFloor: { ...CAPACITY_PRESETS.turbo.diskFloor },
+        pidMaxPct: CAPACITY_PRESETS.turbo.pidMaxPct,
+      }),
+    }));
   });
 });
