@@ -14,6 +14,8 @@ import { ReceiptUnitReviewSchema } from "../auditor";
 import { DispatchManifestSchema } from "../dispatch/types";
 import { NativeHarvestStatusSchema } from "../server/storage";
 import { CapacityDecideInputSchema, type CapacityService } from "../server/capacity-service";
+import { routingCliCommands, runRoutingCli } from "../delivery-routing/cli";
+import { NodeConfigInputSchema } from "../server/nodes-store";
 import { ContextOperationKindSchema, ContextPolicySchema } from "../watchdog/types";
 import { GuardModeSchema } from "../guard";
 import {
@@ -42,7 +44,9 @@ export interface HarnessCliDeps {
     "release_train_status" | "release_train_metrics" | "release_train_action" |
     "release_train_ingest" | "release_train_evaluate" | "release_train_compose" |
     "release_train_bisect" | "release_train_sync_local" |
-    "profiles_get" | "profiles_update" | "skills_resolve"> & Partial<CapacityService>;
+    "profiles_get" | "profiles_update" | "skills_resolve">
+    & Partial<CapacityService>
+    & Partial<Pick<Service, "nodes_status" | "nodes_config_get" | "nodes_config_upsert" | "deliveryRouting">>;
   fs?: {
     readFile?(path: string, encoding: "utf8"): Promise<string>;
     readdir?(path: string): Promise<string[]>;
@@ -113,6 +117,10 @@ const commands = [
   { name: "capacity resume", summary: "Resume capacity admissions for a host", usage: "bb harness capacity resume --expected-revision <n> [--host <id>] [--json]" },
   { name: "capacity drain", summary: "Drain active work on a host without starting new entries", usage: "bb harness capacity drain --expected-revision <n> [--target-count <n>] [--host <id>] [--json]" },
   { name: "capacity decide", summary: "Run deterministic capacity arbitration from a private input file", usage: "bb harness capacity decide --input-file <path> [--host <id>] [--json]" },
+  { name: "nodes status", summary: "Show configured bb-deploy nodes and live SSE connection state", usage: "bb harness nodes status [--node <id>] [--json]" },
+  { name: "nodes config", summary: "Show stored bb-deploy nodes configuration (harness:nodes:v1)", usage: "bb harness nodes config [--json]" },
+  { name: "nodes set", summary: "Replace stored bb-deploy nodes configuration with CAS revision check", usage: "bb harness nodes set --expected-revision <n> --nodes-json <json> [--json]" },
+  ...routingCliCommands,
   { name: "doctor", summary: "Diagnose plugin and integration health", usage: "bb harness doctor [--json]" },
 ];
 
@@ -218,6 +226,8 @@ const optionDefinitions = {
   "patch-json": { type: "string" },
   "target-count": { type: "string" },
   "input-file": { type: "string" },
+  node: { type: "string" },
+  "nodes-json": { type: "string" },
 } as const;
 const MAX_SKILLS_REQUEST_JSON_BYTES = 64_000;
 const MAX_CAPACITY_JSON_BYTES = 64_000;
@@ -506,10 +516,18 @@ export async function runHarnessCli(
   });
 
   try {
+    const firstNonJsonIndex = argv.findIndex((token) => token !== "--json");
+    if (firstNonJsonIndex >= 0 && argv[firstNonJsonIndex] === "routing") {
+      if (!service.deliveryRouting) {
+        return fail("Delivery routing service is not enabled.", "routing_unavailable");
+      }
+      return runRoutingCli(argv, service.deliveryRouting);
+    }
+
     const { values, positionals } = parseArgs({ args: argv, options: optionDefinitions, allowPositionals: true });
     const [command, ...args] = positionals;
     if (values.help || command === undefined || command === "help") return reply({ help }, help);
-    const group = ["plan", "guard", "skills", "attention", "watchdog", "compliance", "release-train", "capacity"].includes(command)
+    const group = ["plan", "guard", "skills", "attention", "watchdog", "compliance", "release-train", "capacity", "nodes"].includes(command)
       || (command === "templates" && args.length > 0)
       || (command === "dispatch" && args[0] === "harvest");
     const rawVerb = group ? `${command} ${args.shift() ?? ""}` : command;
@@ -1236,6 +1254,50 @@ export async function runHarnessCli(
           ...(values.host ? { hostId: values.host } : {}),
         });
         return reply(result, `Capacity decide ${result.hostId} (rev ${result.revision}): ${result.reason} (grants=${result.grants.length}, held=${result.held.length}).`);
+      }
+      case "nodes status": {
+        if (!service.nodes_status) return fail("Nodes service is not enabled on this host.", "nodes_unavailable");
+        const result = await service.nodes_status(values.node ? { nodeId: values.node } : null);
+        return reply(result, [
+          `Nodes (rev ${result.revision}, channel=${result.channel}): ${result.nodes.length}`,
+          ...result.nodes.map((node) =>
+            `  ${node.id}: ${node.connectionState} (${node.enabled ? "enabled" : "disabled"}) ${node.url}${node.snapshot ? ` [${node.snapshot.estado}]` : ""}`),
+        ].join("\n"));
+      }
+      case "nodes config": {
+        if (!service.nodes_config_get) return fail("Nodes service is not enabled on this host.", "nodes_unavailable");
+        const result = await service.nodes_config_get(null);
+        return reply(result, [
+          `Nodes config v${result.version} (rev ${result.revision}): ${result.nodes.length} node(s)`,
+          ...result.nodes.map((node) =>
+            `  ${node.id}: ${node.url} (${node.enabled ? "enabled" : "disabled"}, projects=${node.projectos.join(",") || "none"})`),
+        ].join("\n"));
+      }
+      case "nodes set": {
+        if (!service.nodes_config_upsert) return fail("Nodes service is not enabled on this host.", "nodes_unavailable");
+        const expectedRevision = parseNonNegativeIntFlag(values["expected-revision"], "--expected-revision");
+        const rawNodes = values["nodes-json"];
+        if (rawNodes === undefined || rawNodes.trim() === "") {
+          return fail("nodes set requires --nodes-json <json>.", "invalid_input");
+        }
+        if (Buffer.byteLength(rawNodes, "utf8") > MAX_CAPACITY_JSON_BYTES) {
+          return fail(`--nodes-json payload exceeds ${MAX_CAPACITY_JSON_BYTES} bytes.`, "payload_too_large");
+        }
+        if (SECRET_IN_REQUEST_RE.test(rawNodes)) {
+          return fail("Refusing --nodes-json payload containing secret-like material.", "secret_detected");
+        }
+        let decoded: unknown;
+        try {
+          decoded = JSON.parse(rawNodes);
+        } catch {
+          return fail("Invalid JSON passed to --nodes-json.", "invalid_input");
+        }
+        if (!Array.isArray(decoded)) {
+          return fail("--nodes-json must decode to a JSON array of node configs.", "invalid_input");
+        }
+        const nodes = z.array(NodeConfigInputSchema).parse(decoded);
+        const result = await service.nodes_config_upsert({ expectedRevision, nodes });
+        return reply(result, `Updated nodes config to revision ${result.revision} (${result.nodes.length} node(s)).`);
       }
       case "doctor": {
         const [health, skills, manifest] = await Promise.all([
