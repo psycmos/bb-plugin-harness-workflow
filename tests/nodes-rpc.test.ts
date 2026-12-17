@@ -451,6 +451,7 @@ describe("HR-6 · Nodes RPC, SSE connector, 5s capacity sampling, and CLI wiring
         nodes: [{ id: "node-cli", enabled: false, connectionState: "idle" }],
       });
 
+      const syntheticToken = ["gh", "p_", "123456789012345678901234567890"].join("");
       const secretReject = await runHarnessCli(
         [
           "nodes",
@@ -458,7 +459,14 @@ describe("HR-6 · Nodes RPC, SSE connector, 5s capacity sampling, and CLI wiring
           "--expected-revision",
           "1",
           "--nodes-json",
-          '[{"id":"n1","origem":"bb-deploy","url":"http://127.0.0.1:4199","projectos":["ghp_123456789012345678901234567890"]}]',
+          JSON.stringify([
+            {
+              id: "n1",
+              origem: "bb-deploy",
+              url: "http://127.0.0.1:4199",
+              projectos: [syntheticToken],
+            },
+          ]),
           "--json",
         ],
         { service },
