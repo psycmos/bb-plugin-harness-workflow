@@ -77,3 +77,12 @@ export {
   runRoutingCli,
   type RoutingCliResult,
 } from "./cli";
+
+export {
+  RoutingConfigUpsertInputSchema,
+  routingRpcContract,
+  createRoutingRpcHandlers,
+  serializeRoutingService,
+  type RoutingConfigUpsertInput,
+  type RoutingRpcHandlers,
+} from "./rpc";
