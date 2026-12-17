@@ -90,6 +90,34 @@ export const NormalizedNodeSnapshotSchema = z.strictObject({
   atualizadoEmMs: z.number().finite().min(0),
 });
 
+export const AoVivoNoItemSchema = z.strictObject({
+  id: z.string().min(1),
+  estado: z.string().min(1),
+  fresco: z.boolean().nullable().optional(),
+  cpuPct: z.number().finite().nullable().optional(),
+  load1: z.number().finite().nullable().optional(),
+  memPct: z.number().finite().nullable().optional(),
+  trabalhosActivos: z.number().finite().nullable().optional(),
+  capacidade: z.number().finite().nullable().optional(),
+  memLivreMb: z.number().finite().nullable().optional(),
+  discoLivreGb: z.number().finite().nullable().optional(),
+  maxForks: z.number().finite().nullable().optional(),
+  limiteCpu: z.number().finite().nullable().optional(),
+  limiteRam: z.number().finite().nullable().optional(),
+  idadeMs: z.number().finite().nullable().optional(),
+});
+export type AoVivoNoItem = z.infer<typeof AoVivoNoItemSchema>;
+
+export const AoVivoNosEnvelopeSchema = z.strictObject({
+  formato: z.literal("ao-vivo-nos@1"),
+  em: z.string().min(1),
+  totalNos: z.number().finite().optional(),
+  truncado: z.boolean().optional(),
+  omitidos: z.number().finite().optional(),
+  nos: z.array(AoVivoNoItemSchema),
+});
+export type AoVivoNosEnvelope = z.infer<typeof AoVivoNosEnvelopeSchema>;
+
 export const NodeConnectionStateSchema = z.enum([
   "idle",
   "connecting",
@@ -125,12 +153,165 @@ export interface NodeRealtimeEvent {
   emittedAtMs: number;
 }
 
+function selectAoVivoNode(
+  nos: readonly AoVivoNoItem[],
+  expectedNodeId?: string,
+): AoVivoNoItem | null {
+  if (nos.length === 0) return null;
+
+  const needle = expectedNodeId?.trim().toLowerCase();
+  if (needle) {
+    const exact = nos.filter((item) => item.id.trim().toLowerCase() === needle);
+    if (exact.length === 1) return exact[0];
+    if (exact.length > 1) return null;
+
+    const partial = nos.filter((item) => item.id.toLowerCase().includes(needle));
+    if (partial.length === 1) return partial[0];
+    if (partial.length > 1) return null;
+  }
+
+  if (nos.length === 1) return nos[0];
+  const fresh = nos.filter((item) => item.fresco === true);
+  if (fresh.length === 1) return fresh[0];
+  return null;
+}
+
+function resolveAoVivoSnapshotId(itemId: string, expectedNodeId?: string): string | null {
+  if (expectedNodeId !== undefined) {
+    const parsedExpected = SafeNodeIdSchema.safeParse(expectedNodeId);
+    if (parsedExpected.success) return parsedExpected.data;
+  }
+  const parsedItem = SafeNodeIdSchema.safeParse(itemId);
+  if (parsedItem.success) return parsedItem.data;
+
+  const sanitized = itemId
+    .trim()
+    .replace(/[^A-Za-z0-9._-]+/g, "-")
+    .replace(/^[^A-Za-z0-9]+/, "")
+    .replace(/-+$/g, "")
+    .slice(0, 64);
+  const parsedSanitized = SafeNodeIdSchema.safeParse(sanitized);
+  return parsedSanitized.success ? parsedSanitized.data : null;
+}
+
+function mapAoVivoEstado(
+  rawEstado: string,
+  trabalhosActivos: number | null | undefined,
+): NodeState | null {
+  switch (rawEstado.trim().toLowerCase()) {
+    case "pronto":
+      return (trabalhosActivos ?? 0) > 0 ? "ocupado" : "livre";
+    case "ocupado":
+      return "ocupado";
+    case "drenando":
+    case "degradado":
+      // NodeStateSchema mantém o conjunto fechado de 5 estados consumidos pela UI/i18n;
+      // "degradado" (bb-deploy ao-vivo-nos@1) partilha a severidade de alerta alto ("high") com "drenando".
+      return "drenando";
+    case "offline":
+    case "desconhecido":
+      return "offline";
+    case "a-responder":
+      return "a-responder";
+    case "livre":
+      return "livre";
+    default:
+      return null;
+  }
+}
+
+function normalizeAoVivoEnvelope(
+  candidate: Record<string, unknown>,
+  expectedNodeId?: string,
+): NodeSnapshot | null {
+  const parsedEnvelope = AoVivoNosEnvelopeSchema.safeParse(candidate);
+  if (!parsedEnvelope.success) {
+    return null;
+  }
+
+  const envelope = parsedEnvelope.data;
+  const atualizadoEmMs = Date.parse(envelope.em);
+  if (!Number.isFinite(atualizadoEmMs) || atualizadoEmMs < 0) {
+    return null;
+  }
+
+  const item = selectAoVivoNode(envelope.nos, expectedNodeId);
+  if (!item) {
+    return null;
+  }
+
+  const id = resolveAoVivoSnapshotId(item.id, expectedNodeId);
+  if (!id) {
+    return null;
+  }
+
+  const estado = mapAoVivoEstado(item.estado, item.trabalhosActivos);
+  if (!estado) {
+    return null;
+  }
+
+  const cpuPct =
+    item.cpuPct != null && Number.isFinite(item.cpuPct) && item.cpuPct >= 0 && item.cpuPct <= 100
+      ? item.cpuPct
+      : null;
+
+  const ramMaxBytes =
+    item.limiteRam != null && Number.isFinite(item.limiteRam) && item.limiteRam >= 0
+      ? Math.round(item.limiteRam * 1024 ** 3)
+      : null;
+
+  let ramUsadaBytes: number | null = null;
+  if (ramMaxBytes != null && item.memPct != null && Number.isFinite(item.memPct)) {
+    ramUsadaBytes = Math.max(0, Math.min(ramMaxBytes, Math.round((ramMaxBytes * item.memPct) / 100)));
+  } else if (ramMaxBytes != null && item.memLivreMb != null && Number.isFinite(item.memLivreMb)) {
+    ramUsadaBytes = Math.max(0, Math.min(ramMaxBytes, Math.round(ramMaxBytes - item.memLivreMb * 1024 ** 2)));
+  }
+
+  const discoLivreBytes =
+    item.discoLivreGb != null && Number.isFinite(item.discoLivreGb) && item.discoLivreGb >= 0
+      ? Math.round(item.discoLivreGb * 1024 ** 3)
+      : null;
+
+  const forks =
+    item.trabalhosActivos != null && Number.isInteger(item.trabalhosActivos) && item.trabalhosActivos >= 0
+      ? item.trabalhosActivos
+      : null;
+
+  const rawMaxForks = item.maxForks ?? item.capacidade;
+  const maxForks =
+    rawMaxForks != null && Number.isInteger(rawMaxForks) && rawMaxForks >= 1
+      ? rawMaxForks
+      : null;
+
+  const heartbeatAgeMs =
+    item.idadeMs != null && Number.isFinite(item.idadeMs) && item.idadeMs >= 0
+      ? item.idadeMs
+      : null;
+
+  const validated = NormalizedNodeSnapshotSchema.safeParse({
+    id,
+    estado,
+    cpuPct,
+    ramUsadaBytes,
+    ramMaxBytes,
+    discoLivreBytes,
+    forks,
+    maxForks,
+    heartbeatAgeMs,
+    jobAtual: null,
+    atualizadoEmMs,
+  });
+
+  return validated.success ? validated.data : null;
+}
+
 /**
  * Normalizes a raw SSE frame (JSON string or parsed object) into a closed-whitelist `NodeSnapshot`.
+ * Accepts both direct `NodeSnapshotSchema` payloads and `ao-vivo-nos@1` envelopes from `bb-deploy`.
  * Fail-closed: returns `null` (discards frame) if size exceeds `MAX_SSE_FRAME_BYTES`,
  * JSON is malformed, any field is unknown, or any metric is out of bounds.
  */
-export function normalizar(frame: unknown): NodeSnapshot | null {
+export function normalizar(frame: unknown, expectedNodeId?: string): NodeSnapshot | null {
   let candidate: unknown;
   if (typeof frame === "string") {
     if (frame.length === 0 || Buffer.byteLength(frame, "utf8") > MAX_SSE_FRAME_BYTES) {
@@ -157,6 +338,11 @@ export function normalizar(frame: unknown): NodeSnapshot | null {
 
   if (candidate === null || typeof candidate !== "object" || Array.isArray(candidate)) {
     return null;
+  }
+
+  const record = candidate as Record<string, unknown>;
+  if (record.formato === "ao-vivo-nos@1" && Array.isArray(record.nos)) {
+    return normalizeAoVivoEnvelope(record, expectedNodeId);
   }
 
   const parsed = NodeSnapshotSchema.safeParse(candidate);
@@ -304,7 +490,7 @@ export function createNodesConnector(deps: NodesConnectorDeps): NodesConnector {
         return;
       }
 
-      const snapshot = normalizar(rawData);
+      const snapshot = normalizar(rawData, entry.config.id);
       if (snapshot === null) {
         entry.droppedFrames += 1;
         return;
