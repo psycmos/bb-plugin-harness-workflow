@@ -16,12 +16,18 @@ import {
 } from "./git-ops";
 import {
   CommandSpecSchema,
+  DEFAULT_PACKAGE_INSTALL_READBACK_PATHS,
   DeliveryExecutorSchema,
+  PackageInstallDeployStageSchema,
+  PackageInstallPreconditionsSchema,
   isSafeCommandArg,
   isSafeProgramName,
   type DeliveryExecutor,
+  type PackageInstallDeployStage,
+  type PackageInstallPreconditions,
   type ReleaseTrainRepoConfig,
 } from "./schema";
+import type { DeployProdTarget } from "../delivery-routing/schema";
 
 export interface ExecFileOptions {
   cwd?: string;
@@ -47,6 +53,7 @@ export interface TrainManifestPayload {
   version: 1;
   trainId: string;
   projectId: string;
+  domain: string | null;
   repo: string;
   targetBranch: string;
   remote: string;
@@ -61,6 +68,51 @@ export interface TrainManifestPayload {
     ownedPaths: readonly string[];
   }>;
   createdAt: string;
+}
+
+export type PackageInstallPreconditionFailure =
+  | "checksum_unverified"
+  | "defesa_missing"
+  | "active_jobs_running"
+  | "backup_missing"
+  | "readback_not_verified"
+  | "active_runs_present";
+
+export interface PackageInstallPreconditionsContext {
+  projectId: string;
+  repo: string;
+  trainId: string;
+  manifestPath: string;
+  domain: string | null;
+  preconditions: PackageInstallPreconditions;
+}
+
+export interface PackageInstallPreconditionsSnapshot {
+  checksumVerified: boolean;
+  defesaPresent: boolean;
+  activeJobsCount: number;
+  backupVerified: boolean;
+  runsActivosEmpty: boolean;
+}
+
+export interface PackageInstallPreconditionsEvaluation {
+  readonly ok: boolean;
+  readonly missing: PackageInstallPreconditionFailure[];
+  readonly transientOnly: boolean;
+}
+
+export interface PackageInstallReadbackContext {
+  projectId: string;
+  repo: string;
+  trainId: string;
+  readbackPaths: readonly string[];
+  domain: string | null;
+}
+
+export interface PackageInstallReadbackResult {
+  ok: boolean;
+  failedPaths?: string[];
+  error?: string;
 }
 
 export interface SpawnThreadInput {
@@ -149,6 +201,12 @@ export interface ExecutorDeps {
   ensurePullRequest?: (
     input: EnsurePullRequestInput,
   ) => Promise<EnsurePullRequestResult> | EnsurePullRequestResult;
+  checkPackageInstallPreconditions?: (
+    ctx: PackageInstallPreconditionsContext,
+  ) => Promise<PackageInstallPreconditionsSnapshot> | PackageInstallPreconditionsSnapshot;
+  verifyPackageInstallReadback?: (
+    ctx: PackageInstallReadbackContext,
+  ) => Promise<PackageInstallReadbackResult> | PackageInstallReadbackResult;
   nowMs?: () => number;
   classifyVerifyFailure?: (
     result: ExecFileResult,
@@ -182,6 +240,7 @@ export interface TrainDeliveryResult {
   status: TrainDeliveryStatus;
   executorKind: DeliveryExecutor["kind"];
   trainId: string;
+  domain?: string | null;
   includedLotIds: string[];
   evictedLotIds: string[];
   deferredLotIds: string[];
@@ -195,6 +254,9 @@ export interface TrainDeliveryResult {
   durationMs: number;
   pullRequests?: PullRequestDeliveryRef[];
   externalRef?: string;
+  preconditionFailures?: PackageInstallPreconditionFailure[];
+  rollbackAttempted?: boolean;
+  rollbackSucceeded?: boolean;
   error?: string;
 }
 
@@ -356,11 +418,218 @@ export function buildGraphFlowEventKey(repo: string, lots: readonly TrainLotInpu
   return `train:${repoHash}:${digestsHash}`;
 }
 
+const TRANSIENT_PRECONDITION_FAILURES = new Set<PackageInstallPreconditionFailure>([
+  "active_jobs_running",
+  "active_runs_present",
+]);
+
+/**
+ * Evaluates `package-install` preconditions fail-closed.
+ * Every required guard must be explicitly `true` (and `activeJobsCount === 0`, `runsActivosEmpty === true`).
+ */
+export function evaluatePackageInstallPreconditions(
+  snapshot: PackageInstallPreconditionsSnapshot,
+  rawPolicy?: Partial<PackageInstallPreconditions>,
+): PackageInstallPreconditionsEvaluation {
+  const policy = PackageInstallPreconditionsSchema.parse({
+    requireChecksumFile: true,
+    requireDefesa: true,
+    requireZeroActiveJobs: true,
+    requireBackup: true,
+    readbackPaths: [...DEFAULT_PACKAGE_INSTALL_READBACK_PATHS],
+    rollbackProgram: null,
+    ...(rawPolicy ?? {}),
+  });
+
+  const missing: PackageInstallPreconditionFailure[] = [];
+  if (policy.requireChecksumFile && snapshot.checksumVerified !== true) {
+    missing.push("checksum_unverified");
+  }
+  if (policy.requireDefesa && snapshot.defesaPresent !== true) {
+    missing.push("defesa_missing");
+  }
+  if (
+    policy.requireZeroActiveJobs &&
+    (!Number.isInteger(snapshot.activeJobsCount) || snapshot.activeJobsCount !== 0)
+  ) {
+    missing.push("active_jobs_running");
+  }
+  if (policy.requireBackup && snapshot.backupVerified !== true) {
+    missing.push("backup_missing");
+  }
+  if (snapshot.runsActivosEmpty !== true) {
+    missing.push("active_runs_present");
+  }
+
+  return {
+    ok: missing.length === 0,
+    missing,
+    transientOnly: missing.length > 0 && missing.every((item) => TRANSIENT_PRECONDITION_FAILURES.has(item)),
+  };
+}
+
+/**
+ * Converts a resolved `DeployProdTarget` (`package-install`) from `ProjectDeliveryRouting`
+ * into a validated Release Train `PackageInstallDeployStage`. Fails closed on any other kind.
+ */
+export function packageInstallStageFromDeployProdTarget(
+  target: DeployProdTarget,
+): PackageInstallDeployStage {
+  if (target.kind !== "package-install") {
+    throw new Error(
+      `Cannot build package-install deploy stage from deploy-prod target kind "${target.kind}"`,
+    );
+  }
+  return PackageInstallDeployStageSchema.parse({
+    kind: "package-install",
+    program: target.program,
+    args: [...target.args],
+    timeoutMs: target.timeoutMs,
+    preconditions: {
+      ...target.preconditions,
+      readbackPaths: [...target.preconditions.readbackPaths],
+    },
+  });
+}
+
+export interface ExecutePackageInstallDeployParams {
+  projectId: string;
+  repo: string;
+  trainId: string;
+  manifestPath: string;
+  domain: string | null;
+  stage: PackageInstallDeployStage;
+  deps?: ExecutorDeps;
+  assertLockHeld?: () => void;
+}
+
+export interface PackageInstallDeployResult {
+  status: "delivered" | "parked-external" | "failed";
+  preconditionFailures?: PackageInstallPreconditionFailure[];
+  rollbackAttempted?: boolean;
+  rollbackSucceeded?: boolean;
+  error?: string;
+}
+
+async function preflightPackageInstallStage(
+  params: ExecutePackageInstallDeployParams,
+): Promise<PackageInstallDeployResult | null> {
+  const stage = PackageInstallDeployStageSchema.parse(params.stage);
+  if (!isSafeProgramName(stage.program) || !stage.args.every(isSafeCommandArg)) {
+    return { status: "failed", error: "Unsafe package-install command rejected" };
+  }
+  if (!params.deps?.checkPackageInstallPreconditions) {
+    return { status: "failed", error: "package-install preconditions probe is not configured" };
+  }
+  if (stage.preconditions.readbackPaths.length > 0 && !params.deps?.verifyPackageInstallReadback) {
+    return { status: "failed", error: "package-install readback probe is not configured" };
+  }
+
+  params.assertLockHeld?.();
+  const snapshot = await params.deps.checkPackageInstallPreconditions({
+    projectId: params.projectId,
+    repo: params.repo,
+    trainId: params.trainId,
+    manifestPath: params.manifestPath,
+    domain: params.domain,
+    preconditions: stage.preconditions,
+  });
+  const evaluation = evaluatePackageInstallPreconditions(snapshot, stage.preconditions);
+  if (!evaluation.ok) {
+    return {
+      status: evaluation.transientOnly ? "parked-external" : "failed",
+      preconditionFailures: evaluation.missing,
+      error: `package-install preconditions failed: ${evaluation.missing.join(", ")}`,
+    };
+  }
+  return null;
+}
+
+/**
+ * Executes the `deploy-prod: package-install` stage fail-closed:
+ * 1. Validates command safety, preconditions probe, and readback probe.
+ * 2. Evaluates preconditions (checksum, DEFESA, zero active jobs, backup, empty active runs).
+ * 3. Runs `stage.program` with `manifestPath`.
+ * 4. Runs post-install readback verification on `readbackPaths`.
+ * 5. Triggers `rollbackProgram` if install or readback fails.
+ */
+export async function executePackageInstallDeploy(
+  params: ExecutePackageInstallDeployParams,
+  options?: { skipPreflight?: boolean },
+): Promise<PackageInstallDeployResult> {
+  const stage = PackageInstallDeployStageSchema.parse(params.stage);
+  const execFile = params.deps?.execFile ?? defaultExecFile;
+
+  if (!options?.skipPreflight) {
+    const preflightFailure = await preflightPackageInstallStage(params);
+    if (preflightFailure) return preflightFailure;
+  }
+
+  const runRollbackIfConfigured = async (): Promise<{
+    rollbackAttempted?: boolean;
+    rollbackSucceeded?: boolean;
+  }> => {
+    const rbProgram = stage.preconditions.rollbackProgram;
+    if (!rbProgram || !isSafeProgramName(rbProgram)) {
+      return {};
+    }
+    const rbRes = await execFile(rbProgram, [params.manifestPath], {
+      cwd: params.repo,
+      timeoutMs: stage.timeoutMs,
+    });
+    return {
+      rollbackAttempted: true,
+      rollbackSucceeded: rbRes.status === 0,
+    };
+  };
+
+  params.assertLockHeld?.();
+  const execRes = await execFile(stage.program, [...stage.args, params.manifestPath], {
+    cwd: params.repo,
+    timeoutMs: stage.timeoutMs,
+  });
+  if (execRes.status !== 0) {
+    const rb = await runRollbackIfConfigured();
+    return {
+      ...rb,
+      status: execRes.timedOut ? "parked-external" : "failed",
+      error: execRes.stderr.trim() || execRes.stdout.trim() || `package-install exited ${execRes.status}`,
+    };
+  }
+
+  if (stage.preconditions.readbackPaths.length > 0 && params.deps?.verifyPackageInstallReadback) {
+    params.assertLockHeld?.();
+    const readback = await params.deps.verifyPackageInstallReadback({
+      projectId: params.projectId,
+      repo: params.repo,
+      trainId: params.trainId,
+      readbackPaths: stage.preconditions.readbackPaths,
+      domain: params.domain,
+    });
+    if (!readback.ok) {
+      const rb = await runRollbackIfConfigured();
+      return {
+        ...rb,
+        status: "failed",
+        preconditionFailures: ["readback_not_verified"],
+        error:
+          readback.error ??
+          (readback.failedPaths?.length
+            ? `package-install readback failed: ${readback.failedPaths.join(", ")}`
+            : "package-install readback verification failed"),
+      };
+    }
+  }
+
+  return { status: "delivered" };
+}
+
 function buildManifestPayload(params: ExecuteTrainDeliveryParams, nowMs: number): TrainManifestPayload {
   return {
     version: 1,
     trainId: params.trainId,
     projectId: params.projectId,
+    domain: params.config.domain ?? null,
     repo: params.repo,
     targetBranch: params.config.targetBranch,
     remote: params.config.remote,
@@ -1529,23 +1798,18 @@ export async function executeTrainDelivery(
     };
   }
 
-  if (executor.kind === "deterministic-git") {
-    return executeDeterministicGit(params, {
-      execFile,
-      gitRunner,
-      nowMs,
-      classifyVerifyFailure,
-      ensurePullRequest,
-    });
-  }
-
   const startedAt = nowMs();
   const manifest = buildManifestPayload(params, startedAt);
   const { manifestPath, cleanupDir } = ensureManifestFile(manifest, params.manifestPath);
 
+  const deployStage = params.config.deployProd
+    ? PackageInstallDeployStageSchema.parse(params.config.deployProd)
+    : null;
+
   const baseResult = {
     executorKind: executor.kind,
     trainId: params.trainId,
+    domain: params.config.domain ?? null,
     includedLotIds: params.lots.map((lot) => lot.id),
     evictedLotIds: [] as string[],
     deferredLotIds: [] as string[],
@@ -1559,6 +1823,72 @@ export async function executeTrainDelivery(
   };
 
   try {
+    // Fail-closed preflight for deploy-prod: package-install BEFORE mutating or promoting.
+    if (deployStage) {
+      const preflightFailure = await preflightPackageInstallStage({
+        projectId: params.projectId,
+        repo: params.repo,
+        trainId: params.trainId,
+        manifestPath,
+        domain: params.config.domain ?? null,
+        stage: deployStage,
+        deps: params.deps,
+        assertLockHeld: params.assertLockHeld,
+      });
+      if (preflightFailure) {
+        return {
+          ...baseResult,
+          status: preflightFailure.status,
+          includedLotIds: [],
+          preconditionFailures: preflightFailure.preconditionFailures,
+          durationMs: Math.max(0, nowMs() - startedAt),
+          error: preflightFailure.error,
+        };
+      }
+    }
+
+    if (executor.kind === "deterministic-git") {
+      const res = await executeDeterministicGit(params, {
+        execFile,
+        gitRunner,
+        nowMs,
+        classifyVerifyFailure,
+        ensurePullRequest,
+      });
+      if (res.status === "delivered" && deployStage) {
+        const deployRes = await executePackageInstallDeploy(
+          {
+            projectId: params.projectId,
+            repo: params.repo,
+            trainId: params.trainId,
+            manifestPath,
+            domain: params.config.domain ?? null,
+            stage: deployStage,
+            deps: { ...params.deps, execFile },
+            assertLockHeld: params.assertLockHeld,
+          },
+          { skipPreflight: true },
+        );
+        if (deployRes.status !== "delivered") {
+          return {
+            ...res,
+            domain: params.config.domain ?? null,
+            status: deployRes.status,
+            includedLotIds: [],
+            preconditionFailures: deployRes.preconditionFailures,
+            rollbackAttempted: deployRes.rollbackAttempted,
+            rollbackSucceeded: deployRes.rollbackSucceeded,
+            durationMs: Math.max(0, nowMs() - startedAt),
+            error: deployRes.error,
+          };
+        }
+      }
+      return {
+        ...res,
+        domain: params.config.domain ?? null,
+      };
+    }
+
     if (executor.kind === "ephemeral-integrator-thread") {
       if (!params.deps?.spawnThread) {
         return {
@@ -1667,6 +1997,33 @@ export async function executeTrainDelivery(
         durationMs: Math.max(0, nowMs() - startedAt),
         error: execRes.stderr.trim() || execRes.stdout.trim() || `external command exited ${execRes.status}`,
       };
+    }
+    if (deployStage) {
+      const deployRes = await executePackageInstallDeploy(
+        {
+          projectId: params.projectId,
+          repo: params.repo,
+          trainId: params.trainId,
+          manifestPath,
+          domain: params.config.domain ?? null,
+          stage: deployStage,
+          deps: { ...params.deps, execFile },
+          assertLockHeld: params.assertLockHeld,
+        },
+        { skipPreflight: true },
+      );
+      if (deployRes.status !== "delivered") {
+        return {
+          ...baseResult,
+          status: deployRes.status,
+          includedLotIds: [],
+          preconditionFailures: deployRes.preconditionFailures,
+          rollbackAttempted: deployRes.rollbackAttempted,
+          rollbackSucceeded: deployRes.rollbackSucceeded,
+          durationMs: Math.max(0, nowMs() - startedAt),
+          error: deployRes.error,
+        };
+      }
     }
     const localSync = params.config.postReleaseLocalSync.enabled
       ? syncLocalCheckoutFfOnly({
