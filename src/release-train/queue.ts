@@ -4,6 +4,7 @@ import { existsSync, lstatSync, mkdirSync, readFileSync, realpathSync, renameSyn
 import { dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
 import {
   checkUntrustedLotsWithoutVerify,
+  selectUnitGateBatch,
   executeTrainDelivery,
   type ExecutorDeps,
   type PullRequestDeliveryRef,
@@ -1305,7 +1306,18 @@ export function createReleaseTrainEngine(options: ReleaseTrainEngineOptions) {
 
       // decision.action === "dispatch"
       const batchIds = new Set(decision.batch.map((lot) => lot.id));
-      const batchLots = state.pendingLots.filter((lot) => batchIds.has(lot.id));
+      const dispatchedLots = state.pendingLots.filter((lot) => batchIds.has(lot.id));
+      // HAR-602: na porta unitária (modo auto) entrega-se 1 PR de cada vez, sem agrupar.
+      const batchLots =
+        config.mode === "auto"
+          ? selectUnitGateBatch({
+              repo: input.repo,
+              baseSha: resolveBaseSha(input.repo, targetBranch, config.remote, input.baseSha),
+              lots: dispatchedLots,
+              config,
+              gitRunner,
+            })
+          : dispatchedLots;
       const batchDomain = normalizeQueueDomain(batchLots[0]?.domain) ?? normalizeQueueDomain(config.domain);
       const effectiveConfig: ReleaseTrainRepoConfig =
         batchDomain !== config.domain ? { ...config, domain: batchDomain } : config;
@@ -1912,6 +1924,15 @@ export function createReleaseTrainEngine(options: ReleaseTrainEngineOptions) {
         normalizeQueueDomain(routingStore?.projects[pid]?.domain);
       const repo = reg?.repo ?? "";
       const targetBranch = reg?.targetBranch ?? cfg.targetBranch;
+      // HAR-602: o modo mostrado é o efectivo (o menor entre dono e `.bb/release-train.json`), não só o do dono.
+      let effectiveMode = cfg.mode;
+      if (repo) {
+        try {
+          effectiveMode = resolveEffectiveRepoConfig(cfg, loadRepoReleaseTrainFile(repo)).config.mode;
+        } catch {
+          // ficheiro do repositório ilegível: mantém o modo do dono (o motor recusa-o ao avaliar)
+        }
+      }
       const state = repo
         ? loadOrInitState(pid, reg?.projectName ?? pid, repo, targetBranch)
         : {
@@ -1964,7 +1985,7 @@ export function createReleaseTrainEngine(options: ReleaseTrainEngineOptions) {
 
       const effectivePaused = cfg.paused || state.paused;
       const effectiveState: RepoTrainRuntimeState =
-        cfg.mode === "off"
+        effectiveMode === "off"
           ? "idle"
           : effectivePaused
             ? "paused"
@@ -1976,7 +1997,7 @@ export function createReleaseTrainEngine(options: ReleaseTrainEngineOptions) {
         domain: entryDomain ?? normalizeQueueDomain(state.domain),
         repo,
         targetBranch,
-        mode: cfg.mode,
+        mode: effectiveMode,
         state: effectiveState,
         collected: visibleLots.length,
         maxLots: cfg.window.maxLots,
