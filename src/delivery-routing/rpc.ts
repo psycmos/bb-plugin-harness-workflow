@@ -33,26 +33,45 @@ export interface RoutingRpcHandlers {
   routing_config_upsert(input: RoutingConfigUpsertInput): Promise<DeliveryRoutingStoreV1>;
 }
 
-export function createRoutingRpcHandlers(service: DeliveryRoutingService): RoutingRpcHandlers {
-  let mutationTail: Promise<unknown> = Promise.resolve();
+const serializedServices = new WeakSet<object>();
 
-  function runSerializedMutation<T>(fn: () => Promise<T>): Promise<T> {
-    const next = mutationTail.then(fn, fn);
-    mutationTail = next.then(
+/**
+ * Wraps a routing service so every mutation (RPC, CLI, UI) goes through one shared queue.
+ * Idempotent: wrapping an already-wrapped service returns it unchanged.
+ */
+export function serializeRoutingService(service: DeliveryRoutingService): DeliveryRoutingService {
+  if (serializedServices.has(service)) return service;
+  let tail: Promise<unknown> = Promise.resolve();
+  function run<T>(fn: () => Promise<T>): Promise<T> {
+    const next = tail.then(fn, fn);
+    tail = next.then(
       () => undefined,
       () => undefined,
     );
     return next;
   }
+  const wrapped: DeliveryRoutingService = {
+    getStore: () => service.getStore(),
+    getProject: (id) => service.getProject(id),
+    resolve: (input) => service.resolve(input),
+    upsertProject: (input) => run(() => service.upsertProject(input)),
+    setProfileTarget: (input) => run(() => service.setProfileTarget(input)),
+    deleteProject: (input) => run(() => service.deleteProject(input)),
+  };
+  serializedServices.add(wrapped);
+  return wrapped;
+}
 
+export function createRoutingRpcHandlers(service: DeliveryRoutingService): RoutingRpcHandlers {
+  const shared = serializeRoutingService(service);
   return {
     async routing_config_get(_input: null): Promise<DeliveryRoutingStoreV1> {
-      return service.getStore();
+      return shared.getStore();
     },
 
     async routing_config_upsert(input: RoutingConfigUpsertInput): Promise<DeliveryRoutingStoreV1> {
       const parsed = RoutingConfigUpsertInputSchema.parse(input);
-      return runSerializedMutation(() => service.upsertProject(parsed));
+      return shared.upsertProject(parsed);
     },
   };
 }

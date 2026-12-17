@@ -54,6 +54,7 @@ import {
   createDeliveryRoutingService,
   createRoutingRpcHandlers,
   routingRpcContract,
+  serializeRoutingService,
   type DeliveryRoutingService,
 } from "./src/delivery-routing";
 
@@ -3345,7 +3346,7 @@ export function createHarnessService({
     store: nodesStore,
     connector: nodesConnector,
   });
-  const deliveryRoutingService = deliveryRouting ?? createDeliveryRoutingService(sharedKv);
+  const deliveryRoutingService = serializeRoutingService(deliveryRouting ?? createDeliveryRoutingService(sharedKv));
   const routingRpcHandlers = createRoutingRpcHandlers(deliveryRoutingService);
 
   const capacityTimerScheduler: IntakeTimerScheduler =
