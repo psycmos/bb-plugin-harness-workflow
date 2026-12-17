@@ -660,7 +660,8 @@ export async function collectPrLots(params: CollectPrLotsParams): Promise<Collec
     }
 
     // 9. Optional up-to-date branch check (disabled by default, Bors style)
-    if (prSource.requireUpToDateBranch) {
+    // HAR-602: na porta unitária (skipVerifyIfUpToDate) um PR desactualizado nunca entra: sem composição nem verificação composta.
+    if (prSource.requireUpToDateBranch || prSource.skipVerifyIfUpToDate) {
       const targetSha = resolveFreshRemoteTargetSha();
       if (!targetSha) {
         markStaleIfPending(pr.number);
@@ -681,7 +682,7 @@ export async function collectPrLots(params: CollectPrLotsParams): Promise<Collec
           makeEviction(
             pr,
             "branch-behind-target",
-            `PR #${pr.number} head ${headSha} is behind ${config.targetBranch} (${targetSha})`,
+            `PR #${pr.number} head ${headSha} is behind ${config.targetBranch} (${targetSha}); merge ${config.targetBranch} into the branch, wait for "${prSource.requiredStatus}" on the new head and re-apply the label "${prSource.label}"`,
             prSource,
           ),
         );

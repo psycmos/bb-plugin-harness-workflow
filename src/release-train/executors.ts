@@ -1,6 +1,6 @@
 import { execFileSync } from "node:child_process";
 import { createHash } from "node:crypto";
-import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, unlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { planNextBisectionStep, type BisectHistory, type BisectLot } from "./bisect";
@@ -278,6 +278,77 @@ export function isUntrustedTrainLot(lot: TrainLotInput): boolean {
   return false;
 }
 
+/**
+ * HAR-602 · porta de fusão unitária. Activa só com `prSource.enabled` + `prSource.skipVerifyIfUpToDate`.
+ * Neste modo o comboio não agrupa, não verifica o composto e não bissecta: 1 PR de GitHub cujo
+ * `pr-verde` já foi confirmado na ponta exacta (pr-source) funde se, e só se, a ponta contém a base.
+ */
+export function isUnitGateMode(config: ReleaseTrainRepoConfig): boolean {
+  return config.prSource.enabled && config.prSource.skipVerifyIfUpToDate;
+}
+
+function isGithubPrLot(lot: TrainLotInput): boolean {
+  const candidate = lot as TrainLotInput & { source?: { kind?: unknown } | null };
+  return candidate.source?.kind === "github-pr";
+}
+
+/** `true` quando a entrega pode saltar a verificação composta (1 PR, ponta contém a base). */
+export function isUnitGateDelivery(params: {
+  repo: string;
+  baseSha: string;
+  lots: readonly TrainLotInput[];
+  config: ReleaseTrainRepoConfig;
+  gitRunner: GitRunner;
+}): boolean {
+  if (!isUnitGateMode(params.config) || params.lots.length !== 1) return false;
+  const lot = params.lots[0];
+  if (!lot || !isGithubPrLot(lot) || !isUntrustedTrainLot(lot)) return false;
+  return lotContainsBase(params.repo, params.baseSha, lot, params.gitRunner);
+}
+
+function lotContainsBase(repo: string, baseSha: string, lot: TrainLotInput, gitRunner: GitRunner): boolean {
+  return gitRunner(repo, ["merge-base", "--is-ancestor", baseSha, lot.headSha]).status === 0;
+}
+
+/**
+ * Escolhe o único PR a entregar na porta unitária: o 1.º (por ordem de fila) cuja ponta já contém a base;
+ * se nenhum contém, devolve o 1.º para que o guarda recuse com a razão `unit-gate-pr-behind-target`.
+ */
+export function selectUnitGateBatch<T extends TrainLotInput>(params: {
+  repo: string;
+  baseSha: string;
+  lots: readonly T[];
+  config: ReleaseTrainRepoConfig;
+  gitRunner: GitRunner;
+}): T[] {
+  if (!isUnitGateMode(params.config) || params.config.verifyCommand === null || params.lots.length <= 1) {
+    return [...params.lots];
+  }
+  const prLots = params.lots.filter((lot) => isGithubPrLot(lot) && isUntrustedTrainLot(lot));
+  if (prLots.length !== params.lots.length) return [...params.lots];
+  const ready = prLots.find((lot) => lotContainsBase(params.repo, params.baseSha, lot, params.gitRunner));
+  return [ready ?? prLots[0]!];
+}
+
+function checkUnitGate(params: {
+  repo: string;
+  baseSha: string;
+  lots: readonly TrainLotInput[];
+  config: ReleaseTrainRepoConfig;
+  gitRunner: GitRunner;
+}): { blocked: boolean; reason: string | null } {
+  if (!isUnitGateMode(params.config)) return { blocked: false, reason: null };
+  if (!params.lots.some((lot) => isGithubPrLot(lot) && isUntrustedTrainLot(lot))) {
+    return { blocked: false, reason: null };
+  }
+  if (params.lots.length !== 1) return { blocked: true, reason: "unit-gate-single-pr-only" };
+  const lot = params.lots[0];
+  if (!lot || !lotContainsBase(params.repo, params.baseSha, lot, params.gitRunner)) {
+    return { blocked: true, reason: "unit-gate-pr-behind-target" };
+  }
+  return { blocked: false, reason: null };
+}
+
 export function checkUntrustedLotsWithoutVerify(params: {
   repo: string;
   baseSha: string;
@@ -285,8 +356,11 @@ export function checkUntrustedLotsWithoutVerify(params: {
   config: ReleaseTrainRepoConfig;
   gitRunner: GitRunner;
 }): { blocked: boolean; reason: string | null } {
-  if (params.lots.length === 0 || params.config.verifyCommand !== null) {
+  if (params.lots.length === 0) {
     return { blocked: false, reason: null };
+  }
+  if (params.config.verifyCommand !== null) {
+    return checkUnitGate(params);
   }
   const hasUntrusted = params.lots.some(isUntrustedTrainLot);
   if (!hasUntrusted) {
@@ -675,6 +749,33 @@ function resolveRefSha(repo: string, ref: string, gitRunner: GitRunner): string 
   return null;
 }
 
+const DEPENDENCY_MANIFESTS = ["package.json", "package-lock.json", "pnpm-lock.yaml", "yarn.lock", "bun.lock", "bun.lockb"] as const;
+
+/**
+ * HAR-602: o worktree de verificação nasce sem `node_modules`. Liga o do repositório, mas só quando os ficheiros
+ * de dependências do composto são byte a byte iguais aos do repositório (senão a verificação correria com
+ * dependências erradas): nesse caso não liga nada e o `verifyCommand` falha de forma visível.
+ */
+function linkRepoDependencies(repo: string, verifyDir: string): boolean {
+  const source = join(repo, "node_modules");
+  const target = join(verifyDir, "node_modules");
+  if (!existsSync(source) || existsSync(target)) return false;
+  for (const name of DEPENDENCY_MANIFESTS) {
+    const inRepo = join(repo, name);
+    const inVerify = join(verifyDir, name);
+    const repoHas = existsSync(inRepo);
+    const verifyHas = existsSync(inVerify);
+    if (repoHas !== verifyHas) return false;
+    if (repoHas && !readFileSync(inRepo).equals(readFileSync(inVerify))) return false;
+  }
+  try {
+    symlinkSync(source, target, "dir");
+    return true;
+  } catch {
+    return false;
+  }
+}
+
 async function runVerifyOnComposite(params: {
   repo: string;
   compositeSha: string;
@@ -705,6 +806,7 @@ async function runVerifyOnComposite(params: {
       };
     }
     worktreeAdded = true;
+    linkRepoDependencies(params.repo, verifyDir);
     return await params.execFile(cmd.program, cmd.args, {
       cwd: verifyDir,
       timeoutMs: cmd.timeoutMs,
@@ -712,6 +814,14 @@ async function runVerifyOnComposite(params: {
       includedLotIds: params.includedLots.map((lot) => lot.id),
     });
   } finally {
+    if (verifyDir) {
+      try {
+        const nm = join(verifyDir, "node_modules");
+        if (lstatSync(nm).isSymbolicLink()) unlinkSync(nm);
+      } catch {
+        // sem node_modules ligado
+      }
+    }
     if (worktreeAdded && verifyDir) {
       params.gitRunner(params.repo, ["worktree", "remove", "--force", verifyDir]);
     }
@@ -1092,7 +1202,15 @@ async function executeDeterministicGit(
     };
   }
 
-  if (config.verifyCommand) {
+  // HAR-602: porta unitária — o `pr-verde` da ponta exacta já provou este conteúdo; como a ponta contém a
+  // base, a árvore composta tem de ser idêntica à do PR. Se não for, volta à verificação composta (reserva).
+  const unitGate =
+    config.verifyCommand !== null &&
+    isUnitGateDelivery({ repo, baseSha, lots: activeLots, config, gitRunner: deps.gitRunner }) &&
+    deps.gitRunner(repo, ["rev-parse", "--verify", "--quiet", `${activeLots[0]!.headSha}^{tree}`]).stdout.trim().toLowerCase() ===
+      compositeTree;
+
+  if (config.verifyCommand && !unitGate) {
     verifyAttempts += 1;
     const initialVerify = await runVerifyOnComposite({
       repo,
