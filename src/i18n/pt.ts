@@ -12,6 +12,7 @@ export const pt: Messages = {
   },
   tabs: {
     overview: "Resumo",
+    cockpit: "Cockpit",
     teamAndTemplates: "Equipa & Templates",
     shadowDecider: "Decisor Sombra",
     capacityAndGuard: "Capacidade & Guarda",

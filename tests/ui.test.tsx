@@ -456,6 +456,7 @@ function createBackend(options: {
       attentionItems = attentionItems.filter((entry) => entry.status === "open");
       return { removed, summary: attentionSummary() };
     }),
+    nodes_status: vi.fn(() => ({ nodes: [], revision: 0 })),
     ...(options.capacityService ? {
       capacity_status: vi.fn((input: { hostId?: string } | null) => options.capacityService!.capacity_status(input)),
       capacity_update: vi.fn((input: never) => options.capacityService!.capacity_update(input)),
@@ -730,10 +731,13 @@ describe("Harness Workflow navPanel", () => {
     });
   });
 
-  it("renders the header, six accessible tabs and the standalone overview", async () => {
+  it("renders the header, seven accessible tabs and the standalone overview", async () => {
     const view = await mount(createBackend());
     const tablist = view.getByRole("tablist");
-    expect(within(tablist).getAllByRole("tab")).toHaveLength(6);
+    const tabs = within(tablist).getAllByRole("tab");
+    expect(tabs).toHaveLength(7);
+    expect(tabs[1]).toHaveTextContent("Cockpit");
+    expect(within(tablist).getByRole("tab", { name: "Cockpit" })).toBeInTheDocument();
     expect(within(tablist).getByRole("tab", { name: "Projects" })).toBeInTheDocument();
     expect(within(tablist).getByRole("tab", { name: "Parameters & Contracts" })).toBeInTheDocument();
     expect(within(tablist).getByRole("tab", { selected: true })).toHaveTextContent("Overview");
@@ -801,6 +805,18 @@ describe("Harness Workflow navPanel", () => {
     await waitFor(() => expect(view.getByText("Por instalar")).toBeInTheDocument());
     fireEvent.click(view.getByTestId("locale-en"));
     await waitFor(() => expect(view.getByRole("tab", { selected: true })).toHaveTextContent("Overview"));
+  });
+
+  it("opens the Cockpit tab inside HarnessShell and renders the Cockpit panel", async () => {
+    const view = await mount(createBackend());
+    openTab(view, "cockpit");
+    expect(view.getByTestId("tab-button-cockpit")).toHaveAttribute("aria-selected", "true");
+    const panel = view.getByRole("tabpanel");
+    const cockpit = await within(panel).findByTestId("tab-cockpit");
+    expect(within(cockpit).getByText(en.cockpit.title)).toBeInTheDocument();
+    expect(within(cockpit).getByTestId("cockpit-summary-capacity")).toBeInTheDocument();
+    expect(within(cockpit).getByTestId("cockpit-nodes-panel")).toBeInTheDocument();
+    expect(within(cockpit).getByTestId("cockpit-release-train")).toBeInTheDocument();
   });
 
   it("uses the full-height root layout", async () => {
@@ -1675,7 +1691,7 @@ describe("Capacity & Guard", () => {
     expect(within(card).getByText(/works without account-pool-balanced/)).toBeInTheDocument();
   });
 
-  it("wires HostCapacityPanel inside CapacityGuardTab to server RPCs with 6 tabs, partial telemetry, ready/paused/draining modes and revision conflict on drain", async () => {
+  it("wires HostCapacityPanel inside CapacityGuardTab to server RPCs with 7 tabs, partial telemetry, ready/paused/draining modes and revision conflict on drain", async () => {
     const values = new Map<string, unknown>();
     const kv: KvLike = {
       async get<T>(key: string) { return values.get(key) as T | undefined; },
@@ -1717,8 +1733,8 @@ describe("Capacity & Guard", () => {
     const backend = createBackend({ capacityService });
     const view = await mount(backend);
 
-    // No 7th tab: HostCapacityPanel lives inside Capacity & Guard
-    expect(view.getAllByRole("tab")).toHaveLength(6);
+    // HostCapacityPanel remains inside Capacity & Guard alongside the 7 top-level tabs
+    expect(view.getAllByRole("tab")).toHaveLength(7);
 
     openTab(view, "guard");
     const tabPanel = view.getByRole("tabpanel");

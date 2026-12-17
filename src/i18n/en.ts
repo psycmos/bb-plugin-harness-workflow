@@ -12,6 +12,7 @@ export const en = {
   },
   tabs: {
     overview: "Overview",
+    cockpit: "Cockpit",
     teamAndTemplates: "Team & Templates",
     shadowDecider: "Shadow Decider",
     capacityAndGuard: "Capacity & Guard",
