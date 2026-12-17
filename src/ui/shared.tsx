@@ -62,6 +62,11 @@ import type {
   NodesStoreV1,
 } from "../server/nodes-store";
 import type { NodesStatusInput, NodesStatusResponse } from "../server/nodes-rpc";
+import type {
+  DeliveryRoutingStoreV1,
+  ProjectDeliveryRouting,
+} from "../delivery-routing/schema";
+import type { RoutingConfigUpsertInput } from "../delivery-routing/rpc";
 export type {
   NodeConnectionState,
   NodeCurrentJob,
@@ -75,6 +80,9 @@ export type {
   NodesStoreV1,
   NodesStatusInput,
   NodesStatusResponse,
+  DeliveryRoutingStoreV1,
+  ProjectDeliveryRouting,
+  RoutingConfigUpsertInput,
 };
 
 export const HARNESS_NODES_CHANNEL = "harness-nodes";
@@ -535,6 +543,8 @@ export type HarnessRpcContract = {
   readonly nodes_status: Method<NodesStatusInput, NodesStatusResponse>;
   readonly nodes_config_get: Method<null, NodesStoreV1>;
   readonly nodes_config_upsert: Method<NodesConfigUpsertInput, NodesStoreV1>;
+  readonly routing_config_get: Method<null, DeliveryRoutingStoreV1>;
+  readonly routing_config_upsert: Method<RoutingConfigUpsertInput, DeliveryRoutingStoreV1>;
 };
 
 export function useHarnessRpc() {
@@ -1423,6 +1433,96 @@ export function useReleaseTrainConfig() {
           ...(expectedRevision !== undefined ? { expectedRevision } : {}),
         }),
       ),
+  };
+}
+
+/**
+ * Fail-open hook wiring `routing_config_get` and `routing_config_upsert` to ProjectsTab.
+ * Preserves optimistic CAS revision and degrades silently when the RPC is unavailable.
+ */
+export function useDeliveryRoutingConfig() {
+  const { rpc, m } = useHarness();
+  const [store, setStore] = useState<DeliveryRoutingStoreV1 | null>(null);
+  const [unavailable, setUnavailable] = useState(true);
+  const [busy, setBusy] = useState(false);
+  const [error, setError] = useState<string | null>(null);
+  const [revisionConflict, setRevisionConflict] = useState(false);
+  const [tick, setTick] = useState(0);
+
+  useEffect(() => {
+    let active = true;
+    Promise.resolve()
+      .then(() => rpc.call("routing_config_get", null))
+      .then(
+        (value) => {
+          if (!active) return;
+          setStore(value);
+          setUnavailable(false);
+          setError(null);
+          setRevisionConflict(false);
+        },
+        () => {
+          if (!active) return;
+          setUnavailable(true);
+        },
+      );
+    return () => { active = false; };
+  }, [rpc, tick]);
+
+  const onChanged = useCallback((payload: unknown) => {
+    const topic = payload && typeof payload === "object" && "topic" in payload ? payload.topic : null;
+    if (topic === "delivery-routing") setTick((value) => value + 1);
+  }, []);
+  useRealtime("harness-changed", onChanged);
+
+  const expectedRevision = store?.revision;
+
+  const saveProject = useCallback(
+    async (
+      bbProjectId: string,
+      routing: ProjectDeliveryRouting,
+      revisionOverride?: number,
+    ): Promise<boolean> => {
+      setBusy(true);
+      setError(null);
+      setRevisionConflict(false);
+      const rev = revisionOverride ?? expectedRevision;
+      try {
+        const next = await Promise.resolve().then(() =>
+          rpc.call("routing_config_upsert", {
+            bbProjectId,
+            routing,
+            ...(rev !== undefined ? { expectedRevision: rev } : {}),
+          }),
+        );
+        setStore(next);
+        setUnavailable(false);
+        return true;
+      } catch (cause) {
+        if (isRevisionConflictError(cause)) {
+          setRevisionConflict(true);
+          setError(m.deliveryRouting.status.revisionConflict);
+        } else {
+          setError(errorMessage(cause));
+        }
+        return false;
+      } finally {
+        setBusy(false);
+      }
+    },
+    [rpc, expectedRevision, m.deliveryRouting.status.revisionConflict],
+  );
+
+  return {
+    store,
+    revision: expectedRevision ?? null,
+    projects: store?.projects ?? null,
+    unavailable,
+    busy,
+    error,
+    revisionConflict,
+    refresh: () => setTick((value) => value + 1),
+    saveProject,
   };
 }
 

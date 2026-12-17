@@ -8,6 +8,7 @@ import {
   buildReleaseTrainSettingsLabels,
   inputClass,
   selectClass,
+  useDeliveryRoutingConfig,
   useDiscoveryProjects,
   useHarness,
   useReleaseTrainConfig,
@@ -15,7 +16,9 @@ import {
   type DiscoveryProjectView,
   type Locale,
   type Messages,
+  type ProjectDeliveryRouting,
 } from "./shared";
+import { DeliveryRoutingSettings } from "./DeliveryRoutingSettings";
 import {
   ReleaseTrainSettings,
   type TrainCapabilities,
@@ -78,11 +81,25 @@ export interface ProjectSkillsController {
   onPreview?: (projectId: string, draft: ProjectDraft) => void;
 }
 
+export interface DeliveryRoutingController {
+  revision: number;
+  projects: Readonly<Record<string, ProjectDeliveryRouting>>;
+  busy: boolean;
+  error: string | null;
+  revisionConflict?: boolean;
+  onSaveProject: (
+    bbProjectId: string,
+    routing: ProjectDeliveryRouting,
+    expectedRevision: number,
+  ) => Promise<boolean> | void;
+}
+
 export interface ProjectsViewProps {
   locale: Locale;
   m: Messages;
   discovery: DiscoveryController;
   releaseTrain: ReleaseTrainController | null;
+  deliveryRouting?: DeliveryRoutingController | null;
   projectSkills?: ProjectSkillsController;
   selectedProjectId?: string | null;
   onSelectProject?: (projectId: string) => void;
@@ -344,6 +361,7 @@ export function ProjectsView({
   m,
   discovery,
   releaseTrain,
+  deliveryRouting,
   projectSkills,
   selectedProjectId,
   onSelectProject,
@@ -486,6 +504,23 @@ export function ProjectsView({
             </section>
           ) : null}
 
+          {deliveryRouting ? (
+            <section aria-label={m.deliveryRouting.title} data-testid="project-delivery-routing-section">
+              <DeliveryRoutingSettings
+                projectId={selected.id}
+                routing={deliveryRouting.projects[selected.id] ?? null}
+                revision={deliveryRouting.revision}
+                busy={deliveryRouting.busy}
+                error={deliveryRouting.error}
+                revisionConflict={deliveryRouting.revisionConflict}
+                labels={m.deliveryRouting}
+                onSave={(routing, expectedRevision) =>
+                  deliveryRouting.onSaveProject(selected.id, routing, expectedRevision)
+                }
+              />
+            </section>
+          ) : null}
+
           <div data-testid="project-skills-section">
             <Panel title={<h3>{m.skillEditors.projectTitle}</h3>}>
               {projectSkills?.error ? <ErrorLine message={projectSkills.error} /> : null}
@@ -542,6 +577,7 @@ export function ProjectsTab({ projectSkills }: { projectSkills?: ProjectSkillsCo
   const { m, locale } = useHarness();
   const discovery = useDiscoveryProjects();
   const rt = useReleaseTrainConfig();
+  const dr = useDeliveryRoutingConfig();
   const releaseTrain: ReleaseTrainController | null =
     rt.config === null
       ? null
@@ -553,12 +589,24 @@ export function ProjectsTab({ projectSkills }: { projectSkills?: ProjectSkillsCo
           onSaveProject: rt.saveProject,
           onResetProject: rt.resetProject,
         };
+  const deliveryRouting: DeliveryRoutingController | null =
+    dr.unavailable || dr.store === null
+      ? null
+      : {
+          revision: dr.store.revision,
+          projects: dr.store.projects,
+          busy: dr.busy,
+          error: dr.error,
+          revisionConflict: dr.revisionConflict,
+          onSaveProject: dr.saveProject,
+        };
   return (
     <ProjectsView
       locale={locale}
       m={m}
       discovery={discovery}
       releaseTrain={releaseTrain}
+      deliveryRouting={deliveryRouting}
       projectSkills={projectSkills}
     />
   );

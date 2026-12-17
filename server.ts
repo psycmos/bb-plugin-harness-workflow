@@ -50,7 +50,12 @@ import {
 import { createNodesStore, type NodesStore } from "./src/server/nodes-store";
 import { createNodesConnector, type NodeRealtimeEvent, type NodesConnector } from "./src/server/nodes-conector";
 import { createNodesRpcHandlers, nodesRpcContract } from "./src/server/nodes-rpc";
-import { createDeliveryRoutingService, type DeliveryRoutingService } from "./src/delivery-routing";
+import {
+  createDeliveryRoutingService,
+  createRoutingRpcHandlers,
+  routingRpcContract,
+  type DeliveryRoutingService,
+} from "./src/delivery-routing";
 
 import {
   buildHandoverBriefing, ContextOperationKindSchema, evaluateContextBudget, summarizeWatchdog,
@@ -1162,6 +1167,7 @@ export const rpcContract = defineRpcContract({
     output: capacityDecideResultSchema,
   },
   ...nodesRpcContract,
+  ...routingRpcContract,
 });
 
 type RpcInput<K extends keyof typeof rpcContract> = z.input<(typeof rpcContract)[K]["input"]>;
@@ -3340,6 +3346,7 @@ export function createHarnessService({
     connector: nodesConnector,
   });
   const deliveryRoutingService = deliveryRouting ?? createDeliveryRoutingService(sharedKv);
+  const routingRpcHandlers = createRoutingRpcHandlers(deliveryRoutingService);
 
   const capacityTimerScheduler: IntakeTimerScheduler =
     capacityDeps?.timerScheduler ?? createServerOneShotTimerScheduler();
@@ -7426,6 +7433,7 @@ export function createHarnessService({
       return capacityService.capacity_decide(input);
     },
     ...nodesRpcHandlers,
+    ...routingRpcHandlers,
   };
 
   const capacitySampleIntervalMs = Math.max(
