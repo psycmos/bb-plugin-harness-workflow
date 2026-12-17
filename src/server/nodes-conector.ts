@@ -204,6 +204,9 @@ function mapAoVivoEstado(
     case "ocupado":
       return "ocupado";
     case "drenando":
+    case "degradado":
+      // NodeStateSchema mantém o conjunto fechado de 5 estados consumidos pela UI/i18n;
+      // "degradado" (bb-deploy ao-vivo-nos@1) partilha a severidade de alerta alto ("high") com "drenando".
       return "drenando";
     case "offline":
     case "desconhecido":

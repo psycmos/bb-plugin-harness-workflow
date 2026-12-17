@@ -235,6 +235,40 @@ describe("normalizar (lista fechada de campos)", () => {
       nos: [{ id: "node-x", estado: "desconhecido" }],
     }, "node-x");
     expect(unknownState?.estado).toBe("offline");
+
+    const degradedState = normalizar({
+      formato: "ao-vivo-nos@1",
+      em: "2026-12-17T11:05:00.000Z",
+      totalNos: 1,
+      truncado: false,
+      omitidos: 0,
+      nos: [
+        {
+          id: "worker-a",
+          estado: "degradado",
+          fresco: true,
+          cpuPct: 88.5,
+          memPct: 75,
+          trabalhosActivos: 1,
+          capacidade: 4,
+          limiteRam: 8,
+          idadeMs: 250,
+        },
+      ],
+    }, "worker-a");
+    expect(degradedState).toEqual({
+      id: "worker-a",
+      estado: "drenando",
+      cpuPct: 88.5,
+      ramMaxBytes: 8_589_934_592,
+      ramUsadaBytes: 6_442_450_944,
+      discoLivreBytes: null,
+      forks: 1,
+      maxForks: 4,
+      heartbeatAgeMs: 250,
+      jobAtual: null,
+      atualizadoEmMs: Date.parse("2026-12-17T11:05:00.000Z"),
+    });
   });
 
   it("rejeita fail-closed envelope ao-vivo-nos@1 malformado, timestamp em inválido ou sem correspondência inequívoca", () => {
@@ -538,6 +572,108 @@ describe("createNodesConnector (SSE -> bb.realtime.publish)", () => {
     );
     expect(snapshotEvents).toHaveLength(1);
     expect(snapshotEvents[0].payload.droppedFrames).toBe(0);
+
+    connector.stop();
+  });
+
+  it("actualiza o snapshot na transição SSE de pronto para degradado sem descartar o frame", async () => {
+    const published: Array<{ channel: string; payload: NodeRealtimeEvent }> = [];
+    const nodeUrl = `http://${ip(192, 168, 5, 23)}:8120`;
+    const readyEnvelope = JSON.stringify({
+      formato: "ao-vivo-nos@1",
+      em: "2026-12-17T12:10:00.000Z",
+      totalNos: 1,
+      truncado: false,
+      omitidos: 0,
+      nos: [
+        {
+          id: "worker-a",
+          estado: "pronto",
+          fresco: true,
+          cpuPct: 15,
+          memPct: 25,
+          trabalhosActivos: 0,
+          capacidade: 4,
+          limiteRam: 8,
+          idadeMs: 200,
+        },
+      ],
+    });
+    const degradedEnvelope = JSON.stringify({
+      formato: "ao-vivo-nos@1",
+      em: "2026-12-17T12:10:05.000Z",
+      totalNos: 1,
+      truncado: false,
+      omitidos: 0,
+      nos: [
+        {
+          id: "worker-a",
+          estado: "degradado",
+          fresco: true,
+          cpuPct: 91,
+          memPct: 80,
+          trabalhosActivos: 1,
+          capacidade: 4,
+          limiteRam: 8,
+          idadeMs: 350,
+        },
+      ],
+    });
+
+    const fetchImpl: typeof fetch = vi.fn(async () =>
+      makeSseResponse(
+        [
+          `id: deg-1\nevent: nos\ndata: ${readyEnvelope}\n\n`,
+          `id: deg-2\nevent: nos\ndata: ${degradedEnvelope}\n\n`,
+        ],
+        { keepOpen: true },
+      ),
+    );
+
+    const connector = createNodesConnector({
+      fetchImpl,
+      publish: (channel, payload) => published.push({ channel, payload }),
+      now: () => 9500,
+    });
+
+    connector.syncNodes([
+      {
+        id: "worker-a",
+        origem: "bb-deploy",
+        url: nodeUrl,
+        projectos: ["harness"],
+        enabled: true,
+      },
+    ]);
+
+    await vi.waitFor(() => {
+      const status = connector.getStatus("worker-a");
+      expect(status.nodes[0]?.snapshot?.estado).toBe("drenando");
+    });
+
+    const status = connector.getStatus("worker-a");
+    expect(status.nodes[0]?.droppedFrames).toBe(0);
+    expect(status.nodes[0]?.snapshot).toEqual({
+      id: "worker-a",
+      estado: "drenando",
+      cpuPct: 91,
+      ramMaxBytes: 8_589_934_592,
+      ramUsadaBytes: 6_871_947_674,
+      discoLivreBytes: null,
+      forks: 1,
+      maxForks: 4,
+      heartbeatAgeMs: 350,
+      jobAtual: null,
+      atualizadoEmMs: Date.parse("2026-12-17T12:10:05.000Z"),
+    });
+
+    const snapshotEvents = published.filter(
+      (entry) => entry.channel === HARNESS_NODES_CHANNEL && entry.payload.kind === "snapshot",
+    );
+    expect(snapshotEvents).toHaveLength(2);
+    expect(snapshotEvents[0].payload.snapshot?.estado).toBe("livre");
+    expect(snapshotEvents[1].payload.snapshot?.estado).toBe("drenando");
+    expect(snapshotEvents[1].payload.droppedFrames).toBe(0);
 
     connector.stop();
   });
