@@ -47,6 +47,38 @@ import type {
 } from "./ReleaseTrainSettings";
 import type { ProfilePatch, ProfileStoreV1 } from "../server/project-profiles";
 import type { PublicSkillEntry } from "../server/skill-catalog";
+import type {
+  NodeConnectionState,
+  NodeCurrentJob,
+  NodeRealtimeEvent,
+  NodeRuntimeStatus,
+  NodeSnapshot,
+  NodeState,
+  NodeStepState,
+} from "../server/nodes-conector";
+import type {
+  NodeConfig,
+  NodesConfigUpsertInput,
+  NodesStoreV1,
+} from "../server/nodes-store";
+import type { NodesStatusInput, NodesStatusResponse } from "../server/nodes-rpc";
+export type {
+  NodeConnectionState,
+  NodeCurrentJob,
+  NodeRealtimeEvent,
+  NodeRuntimeStatus,
+  NodeSnapshot,
+  NodeState,
+  NodeStepState,
+  NodeConfig,
+  NodesConfigUpsertInput,
+  NodesStoreV1,
+  NodesStatusInput,
+  NodesStatusResponse,
+};
+
+export const HARNESS_NODES_CHANNEL = "harness-nodes";
+export const HARNESS_CAPACITY_CHANNEL = "harness-capacity";
 import { SkillRefSchema, type SkillPolicyRoleKey, type SkillsRequestV1, type SkillsResultV1 } from "../engine/skill-policy";
 import type { ProjectDraft, ProjectSkillsData, ResolvedSkill, SkillOption } from "./SkillEditors";
 import { Card, CardContent, CardHeader, CardTitle } from "../../components/ui/card";
@@ -449,6 +481,12 @@ export interface HostCapacityAdapter {
   status: (input?: { hostId?: string } | null) => Promise<CapacityStatusResponse | null>;
   update: (input: CapacityUpdateInput) => Promise<CapacityStatusResponse>;
   control: (input: CapacityControlInput) => Promise<CapacityStatusResponse>;
+  subscribe?: (listener: (payload: unknown) => void) => () => void;
+}
+
+export interface NodesAdapter {
+  status: (input?: NodesStatusInput) => Promise<NodesStatusResponse | null>;
+  subscribe?: (listener: (event: NodeRealtimeEvent) => void) => () => void;
 }
 
 export type HarnessRpcContract = {
@@ -494,6 +532,9 @@ export type HarnessRpcContract = {
   readonly capacity_status: Method<{ hostId?: string } | null, CapacityStatusResponse>;
   readonly capacity_update: Method<CapacityUpdateInput, CapacityStatusResponse>;
   readonly capacity_control: Method<CapacityControlInput, CapacityStatusResponse>;
+  readonly nodes_status: Method<NodesStatusInput, NodesStatusResponse>;
+  readonly nodes_config_get: Method<null, NodesStoreV1>;
+  readonly nodes_config_upsert: Method<NodesConfigUpsertInput, NodesStoreV1>;
 };
 
 export function useHarnessRpc() {
@@ -554,6 +595,11 @@ export interface HarnessContextValue {
   setWatchdog: Dispatch<SetStateAction<WatchdogResult | null>>;
   setAttention: Dispatch<SetStateAction<AttentionListResult | null>>;
   report: (cause: unknown) => void;
+  subscribeCapacityEvents: (listener: (payload: unknown) => void) => () => void;
+  subscribeNodeEvents: (listener: (event: NodeRealtimeEvent) => void) => () => void;
+  refreshCapacity: () => void;
+  capacityTick: number;
+  nodesTick: number;
 }
 
 const HarnessContext = createContext<HarnessContextValue | null>(null);
@@ -580,6 +626,10 @@ export function HarnessProvider({ children }: { children: ReactNode }) {
   const [tick, setTick] = useState(0);
   const [watchdogTick, setWatchdogTick] = useState(0);
   const [overviewTick, setOverviewTick] = useState(0);
+  const [capacityTick, setCapacityTick] = useState(0);
+  const [nodesTick, setNodesTick] = useState(0);
+  const capacityListenersRef = useRef<Set<(payload: unknown) => void>>(new Set());
+  const nodeListenersRef = useRef<Set<(event: NodeRealtimeEvent) => void>>(new Set());
 
   useEffect(() => {
     let active = true;
@@ -674,12 +724,61 @@ export function HarnessProvider({ children }: { children: ReactNode }) {
   }, [bump]);
   const onChanged = useCallback((payload: unknown) => {
     const topic = payload && typeof payload === "object" && "topic" in payload ? payload.topic : null;
+    if (topic === "capacity") {
+      setCapacityTick((value) => value + 1);
+      return;
+    }
+    if (topic === "nodes") {
+      setNodesTick((value) => value + 1);
+      return;
+    }
     if (topic === "watchdog") setWatchdogTick((value) => value + 1);
     if (topic === "watchdog" || topic === "dispatch" || topic === "compliance") {
       setOverviewTick((value) => value + 1);
     } else bump();
   }, [bump]);
   useRealtime("harness-changed", onChanged);
+
+  const onCapacityRealtime = useCallback((payload: unknown) => {
+    if (capacityListenersRef.current.size > 0) {
+      for (const listener of capacityListenersRef.current) {
+        listener(payload);
+      }
+    }
+    if (!isCapacityStatusPayload(payload)) {
+      setCapacityTick((value) => value + 1);
+    }
+  }, []);
+  useRealtime(HARNESS_CAPACITY_CHANNEL, onCapacityRealtime);
+
+  const onNodesRealtime = useCallback((payload: unknown) => {
+    if (!isNodeRealtimeEventPayload(payload)) {
+      setNodesTick((value) => value + 1);
+      return;
+    }
+    for (const listener of nodeListenersRef.current) {
+      listener(payload);
+    }
+  }, []);
+  useRealtime(HARNESS_NODES_CHANNEL, onNodesRealtime);
+
+  const subscribeCapacityEvents = useCallback((listener: (payload: unknown) => void) => {
+    capacityListenersRef.current.add(listener);
+    return () => {
+      capacityListenersRef.current.delete(listener);
+    };
+  }, []);
+
+  const subscribeNodeEvents = useCallback((listener: (event: NodeRealtimeEvent) => void) => {
+    nodeListenersRef.current.add(listener);
+    return () => {
+      nodeListenersRef.current.delete(listener);
+    };
+  }, []);
+
+  const refreshCapacity = useCallback(() => {
+    setCapacityTick((value) => value + 1);
+  }, []);
 
   const setLocale = useCallback(async (next: Locale) => {
     setLocaleState(next);
@@ -714,7 +813,8 @@ export function HarnessProvider({ children }: { children: ReactNode }) {
     rpc, locale, m: getMessages(locale), overview, team, decisor, guard, guardStatus, watchdog, watchdogLoadError, attention, attentionError, error,
     refresh, setLocale, setOverview, setTeam, setDecisor, setGuard, setWatchdog, setAttention, report,
     policyPatch, setPolicyPatch, policyBusy, writeExecutionPolicy,
-  }), [rpc, locale, overview, team, decisor, guard, guardStatus, watchdog, watchdogLoadError, attention, attentionError, error, refresh, setLocale, report, policyPatch, policyBusy, writeExecutionPolicy]);
+    subscribeCapacityEvents, subscribeNodeEvents, refreshCapacity, capacityTick, nodesTick,
+  }), [rpc, locale, overview, team, decisor, guard, guardStatus, watchdog, watchdogLoadError, attention, attentionError, error, refresh, setLocale, report, policyPatch, policyBusy, writeExecutionPolicy, subscribeCapacityEvents, subscribeNodeEvents, refreshCapacity, capacityTick, nodesTick]);
 
   return <HarnessContext.Provider value={value}>{children}</HarnessContext.Provider>;
 }
@@ -833,6 +933,34 @@ function isRevisionConflictError(cause: unknown): boolean {
   return /revision_conflict|revision|conflict/i.test(errorMessage(cause));
 }
 
+function isCapacityStatusPayload(payload: unknown): payload is CapacityStatusResponse {
+  if (!payload || typeof payload !== "object") return false;
+  const candidate = payload as Partial<CapacityStatusResponse>;
+  return (
+    candidate.version === 1
+    && typeof candidate.hostId === "string"
+    && typeof candidate.revision === "number"
+    && candidate.policy !== null
+    && typeof candidate.policy === "object"
+    && candidate.queue !== null
+    && typeof candidate.queue === "object"
+    && candidate.limits !== null
+    && typeof candidate.limits === "object"
+  );
+}
+
+function isNodeRealtimeEventPayload(payload: unknown): payload is NodeRealtimeEvent {
+  if (!payload || typeof payload !== "object") return false;
+  const candidate = payload as Partial<NodeRealtimeEvent>;
+  return (
+    (candidate.kind === "snapshot" || candidate.kind === "state")
+    && typeof candidate.nodeId === "string"
+    && typeof candidate.connectionState === "string"
+    && typeof candidate.droppedFrames === "number"
+    && typeof candidate.emittedAtMs === "number"
+  );
+}
+
 /**
  * Fail-open host capacity hook compatible with CP-API (`capacity_status`, `capacity_update`, `capacity_control`).
  * Accepts an injectable `adapter` for isolated tests or defaults to the Harness RPC client.
@@ -859,6 +987,7 @@ export function useHostCapacity(adapter?: HostCapacityAdapter) {
   const [revisionConflict, setRevisionConflict] = useState(false);
   const [tick, setTick] = useState(0);
   const writing = useRef(false);
+  const initialCapacityTick = useRef(harness?.capacityTick ?? 0);
 
   const readStatus = useCallback(async () => {
     if (!effectiveAdapter) {
@@ -919,6 +1048,32 @@ export function useHostCapacity(adapter?: HostCapacityAdapter) {
     return () => { active = false; };
   }, [effectiveAdapter, tick]);
 
+  // Silent background re-read when `harness-changed` emits `{ topic: "capacity" }`.
+  useEffect(() => {
+    const nextTick = harness?.capacityTick ?? 0;
+    if (adapter || nextTick === initialCapacityTick.current) return;
+    initialCapacityTick.current = nextTick;
+    if (!writing.current) {
+      void readStatus();
+    }
+  }, [adapter, harness?.capacityTick, readStatus]);
+
+  // Live subscription to `harness-capacity` (or custom adapter.subscribe).
+  useEffect(() => {
+    const subscribe = adapter?.subscribe ?? harness?.subscribeCapacityEvents;
+    if (!subscribe) return;
+    return subscribe((payload) => {
+      if (writing.current) return;
+      if (isCapacityStatusPayload(payload)) {
+        setStatus(payload);
+        setUnavailable(false);
+        setLoading(false);
+      } else {
+        void readStatus();
+      }
+    });
+  }, [adapter, harness, readStatus]);
+
   const refresh = useCallback(() => {
     setError(null);
     setRevisionConflict(false);
@@ -974,6 +1129,145 @@ export function useHostCapacity(adapter?: HostCapacityAdapter) {
     refresh,
     update,
     control,
+  };
+}
+
+/**
+ * Fail-open deploy nodes status hook wired to `nodes_status` RPC and live `harness-nodes` realtime events.
+ * Preserves the last known snapshot when a node disconnects so the UI can show last-seen freshness.
+ */
+export function useNodesStatus(adapter?: NodesAdapter) {
+  const harness = useOptionalHarness();
+  const rpc = harness?.rpc;
+  const effectiveAdapter = useMemo<NodesAdapter | null>(() => {
+    if (adapter) return adapter;
+    if (!rpc) return null;
+    return {
+      status: (input = null) => Promise.resolve().then(() => rpc.call("nodes_status", input)),
+    };
+  }, [adapter, rpc]);
+
+  const [nodes, setNodes] = useState<NodeRuntimeStatus[] | null>(null);
+  const nodesRef = useRef<NodeRuntimeStatus[] | null>(null);
+  const [revision, setRevision] = useState<number | null>(null);
+  const [loading, setLoading] = useState(true);
+  const [unavailable, setUnavailable] = useState(false);
+  const [tick, setTick] = useState(0);
+  const initialNodesTick = useRef(harness?.nodesTick ?? 0);
+
+  const applyNodes = useCallback((next: NodeRuntimeStatus[] | null) => {
+    nodesRef.current = next;
+    setNodes(next);
+  }, []);
+
+  const readStatus = useCallback(async () => {
+    if (!effectiveAdapter) {
+      applyNodes(null);
+      setUnavailable(true);
+      setLoading(false);
+      return null;
+    }
+    try {
+      const next = await effectiveAdapter.status(null);
+      if (next === null || next === undefined) {
+        applyNodes(null);
+        setUnavailable(true);
+        return null;
+      }
+      applyNodes(next.nodes);
+      setRevision(next.revision);
+      setUnavailable(false);
+      return next;
+    } catch {
+      applyNodes(null);
+      setUnavailable(true);
+      return null;
+    } finally {
+      setLoading(false);
+    }
+  }, [effectiveAdapter, applyNodes]);
+
+  useEffect(() => {
+    let active = true;
+    setLoading(true);
+    if (!effectiveAdapter) {
+      applyNodes(null);
+      setUnavailable(true);
+      setLoading(false);
+      return () => { active = false; };
+    }
+    Promise.resolve()
+      .then(() => effectiveAdapter.status(null))
+      .then(
+        (next) => {
+          if (!active) return;
+          if (next === null || next === undefined) {
+            applyNodes(null);
+            setUnavailable(true);
+          } else {
+            applyNodes(next.nodes);
+            setRevision(next.revision);
+            setUnavailable(false);
+          }
+          setLoading(false);
+        },
+        () => {
+          if (!active) return;
+          applyNodes(null);
+          setUnavailable(true);
+          setLoading(false);
+        },
+      );
+    return () => { active = false; };
+  }, [effectiveAdapter, tick, applyNodes]);
+
+  useEffect(() => {
+    const nextTick = harness?.nodesTick ?? 0;
+    if (adapter || nextTick === initialNodesTick.current) return;
+    initialNodesTick.current = nextTick;
+    void readStatus();
+  }, [adapter, harness?.nodesTick, readStatus]);
+
+  useEffect(() => {
+    const subscribe = adapter?.subscribe ?? harness?.subscribeNodeEvents;
+    if (!subscribe) return;
+    return subscribe((event) => {
+      const current = nodesRef.current;
+      if (current === null || !current.some((item) => item.id === event.nodeId)) {
+        void readStatus();
+        return;
+      }
+      setNodes((prev) => {
+        if (prev === null) return prev;
+        const index = prev.findIndex((item) => item.id === event.nodeId);
+        if (index === -1) return prev;
+        const existing = prev[index];
+        const updated: NodeRuntimeStatus = {
+          ...existing,
+          connectionState: event.connectionState,
+          lastSeenAtMs: event.lastSeenAtMs ?? existing.lastSeenAtMs,
+          lastError: event.lastError,
+          droppedFrames: event.droppedFrames,
+          snapshot: event.snapshot ?? existing.snapshot,
+        };
+        const next = prev.slice();
+        next[index] = updated;
+        nodesRef.current = next;
+        return next;
+      });
+    });
+  }, [adapter, harness, readStatus]);
+
+  const refresh = useCallback(() => {
+    setTick((value) => value + 1);
+  }, []);
+
+  return {
+    nodes,
+    revision,
+    loading,
+    unavailable,
+    refresh,
   };
 }
 
