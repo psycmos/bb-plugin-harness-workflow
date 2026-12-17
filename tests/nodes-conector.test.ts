@@ -130,6 +130,176 @@ describe("normalizar (lista fechada de campos)", () => {
     expect(Buffer.byteLength(oversized, "utf8")).toBeGreaterThan(MAX_SSE_FRAME_BYTES);
     expect(normalizar(oversized)).toBeNull();
   });
+
+  it("normaliza envelope real ao-vivo-nos@1 com 3 nós para o nó esperado", () => {
+    const envelope = {
+      formato: "ao-vivo-nos@1",
+      em: "2026-12-17T10:30:00.000Z",
+      totalNos: 3,
+      truncado: false,
+      omitidos: 0,
+      nos: [
+        {
+          id: "bb-deploy (BUILD-SRV)",
+          estado: "pronto",
+          fresco: true,
+          cpuPct: 18.5,
+          load1: 0.72,
+          memPct: 25,
+          trabalhosActivos: 0,
+          capacidade: 4,
+          memLivreMb: 12_288,
+          discoLivreGb: 120.5,
+          maxForks: 6,
+          limiteCpu: 8,
+          limiteRam: 16,
+          idadeMs: 450,
+        },
+        {
+          id: "bb-worker",
+          estado: "ocupado",
+          fresco: true,
+          cpuPct: 75,
+          memPct: 50,
+          trabalhosActivos: 2,
+          capacidade: 4,
+          limiteRam: 8,
+          idadeMs: 900,
+        },
+        {
+          id: "tower",
+          estado: "offline",
+          fresco: false,
+          cpuPct: null,
+          memPct: null,
+          trabalhosActivos: null,
+          idadeMs: null,
+        },
+      ],
+    };
+
+    const snap = normalizar(JSON.stringify(envelope), "BUILD-SRV");
+    expect(snap).toEqual({
+      id: "BUILD-SRV",
+      estado: "livre",
+      cpuPct: 18.5,
+      ramMaxBytes: 17_179_869_184,
+      ramUsadaBytes: 4_294_967_296,
+      discoLivreBytes: 129_385_889_792,
+      forks: 0,
+      maxForks: 6,
+      heartbeatAgeMs: 450,
+      jobAtual: null,
+      atualizadoEmMs: Date.parse("2026-12-17T10:30:00.000Z"),
+    });
+  });
+
+  it("mapeia estado pronto com trabalhosActivos > 0 para ocupado e usa memLivreMb como fallback de ramUsadaBytes", () => {
+    const envelope = {
+      formato: "ao-vivo-nos@1",
+      em: "2026-12-17T11:00:00.000Z",
+      nos: [
+        {
+          id: "node-busy",
+          estado: "pronto",
+          fresco: true,
+          cpuPct: 64,
+          memPct: null,
+          memLivreMb: 2048,
+          trabalhosActivos: 2,
+          capacidade: 4,
+          limiteRam: 8,
+          idadeMs: 120,
+        },
+      ],
+    };
+
+    const snap = normalizar(envelope, "node-busy");
+    expect(snap).toEqual({
+      id: "node-busy",
+      estado: "ocupado",
+      cpuPct: 64,
+      ramMaxBytes: 8_589_934_592,
+      ramUsadaBytes: 6_442_450_944,
+      discoLivreBytes: null,
+      forks: 2,
+      maxForks: 4,
+      heartbeatAgeMs: 120,
+      jobAtual: null,
+      atualizadoEmMs: Date.parse("2026-12-17T11:00:00.000Z"),
+    });
+
+    const unknownState = normalizar({
+      formato: "ao-vivo-nos@1",
+      em: "2026-12-17T11:00:00.000Z",
+      nos: [{ id: "node-x", estado: "desconhecido" }],
+    }, "node-x");
+    expect(unknownState?.estado).toBe("offline");
+  });
+
+  it("rejeita fail-closed envelope ao-vivo-nos@1 malformado, timestamp em inválido ou sem correspondência inequívoca", () => {
+    expect(
+      normalizar(
+        {
+          formato: "ao-vivo-nos@1",
+          em: "not-a-timestamp",
+          nos: [{ id: "node-1", estado: "pronto" }],
+        },
+        "node-1",
+      ),
+    ).toBeNull();
+
+    expect(
+      normalizar(
+        {
+          formato: "ao-vivo-nos@1",
+          em: "2026-12-17T11:00:00.000Z",
+          secretLeak: "nope",
+          nos: [{ id: "node-1", estado: "pronto" }],
+        },
+        "node-1",
+      ),
+    ).toBeNull();
+
+    expect(
+      normalizar(
+        {
+          formato: "ao-vivo-nos@1",
+          em: "2026-12-17T11:00:00.000Z",
+          nos: [{ id: "node-1", estado: "estado-inventado" }],
+        },
+        "node-1",
+      ),
+    ).toBeNull();
+
+    expect(
+      normalizar(
+        {
+          formato: "ao-vivo-nos@1",
+          em: "2026-12-17T11:00:00.000Z",
+          nos: [
+            { id: "bb-deploy (BUILD-SRV-1)", estado: "pronto", fresco: true },
+            { id: "bb-deploy (BUILD-SRV-2)", estado: "pronto", fresco: true },
+          ],
+        },
+        "BUILD-SRV",
+      ),
+    ).toBeNull();
+
+    expect(
+      normalizar(
+        {
+          formato: "ao-vivo-nos@1",
+          em: "2026-12-17T11:00:00.000Z",
+          nos: [
+            { id: "worker-a", estado: "pronto", fresco: true },
+            { id: "worker-b", estado: "pronto", fresco: true },
+          ],
+        },
+        "outro-no",
+      ),
+    ).toBeNull();
+  });
 });
 
 describe("createNodesConnector (SSE -> bb.realtime.publish)", () => {
@@ -281,6 +451,94 @@ describe("createNodesConnector (SSE -> bb.realtime.publish)", () => {
     const status = connector.getStatus();
     expect(status.nodes[0]?.connectionState).toBe("error");
     expect(status.nodes[0]?.lastError).toMatch(/invalid_origin|protocol_not_http|http/i);
+    connector.stop();
+  });
+
+  it("consome stream SSE ao-vivo-nos@1 ligado ao id do nó e conta frames inválidos em droppedFrames", async () => {
+    const published: Array<{ channel: string; payload: NodeRealtimeEvent }> = [];
+    const nodeUrl = `http://${ip(192, 168, 5, 22)}:8120`;
+    const validEnvelope = JSON.stringify({
+      formato: "ao-vivo-nos@1",
+      em: "2026-12-17T12:00:00.000Z",
+      totalNos: 3,
+      truncado: false,
+      omitidos: 0,
+      nos: [
+        {
+          id: "bb-deploy (BUILD-SRV)",
+          estado: "pronto",
+          fresco: true,
+          cpuPct: 22.5,
+          memPct: 50,
+          trabalhosActivos: 0,
+          capacidade: 4,
+          limiteRam: 16,
+          discoLivreGb: 80,
+          idadeMs: 300,
+        },
+        { id: "bb-worker", estado: "ocupado", fresco: true, trabalhosActivos: 1 },
+        { id: "tower", estado: "offline", fresco: false },
+      ],
+    });
+    const invalidTimestampEnvelope = JSON.stringify({
+      formato: "ao-vivo-nos@1",
+      em: "invalid-date",
+      nos: [{ id: "bb-deploy (BUILD-SRV)", estado: "pronto", fresco: true }],
+    });
+
+    const fetchImpl: typeof fetch = vi.fn(async () =>
+      makeSseResponse(
+        [
+          `id: live-1\ndata: ${validEnvelope}\n\n`,
+          `id: live-2\ndata: ${invalidTimestampEnvelope}\n\n`,
+        ],
+        { keepOpen: true },
+      ),
+    );
+
+    const connector = createNodesConnector({
+      fetchImpl,
+      publish: (channel, payload) => published.push({ channel, payload }),
+      now: () => 9000,
+    });
+
+    connector.syncNodes([
+      {
+        id: "BUILD-SRV",
+        origem: "bb-deploy",
+        url: nodeUrl,
+        projectos: ["harness"],
+        enabled: true,
+      },
+    ]);
+
+    await vi.waitFor(() => {
+      const status = connector.getStatus("BUILD-SRV");
+      expect(status.nodes[0]?.snapshot?.estado).toBe("livre");
+      expect(status.nodes[0]?.droppedFrames).toBe(1);
+    });
+
+    const status = connector.getStatus("BUILD-SRV");
+    expect(status.nodes[0]?.snapshot).toEqual({
+      id: "BUILD-SRV",
+      estado: "livre",
+      cpuPct: 22.5,
+      ramMaxBytes: 17_179_869_184,
+      ramUsadaBytes: 8_589_934_592,
+      discoLivreBytes: 85_899_345_920,
+      forks: 0,
+      maxForks: 4,
+      heartbeatAgeMs: 300,
+      jobAtual: null,
+      atualizadoEmMs: Date.parse("2026-12-17T12:00:00.000Z"),
+    });
+
+    const snapshotEvents = published.filter(
+      (entry) => entry.channel === HARNESS_NODES_CHANNEL && entry.payload.kind === "snapshot",
+    );
+    expect(snapshotEvents).toHaveLength(1);
+    expect(snapshotEvents[0].payload.droppedFrames).toBe(0);
+
     connector.stop();
   });
 });
