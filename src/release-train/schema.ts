@@ -238,9 +238,10 @@ const SafeBranchNameSchema = nonBlank
 
 const SafeRemoteNameSchema = nonBlank
   .max(64)
-  .regex(/^[a-zA-Z0-9._-]+$/, "Remote name contains unsupported characters");
+  .regex(/^[a-zA-Z0-9][a-zA-Z0-9._-]*$/, "Remote name must start with an alphanumeric character and use only [a-zA-Z0-9._-]");
 
 export const ReleaseTrainModeSchema = z.enum(["off", "propose", "auto"]);
+export const ReleaseTrainConfigSourceSchema = z.enum(["target-ref", "worktree"]);
 
 export const LotRiskClassSchema = z.enum([
   "tests-only",
@@ -540,6 +541,7 @@ export const ReleaseTrainRepoConfigSchema = z.strictObject({
   domain: SafeIdentifierSchema.nullable().default(null),
   targetBranch: SafeBranchNameSchema.default("main"),
   remote: SafeRemoteNameSchema.default("origin"),
+  configSource: ReleaseTrainConfigSourceSchema.default("worktree"),
   deliveryExecutor: DeliveryExecutorSchema.default(() => ({ kind: "deterministic-git" as const })),
   integrationStrategy: IntegrationStrategySchema.default("streaming-train-pr"),
   postReleaseLocalSync: PostReleaseLocalSyncSchema.default(() => ({
@@ -633,6 +635,7 @@ export const ReleaseTrainPresetIdSchema = z.enum([
 ]);
 
 export type ReleaseTrainMode = z.infer<typeof ReleaseTrainModeSchema>;
+export type ReleaseTrainConfigSource = z.infer<typeof ReleaseTrainConfigSourceSchema>;
 export type LotRiskClass = z.infer<typeof LotRiskClassSchema>;
 export type CommandSpec = z.infer<typeof CommandSpecSchema>;
 export type PackageInstallPreconditions = z.infer<typeof PackageInstallPreconditionsSchema>;
@@ -1087,6 +1090,7 @@ export function resolveEffectiveRepoConfig(
     domain: effectiveDomain,
     targetBranch: owner.targetBranch,
     remote: owner.remote,
+    configSource: owner.configSource,
     window: effectiveWindow,
     risk: {
       ...owner.risk,
