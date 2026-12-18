@@ -1,6 +1,6 @@
-import { execFileSync } from "node:child_process";
+import { execFileSync, spawn } from "node:child_process";
 import { createHash, randomUUID } from "node:crypto";
-import { existsSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, unlinkSync, writeFileSync } from "node:fs";
+import { chmodSync, existsSync, lstatSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, symlinkSync, unlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { planNextBisectionStep, type BisectHistory, type BisectLot } from "./bisect";
@@ -34,8 +34,31 @@ import { matchesGlob } from "./window";
 export interface ExecFileOptions {
   cwd?: string;
   timeoutMs?: number;
+  killGraceMs?: number;
+  env?: NodeJS.ProcessEnv;
   compositeSha?: string;
   includedLotIds?: readonly string[];
+}
+
+export type CommandFailureReasonKind = "timeout" | "rc-nonzero" | "error";
+
+export interface CommandExecutionRecord {
+  stage: "verify" | "pre-merge-command" | "pre-merge-guard" | "external-command" | "package-install";
+  command: string;
+  program: string;
+  args: string[];
+  cwd: string;
+  rc: number;
+  durationMs: number;
+  reasonKind: CommandFailureReasonKind;
+  timedOut: boolean;
+  timeoutMs: number | null;
+  stdoutTail: string[];
+  stderrTail: string[];
+  logPath: string | null;
+  nodeVersion: string | null;
+  effectivePath: string | null;
+  atMs: number;
 }
 
 export interface ExecFileResult {
@@ -231,6 +254,7 @@ export interface ExecuteTrainDeliveryParams {
   lots: readonly TrainLotInput[];
   config: ReleaseTrainRepoConfig;
   manifestPath?: string;
+  logsDir?: string;
   deps?: ExecutorDeps;
   assertLockHeld?: () => void;
 }
@@ -276,6 +300,8 @@ export interface TrainDeliveryResult {
   externalRef?: string;
   preconditionFailures?: PackageInstallPreconditionFailure[];
   guardResults?: ReleaseTrainGuardExecutionResult[];
+  lastCommandExecution?: CommandExecutionRecord | null;
+  reuseStatusFallbackReason?: string | null;
   rollbackAttempted?: boolean;
   rollbackSucceeded?: boolean;
   error?: string;
@@ -316,6 +342,282 @@ function formatOutputTail(stdout: string, stderr: string, maxChars = 400): strin
     .join(" | ");
   if (cleaned.length <= maxChars) return cleaned;
   return `...${cleaned.slice(-maxChars)}`;
+}
+
+function formatCommandLine(program: string, args: readonly string[]): string {
+  return [program, ...args].join(" ").trim();
+}
+
+const REDACTED_MARKER = "[REDACTED]";
+const GITHUB_TOKEN_RE = /\b(?:gh[pousr]_[A-Za-z0-9_]{10,}|github_pat_[A-Za-z0-9_]{10,})\b/g;
+const URL_CREDENTIALS_RE = /(https?:\/\/)([^/\s:@]+:[^/\s@]+)(@)/gi;
+const AUTH_HEADER_RE = /(\bAuthorization\s*:\s*)(?:(?:Bearer|Basic|Token)\s+)?[^\s\r\n"']+/gi;
+const BEARER_TOKEN_RE = /(\bBearer\s+)[A-Za-z0-9._~+/=-]{8,}/gi;
+
+export function redactSecrets(
+  text: string,
+  options?: { env?: NodeJS.ProcessEnv; secretEnvNamePatterns?: readonly string[] },
+): string {
+  if (!text) return text;
+  let out = text
+    .replace(GITHUB_TOKEN_RE, REDACTED_MARKER)
+    .replace(URL_CREDENTIALS_RE, `$1${REDACTED_MARKER}$3`)
+    .replace(AUTH_HEADER_RE, `$1${REDACTED_MARKER}`)
+    .replace(BEARER_TOKEN_RE, `$1${REDACTED_MARKER}`);
+
+  const env = options?.env;
+  const patterns = options?.secretEnvNamePatterns ?? [];
+  if (env && patterns.length > 0) {
+    const compiled: RegExp[] = [];
+    for (const pat of patterns) {
+      try {
+        compiled.push(new RegExp(pat, "i"));
+      } catch {
+        // ignore invalid pattern
+      }
+    }
+    if (compiled.length > 0) {
+      const secretValues: string[] = [];
+      for (const [key, val] of Object.entries(env)) {
+        if (typeof val !== "string" || val.length < 6) continue;
+        if (compiled.some((re) => re.test(key))) {
+          secretValues.push(val);
+        }
+      }
+      secretValues.sort((a, b) => b.length - a.length);
+      for (const secret of secretValues) {
+        if (out.includes(secret)) {
+          out = out.split(secret).join(REDACTED_MARKER);
+        }
+      }
+    }
+  }
+  return out;
+}
+
+export function extractOutputTailLines(text: string, maxLines: number): string[] {
+  if (!text || maxLines <= 0) return [];
+  const lines = text
+    .replace(ANSI_ESCAPE_RE, "")
+    .replace(OUTPUT_CONTROL_RE, "")
+    .split(/\r?\n/);
+  while (lines.length > 0 && lines[lines.length - 1] === "") {
+    lines.pop();
+  }
+  if (lines.length === 0) return [];
+  return lines.slice(-maxLines).map((line) => (line.length > 500 ? `${line.slice(0, 497)}...` : line));
+}
+
+export function buildEffectiveCommandEnv(
+  config: ReleaseTrainRepoConfig,
+  baseEnv: NodeJS.ProcessEnv = process.env,
+): { env: NodeJS.ProcessEnv; effectivePath: string; customized: boolean } {
+  const hasPathPrepend = config.pathPrepend.length > 0;
+  const envEntries = Object.entries(config.commandEnv);
+  const hasCommandEnv = envEntries.length > 0;
+  const basePath = baseEnv.PATH ?? "";
+  if (!hasPathPrepend && !hasCommandEnv) {
+    return { env: { ...baseEnv }, effectivePath: basePath, customized: false };
+  }
+  const env: NodeJS.ProcessEnv = { ...baseEnv };
+  for (const [k, v] of envEntries) {
+    env[k] = v;
+  }
+  const currentPath = env.PATH ?? basePath;
+  const effectivePath = hasPathPrepend
+    ? [...config.pathPrepend, currentPath].filter(Boolean).join(":")
+    : currentPath;
+  if (hasPathPrepend) {
+    env.PATH = effectivePath;
+  }
+  return { env, effectivePath, customized: true };
+}
+
+function probeEffectiveNodeVersion(env: NodeJS.ProcessEnv): string | null {
+  try {
+    const out = execFileSync("node", ["--version"], {
+      env,
+      timeout: 3_000,
+      encoding: "utf8",
+      stdio: ["ignore", "pipe", "pipe"],
+      shell: false,
+    }).trim();
+    return out || null;
+  } catch {
+    return null;
+  }
+}
+
+let logSeqCounter = 0;
+
+function writeCommandExecutionLog(params: {
+  logsDir: string;
+  stage: CommandExecutionRecord["stage"];
+  trainId: string;
+  lotIds: readonly string[];
+  command: string;
+  cwd: string;
+  rc: number;
+  reasonKind: CommandFailureReasonKind;
+  durationMs: number;
+  timeoutMs: number | null;
+  nodeVersion: string | null;
+  effectivePath: string | null;
+  stdout: string;
+  stderr: string;
+  maxBytes: number;
+  maxFiles: number;
+  atMs: number;
+}): string | null {
+  try {
+    mkdirSync(params.logsDir, { recursive: true });
+    logSeqCounter = (logSeqCounter + 1) % 1_000_000;
+    const safeTrain = params.trainId.replace(/[^a-zA-Z0-9._-]/g, "_").slice(0, 48);
+    const safeStage = params.stage.replace(/[^a-zA-Z0-9._-]/g, "_");
+    const fileName = `${String(params.atMs).padStart(15, "0")}-${String(logSeqCounter).padStart(6, "0")}-${safeStage}-${safeTrain}.log`;
+    const filePath = join(params.logsDir, fileName);
+
+    const header = [
+      `stage: ${params.stage}`,
+      `timestamp: ${new Date(params.atMs).toISOString()}`,
+      `trainId: ${params.trainId}`,
+      `lots: ${params.lotIds.join(", ") || "-"}`,
+      `command: ${params.command}`,
+      `cwd: ${params.cwd}`,
+      `rc: ${params.rc}`,
+      `reason: ${params.reasonKind}`,
+      `durationMs: ${params.durationMs}`,
+      `timeoutMs: ${params.timeoutMs ?? "none"}`,
+      `nodeVersion: ${params.nodeVersion ?? "unknown"}`,
+      `effectivePath: ${params.effectivePath ?? ""}`,
+      "",
+    ].join("\n");
+
+    const body = `--- STDOUT ---\n${params.stdout}\n--- STDERR ---\n${params.stderr}\n`;
+    const full = `${header}${body}`;
+    let payload = Buffer.from(full, "utf8");
+    const maxBytes = Math.max(4096, params.maxBytes);
+    if (payload.byteLength > maxBytes) {
+      const headerBuf = Buffer.from(header, "utf8");
+      const marker = `\n[... truncado: excedeu limite de ${maxBytes} bytes ...]\n`;
+      const markerBuf = Buffer.from(marker, "utf8");
+      const remaining = maxBytes - headerBuf.byteLength - markerBuf.byteLength;
+      if (remaining > 64) {
+        const bodyBuf = Buffer.from(body, "utf8");
+        const tailBuf = bodyBuf.subarray(Math.max(0, bodyBuf.byteLength - remaining));
+        payload = Buffer.concat([headerBuf, markerBuf, tailBuf]);
+      } else {
+        payload = payload.subarray(0, maxBytes);
+      }
+    }
+    writeFileSync(filePath, payload, { mode: 0o600 });
+    try {
+      chmodSync(filePath, 0o600);
+    } catch {
+      // best-effort chmod on platforms that ignore mode
+    }
+
+    // Rotação: manter apenas os últimos `maxFiles` ficheiros `.log`
+    const maxFiles = Math.max(1, params.maxFiles);
+    const existing = readdirSync(params.logsDir)
+      .filter((name) => name.endsWith(".log"))
+      .sort();
+    if (existing.length > maxFiles) {
+      const toRemove = existing.slice(0, existing.length - maxFiles);
+      for (const old of toRemove) {
+        try {
+          rmSync(join(params.logsDir, old), { force: true });
+        } catch {
+          // best-effort rotation
+        }
+      }
+    }
+    return filePath;
+  } catch {
+    return null;
+  }
+}
+
+function buildCommandExecutionRecord(params: {
+  stage: CommandExecutionRecord["stage"];
+  trainId: string;
+  lotIds: readonly string[];
+  program: string;
+  args: readonly string[];
+  cwd: string;
+  result: ExecFileResult;
+  durationMs: number;
+  timeoutMs: number | null;
+  nodeVersion: string | null;
+  effectivePath: string | null;
+  effectiveEnv?: NodeJS.ProcessEnv;
+  config: ReleaseTrainRepoConfig;
+  logsDir: string | null;
+  atMs: number;
+  writeLog: boolean;
+}): CommandExecutionRecord {
+  const redactOpts = {
+    env: params.effectiveEnv ?? process.env,
+    secretEnvNamePatterns: params.config.secretEnvNamePatterns,
+  };
+  const command = redactSecrets(formatCommandLine(params.program, params.args), redactOpts);
+  const redactedStdout = redactSecrets(params.result.stdout, redactOpts);
+  const redactedStderr = redactSecrets(params.result.stderr, redactOpts);
+  const reasonKind: CommandFailureReasonKind = params.result.timedOut
+    ? "timeout"
+    : params.result.status !== 0
+      ? "rc-nonzero"
+      : "error";
+  const logPath =
+    params.writeLog && params.logsDir
+      ? writeCommandExecutionLog({
+          logsDir: params.logsDir,
+          stage: params.stage,
+          trainId: params.trainId,
+          lotIds: params.lotIds,
+          command,
+          cwd: params.cwd,
+          rc: params.result.status,
+          reasonKind,
+          durationMs: params.durationMs,
+          timeoutMs: params.timeoutMs,
+          nodeVersion: params.nodeVersion,
+          effectivePath: params.effectivePath,
+          stdout: redactedStdout,
+          stderr: redactedStderr,
+          maxBytes: params.config.logMaxBytes,
+          maxFiles: params.config.logMaxFiles,
+          atMs: params.atMs,
+        })
+      : null;
+
+  return {
+    stage: params.stage,
+    command,
+    program: params.program,
+    args: [...params.args],
+    cwd: params.cwd,
+    rc: params.result.status,
+    durationMs: params.durationMs,
+    reasonKind,
+    timedOut: Boolean(params.result.timedOut),
+    timeoutMs: params.timeoutMs,
+    stdoutTail: extractOutputTailLines(redactedStdout, params.config.outputTailLines),
+    stderrTail: extractOutputTailLines(redactedStderr, params.config.outputTailLines),
+    logPath,
+    nodeVersion: params.nodeVersion,
+    effectivePath: params.effectivePath,
+    atMs: params.atMs,
+  };
+}
+
+function formatVerifyFailureMessage(record: CommandExecutionRecord, singleLot: boolean): string {
+  const prefix = singleLot ? "verificação do lote falhou" : "verificação composta falhou";
+  if (record.reasonKind === "timeout") {
+    const limitPart = record.timeoutMs !== null ? `, limite ${record.timeoutMs} ms` : "";
+    return `${prefix} por tempo limite (${record.durationMs} ms${limitPart}): ${record.command}`;
+  }
+  return `${prefix} (rc ${record.rc}, ${record.durationMs} ms): ${record.command}`;
 }
 
 function resolvePreMergeCommandArgs(
@@ -529,11 +831,14 @@ async function revalidatePrLive(params: {
 
 async function runPreMergeCommandOnCleanWorktree(params: {
   repo: string;
+  trainId: string;
   lot: TrainLotInput;
   config: ReleaseTrainRepoConfig;
+  logsDir: string | null;
   gitRunner: GitRunner;
   execFile: NonNullable<ExecutorDeps["execFile"]>;
-}): Promise<{ ok: true } | { ok: false; reason: string }> {
+  nowMs: () => number;
+}): Promise<{ ok: true } | { ok: false; reason: string; commandExecution?: CommandExecutionRecord }> {
   const cmd = params.config.preMergeCommand;
   if (!cmd) return { ok: true };
   if (!cmd.program.startsWith("/") || !isSafeProgramName(cmd.program)) {
@@ -567,25 +872,56 @@ async function runPreMergeCommandOnCleanWorktree(params: {
       return { ok: false, reason: argRes.reason };
     }
 
+    const effectiveEnv = buildEffectiveCommandEnv(params.config);
+    const startedAt = params.nowMs();
     const res = await params.execFile(cmd.program, argRes.args, {
       cwd: worktreeDir,
       timeoutMs: cmd.timeoutMs,
+      killGraceMs: params.config.killGraceMs,
+      ...(effectiveEnv.customized ? { env: effectiveEnv.env } : {}),
       compositeSha: params.lot.headSha,
       includedLotIds: [params.lot.id],
     });
+    const finishedAt = params.nowMs();
+    const durationMs = Math.max(0, finishedAt - startedAt);
     if (res.status === 0 && !res.timedOut) {
       return { ok: true };
     }
-    const tail = formatOutputTail(res.stdout, res.stderr, 400);
+    const nodeVersion = probeEffectiveNodeVersion(effectiveEnv.env);
+    const commandExecution = buildCommandExecutionRecord({
+      stage: "pre-merge-command",
+      trainId: params.trainId,
+      lotIds: [params.lot.id],
+      program: cmd.program,
+      args: argRes.args,
+      cwd: worktreeDir,
+      result: res,
+      durationMs,
+      timeoutMs: cmd.timeoutMs,
+      nodeVersion,
+      effectivePath: effectiveEnv.effectivePath,
+      effectiveEnv: effectiveEnv.env,
+      config: params.config,
+      logsDir: params.logsDir,
+      atMs: finishedAt,
+      writeLog: true,
+    });
+    const redactOpts = {
+      env: effectiveEnv.env,
+      secretEnvNamePatterns: params.config.secretEnvNamePatterns,
+    };
+    const tail = redactSecrets(formatOutputTail(res.stdout, res.stderr, 400), redactOpts);
     if (res.timedOut) {
       return {
         ok: false,
-        reason: `pre-merge-command-timeout (${cmd.timeoutMs}ms)${tail ? `: ${tail}` : ""}`,
+        reason: `pre-merge-command-timeout (${durationMs}ms, limite ${cmd.timeoutMs}ms)${tail ? `: ${tail}` : ""}`,
+        commandExecution,
       };
     }
     return {
       ok: false,
-      reason: `pre-merge-command-failed (rc ${res.status})${tail ? `: ${tail}` : ""}`,
+      reason: `pre-merge-command-failed (rc ${res.status}, ${durationMs}ms)${tail ? `: ${tail}` : ""}`,
+      commandExecution,
     };
   } finally {
     if (worktreeAdded && worktreeDir) {
@@ -599,19 +935,41 @@ async function runPreMergeCommandOnCleanWorktree(params: {
 
 async function runLocalMergePushGuards(params: {
   repo: string;
+  trainId: string;
   baseSha: string;
   activeLots: readonly IncludedTrainLot[];
   config: ReleaseTrainRepoConfig;
   unitGate: boolean;
+  reusedSingleLotStatus?: boolean;
+  logsDir: string | null;
   gitRunner: GitRunner;
   execFile: NonNullable<ExecutorDeps["execFile"]>;
   nowMs: () => number;
   revalidatePr?: ExecutorDeps["revalidatePr"];
 }): Promise<
   | { ok: true; guardResults: ReleaseTrainGuardExecutionResult[] }
-  | { ok: false; reason: string; evictLotIds: string[]; guardResults: ReleaseTrainGuardExecutionResult[] }
+  | {
+      ok: false;
+      reason: string;
+      evictLotIds: string[];
+      guardResults: ReleaseTrainGuardExecutionResult[];
+      lastCommandExecution?: CommandExecutionRecord | null;
+    }
 > {
-  const { repo, baseSha, activeLots, config, unitGate, gitRunner, execFile, nowMs, revalidatePr } = params;
+  const {
+    repo,
+    trainId,
+    baseSha,
+    activeLots,
+    config,
+    unitGate,
+    reusedSingleLotStatus,
+    logsDir,
+    gitRunner,
+    execFile,
+    nowMs,
+    revalidatePr,
+  } = params;
   const singleLot = activeLots.length === 1 ? activeLots[0]! : null;
   const isSinglePr = singleLot !== null && isGithubPrLot(singleLot);
   const guardMap = new Map<string, ReleaseTrainGuardExecutionResult>();
@@ -677,7 +1035,7 @@ async function runLocalMergePushGuards(params: {
   }
 
   // 4. Ancestralidade fresca contra a main remota antes de correr o comando de pré-fusão
-  if (unitGate || config.prSource.requireUpToDateBranch) {
+  if (unitGate || reusedSingleLotStatus || config.prSource.requireUpToDateBranch) {
     const prLots = activeLots.filter(isGithubPrLot);
     for (const prLot of prLots) {
       const anc = checkFreshRemoteTargetAncestry({
@@ -706,14 +1064,23 @@ async function runLocalMergePushGuards(params: {
     }
     const preRes = await runPreMergeCommandOnCleanWorktree({
       repo,
+      trainId,
       lot: singleLot,
       config,
+      logsDir,
       gitRunner,
       execFile,
+      nowMs,
     });
     recordGuard("pre-merge-command", preRes.ok, preRes.ok ? null : preRes.reason);
     if (!preRes.ok) {
-      return { ok: false, reason: preRes.reason, evictLotIds: [singleLot.id], guardResults: results() };
+      return {
+        ok: false,
+        reason: preRes.reason,
+        evictLotIds: [singleLot.id],
+        guardResults: results(),
+        lastCommandExecution: preRes.commandExecution ?? null,
+      };
     }
 
     // Revalidar imediatamente antes do push após o comando de pré-fusão (fecha janela de corrida)
@@ -731,7 +1098,7 @@ async function runLocalMergePushGuards(params: {
         return { ok: false, reason: rev2.reason, evictLotIds: [singleLot.id], guardResults: results() };
       }
     }
-    if (isSinglePr && (unitGate || config.prSource.requireUpToDateBranch)) {
+    if (isSinglePr && (unitGate || reusedSingleLotStatus || config.prSource.requireUpToDateBranch)) {
       const anc2 = checkFreshRemoteTargetAncestry({
         repo,
         remote: config.remote,
@@ -870,11 +1237,11 @@ export function checkUntrustedLotsWithoutVerify(params: {
   return { blocked: true, reason: "untrusted-lot-without-verify-command" };
 }
 
-export function defaultExecFile(
+export async function defaultExecFile(
   program: string,
   args: readonly string[],
   options?: ExecFileOptions,
-): ExecFileResult {
+): Promise<ExecFileResult> {
   if (!isSafeProgramName(program)) {
     return {
       status: 126,
@@ -893,46 +1260,123 @@ export function defaultExecFile(
       };
     }
   }
-  try {
-    const stdout = execFileSync(program, [...args], {
-      cwd: options?.cwd,
-      timeout: options?.timeoutMs,
-      encoding: "utf8",
-      stdio: ["ignore", "pipe", "pipe"],
-      maxBuffer: 32 * 1024 * 1024,
-      shell: false,
+
+  const MAX_CAPTURE_BYTES = 32 * 1024 * 1024;
+  const detached = process.platform !== "win32";
+  const killGraceMs = options?.killGraceMs ?? 2_000;
+
+  return new Promise<ExecFileResult>((resolve) => {
+    let settled = false;
+    let timedOut = false;
+    let errorCode: string | undefined;
+    let timeoutHandle: ReturnType<typeof setTimeout> | null = null;
+    let killHandle: ReturnType<typeof setTimeout> | null = null;
+
+    const stdoutChunks: Buffer[] = [];
+    let stdoutBytes = 0;
+    const stderrChunks: Buffer[] = [];
+    let stderrBytes = 0;
+
+    const appendChunk = (chunks: Buffer[], currentBytes: number, chunk: Buffer): number => {
+      chunks.push(chunk);
+      let next = currentBytes + chunk.byteLength;
+      while (next > MAX_CAPTURE_BYTES && chunks.length > 1) {
+        const dropped = chunks.shift()!;
+        next -= dropped.byteLength;
+      }
+      return next;
+    };
+
+    const clearTimers = () => {
+      if (timeoutHandle !== null) {
+        clearTimeout(timeoutHandle);
+        timeoutHandle = null;
+      }
+      if (killHandle !== null) {
+        clearTimeout(killHandle);
+        killHandle = null;
+      }
+    };
+
+    const finish = (status: number, fallbackStderr?: string) => {
+      if (settled) return;
+      settled = true;
+      clearTimers();
+      const stdout = Buffer.concat(stdoutChunks).toString("utf8");
+      const stderr = Buffer.concat(stderrChunks).toString("utf8") || (fallbackStderr ?? "");
+      resolve({
+        status,
+        stdout,
+        stderr,
+        timedOut,
+        errorCode,
+      });
+    };
+
+    let child;
+    try {
+      child = spawn(program, [...args], {
+        cwd: options?.cwd,
+        ...(options?.env ? { env: options.env } : {}),
+        stdio: ["ignore", "pipe", "pipe"],
+        shell: false,
+        detached,
+      });
+    } catch (err) {
+      const e = err as { code?: unknown; message?: string };
+      errorCode = typeof e.code === "string" ? e.code : undefined;
+      finish(1, e.message ?? "spawn failed");
+      return;
+    }
+
+    const killGroup = (signal: NodeJS.Signals) => {
+      if (!child.pid) return;
+      if (detached) {
+        try {
+          process.kill(-child.pid, signal);
+          return;
+        } catch {
+          // fallback to direct child kill if group already gone
+        }
+      }
+      try {
+        child.kill(signal);
+      } catch {
+        // already exited
+      }
+    };
+
+    child.stdout?.on("data", (chunk: Buffer | string) => {
+      const buf = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk, "utf8");
+      stdoutBytes = appendChunk(stdoutChunks, stdoutBytes, buf);
     });
-    return { status: 0, stdout, stderr: "" };
-  } catch (error) {
-    const err = error as {
-      status?: unknown;
-      stdout?: unknown;
-      stderr?: unknown;
-      code?: unknown;
-      signal?: unknown;
-      killed?: unknown;
-      message?: string;
-    };
-    const errorCode = typeof err.code === "string" ? err.code : undefined;
-    const timedOut = errorCode === "ETIMEDOUT" || Boolean(err.killed && err.signal === "SIGTERM");
-    return {
-      status: typeof err.status === "number" ? err.status : 1,
-      stdout:
-        typeof err.stdout === "string"
-          ? err.stdout
-          : Buffer.isBuffer(err.stdout)
-            ? err.stdout.toString("utf8")
-            : "",
-      stderr:
-        typeof err.stderr === "string"
-          ? err.stderr
-          : Buffer.isBuffer(err.stderr)
-            ? err.stderr.toString("utf8")
-            : err.message ?? "command failed",
-      timedOut,
-      errorCode,
-    };
-  }
+    child.stderr?.on("data", (chunk: Buffer | string) => {
+      const buf = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk, "utf8");
+      stderrBytes = appendChunk(stderrChunks, stderrBytes, buf);
+    });
+
+    child.on("error", (err: NodeJS.ErrnoException) => {
+      errorCode = typeof err.code === "string" ? err.code : undefined;
+      finish(1, err.message ?? "command failed");
+    });
+
+    child.on("close", (code) => {
+      finish(typeof code === "number" ? code : 1);
+    });
+
+    if (typeof options?.timeoutMs === "number" && options.timeoutMs > 0) {
+      timeoutHandle = setTimeout(() => {
+        timedOut = true;
+        errorCode = "ETIMEDOUT";
+        killGroup("SIGTERM");
+        killHandle = setTimeout(() => {
+          killGroup("SIGKILL");
+        }, Math.max(50, killGraceMs));
+        killHandle.unref?.();
+      }, options.timeoutMs);
+      timeoutHandle.unref?.();
+    }
+  });
 }
 
 export function defaultClassifyVerifyFailure(
@@ -1261,15 +1705,22 @@ function linkRepoDependencies(repo: string, verifyDir: string): boolean {
 
 async function runVerifyOnComposite(params: {
   repo: string;
+  trainId: string;
   compositeSha: string;
   includedLots: readonly TrainLotInput[];
   config: ReleaseTrainRepoConfig;
+  logsDir: string | null;
   gitRunner: GitRunner;
   execFile: NonNullable<ExecutorDeps["execFile"]>;
-}): Promise<ExecFileResult> {
+  nowMs: () => number;
+}): Promise<{ result: ExecFileResult; record: CommandExecutionRecord }> {
   const cmd = CommandSpecSchema.parse(params.config.verifyCommand);
+  const effectiveTimeoutMs = params.config.verifyTimeoutMs ?? cmd.timeoutMs;
+  const effectiveEnv = buildEffectiveCommandEnv(params.config);
+  const lotIds = params.includedLots.map((lot) => lot.id);
   let verifyDir: string | null = null;
   let worktreeAdded = false;
+  const startedAt = params.nowMs();
   try {
     verifyDir = mkdtempSync(join(tmpdir(), "rt-verify-"));
     const addRes = params.gitRunner(params.repo, [
@@ -1281,21 +1732,64 @@ async function runVerifyOnComposite(params: {
     ]);
     if (addRes.status !== 0) {
       const detail = addRes.stderr.trim() || addRes.stdout.trim() || `exit ${addRes.status}`;
-      return {
+      const finishedAt = params.nowMs();
+      const result: ExecFileResult = {
         status: addRes.status || 1,
         stdout: "",
         stderr: `Failed to mount verification worktree for ${params.compositeSha}: ${detail}`,
         errorCode: "WORKTREE_MOUNT_FAILED",
       };
+      const record = buildCommandExecutionRecord({
+        stage: "verify",
+        trainId: params.trainId,
+        lotIds,
+        program: cmd.program,
+        args: cmd.args,
+        cwd: verifyDir,
+        result,
+        durationMs: Math.max(0, finishedAt - startedAt),
+        timeoutMs: effectiveTimeoutMs,
+        nodeVersion: null,
+        effectivePath: effectiveEnv.effectivePath,
+        config: params.config,
+        logsDir: params.logsDir,
+        atMs: finishedAt,
+        writeLog: true,
+      });
+      return { result, record };
     }
     worktreeAdded = true;
     linkRepoDependencies(params.repo, verifyDir);
-    return await params.execFile(cmd.program, cmd.args, {
+    const result = await params.execFile(cmd.program, cmd.args, {
       cwd: verifyDir,
-      timeoutMs: cmd.timeoutMs,
+      timeoutMs: effectiveTimeoutMs,
+      killGraceMs: params.config.killGraceMs,
+      ...(effectiveEnv.customized ? { env: effectiveEnv.env } : {}),
       compositeSha: params.compositeSha,
-      includedLotIds: params.includedLots.map((lot) => lot.id),
+      includedLotIds: lotIds,
     });
+    const finishedAt = params.nowMs();
+    const failed = result.status !== 0 || Boolean(result.timedOut);
+    const nodeVersion = failed ? probeEffectiveNodeVersion(effectiveEnv.env) : null;
+    const record = buildCommandExecutionRecord({
+      stage: "verify",
+      trainId: params.trainId,
+      lotIds,
+      program: cmd.program,
+      args: cmd.args,
+      cwd: verifyDir,
+      result,
+      durationMs: Math.max(0, finishedAt - startedAt),
+      timeoutMs: effectiveTimeoutMs,
+      nodeVersion,
+      effectivePath: effectiveEnv.effectivePath,
+      effectiveEnv: effectiveEnv.env,
+      config: params.config,
+      logsDir: params.logsDir,
+      atMs: finishedAt,
+      writeLog: failed,
+    });
+    return { result, record };
   } finally {
     if (verifyDir) {
       try {
@@ -1592,6 +2086,45 @@ async function promoteComposite(params: {
   };
 }
 
+function resolveCommitTreeSha(repo: string, rev: string, gitRunner: GitRunner): string | null {
+  const res = gitRunner(repo, ["rev-parse", "--verify", "--quiet", `${rev}^{tree}`]);
+  const trimmed = res.stdout.trim().toLowerCase();
+  if (res.status === 0 && HEX40_RE.test(trimmed)) {
+    return trimmed;
+  }
+  return null;
+}
+
+async function canReuseRequiredStatusOnSingleLot(params: {
+  repo: string;
+  baseSha: string;
+  compositeTree: string;
+  activeLots: readonly IncludedTrainLot[];
+  config: ReleaseTrainRepoConfig;
+  gitRunner: GitRunner;
+  revalidatePr?: ExecutorDeps["revalidatePr"];
+}): Promise<{ reusable: boolean; fallbackReason: string | null }> {
+  const { repo, baseSha, compositeTree, activeLots, config, gitRunner, revalidatePr } = params;
+  if (!config.prSource.enabled || !config.prSource.reuseRequiredStatusOnSingleLot) {
+    return { reusable: false, fallbackReason: null };
+  }
+  if (activeLots.length !== 1) return { reusable: false, fallbackReason: null };
+  const lot = activeLots[0];
+  if (!lot || !isGithubPrLot(lot)) return { reusable: false, fallbackReason: null };
+  if (!lotContainsBase(repo, baseSha, lot, gitRunner)) return { reusable: false, fallbackReason: null };
+  if (!HEX40_RE.test(compositeTree)) return { reusable: false, fallbackReason: null };
+  const prTreeSha = resolveCommitTreeSha(repo, lot.headSha, gitRunner);
+  if (!prTreeSha || prTreeSha !== compositeTree.toLowerCase()) return { reusable: false, fallbackReason: null };
+  if (!revalidatePr) return { reusable: false, fallbackReason: "revalidatePr-unavailable" };
+  try {
+    const live = await revalidatePrLive({ repo, lot, config, revalidatePr });
+    return { reusable: live.ok, fallbackReason: live.ok ? null : live.reason };
+  } catch (err) {
+    const msg = err instanceof Error ? err.message : String(err);
+    return { reusable: false, fallbackReason: `github-read-error: ${msg}` };
+  }
+}
+
 async function executeDeterministicGit(
   params: ExecuteTrainDeliveryParams,
   deps: Required<Pick<ExecutorDeps, "execFile" | "gitRunner" | "nowMs" | "classifyVerifyFailure" | "ensurePullRequest">> &
@@ -1599,6 +2132,8 @@ async function executeDeterministicGit(
 ): Promise<TrainDeliveryResult> {
   const startedAt = deps.nowMs();
   const { repo, baseSha, trainId, config } = params;
+  const logsDir =
+    params.logsDir ?? (params.manifestPath ? join(dirname(dirname(params.manifestPath)), "logs") : null);
   const trainRef = `refs/heads/train/${trainId}`;
 
   if (params.lots.length === 0) {
@@ -1686,26 +2221,53 @@ async function executeDeterministicGit(
     };
   }
 
+  const initialLotCount = activeLots.length;
+  let lastCommandExecution: CommandExecutionRecord | null = null;
+
   // HAR-602: porta unitária — o `pr-verde` da ponta exacta já provou este conteúdo; como a ponta contém a
   // base, a árvore composta tem de ser idêntica à do PR. Se não for, volta à verificação composta (reserva).
+  const unitGateTreeSha =
+    activeLots.length === 1 && activeLots[0] ? resolveCommitTreeSha(repo, activeLots[0].headSha, deps.gitRunner) : null;
   const unitGate =
     config.verifyCommand !== null &&
     isUnitGateDelivery({ repo, baseSha, lots: activeLots, config, gitRunner: deps.gitRunner }) &&
-    deps.gitRunner(repo, ["rev-parse", "--verify", "--quiet", `${activeLots[0]!.headSha}^{tree}`]).stdout.trim().toLowerCase() ===
-      compositeTree;
+    unitGateTreeSha !== null &&
+    unitGateTreeSha === compositeTree.toLowerCase();
 
-  if (config.verifyCommand && !unitGate) {
+  // HAR-642: modo opcional (desligado por omissão) — com 1 só lote, ramo actualizado, prova de igualdade
+  // por SHA de árvore e check exigido em SUCCESS nessa ponta exacta, dispensa repetição da verificação.
+  const reuseDecision =
+    config.verifyCommand !== null && !unitGate
+      ? await canReuseRequiredStatusOnSingleLot({
+          repo,
+          baseSha,
+          compositeTree,
+          activeLots,
+          config,
+          gitRunner: deps.gitRunner,
+          revalidatePr: deps.revalidatePr,
+        })
+      : { reusable: false, fallbackReason: null };
+  const reusedSingleLotStatus = reuseDecision.reusable;
+  const reuseStatusFallbackReason = reuseDecision.fallbackReason;
+
+  if (config.verifyCommand && !unitGate && !reusedSingleLotStatus) {
     verifyAttempts += 1;
-    const initialVerify = await runVerifyOnComposite({
+    const initialVerifyOut = await runVerifyOnComposite({
       repo,
+      trainId,
       compositeSha,
       includedLots: activeLots,
       config,
+      logsDir,
       gitRunner: deps.gitRunner,
       execFile: deps.execFile,
+      nowMs: deps.nowMs,
     });
+    const initialVerify = initialVerifyOut.result;
+    lastCommandExecution = initialVerifyOut.record;
 
-    if (initialVerify.status !== 0) {
+    if (initialVerify.status !== 0 || initialVerify.timedOut) {
       let classification =
         initialVerify.errorCode === "WORKTREE_MOUNT_FAILED"
           ? { failureKind: "external" as const, failingFiles: [] }
@@ -1719,6 +2281,11 @@ async function executeDeterministicGit(
           history: { attempts: verifyAttempts, depth: 0, triedSuspects: [] },
           policy: config.bisection,
         });
+        const externalError = initialVerify.timedOut
+          ? formatVerifyFailureMessage(lastCommandExecution, initialLotCount === 1)
+          : lastCommandExecution.stderrTail.join("\n").trim() ||
+            lastCommandExecution.stdoutTail.join("\n").trim() ||
+            formatVerifyFailureMessage(lastCommandExecution, initialLotCount === 1);
         return {
           status: "parked-external",
           executorKind: "deterministic-git",
@@ -1734,7 +2301,8 @@ async function executeDeterministicGit(
           verifyAttempts,
           bisectionSteps: 0,
           durationMs: Math.max(0, deps.nowMs() - startedAt),
-          error: initialVerify.stderr.trim() || initialVerify.stdout.trim() || "External verification failure",
+          lastCommandExecution,
+          error: externalError,
         };
       }
 
@@ -1754,7 +2322,8 @@ async function executeDeterministicGit(
           verifyAttempts,
           bisectionSteps: 0,
           durationMs: Math.max(0, deps.nowMs() - startedAt),
-          error: initialVerify.stderr.trim() || initialVerify.stdout.trim() || "Verification failed",
+          lastCommandExecution,
+          error: formatVerifyFailureMessage(lastCommandExecution, initialLotCount === 1),
         };
       }
 
@@ -1792,7 +2361,10 @@ async function executeDeterministicGit(
             verifyAttempts,
             bisectionSteps,
             durationMs: Math.max(0, deps.nowMs() - startedAt),
-            error: "External verification failure during bisection",
+            lastCommandExecution,
+            error: lastCommandExecution?.timedOut
+              ? formatVerifyFailureMessage(lastCommandExecution, initialLotCount === 1)
+              : "External verification failure during bisection",
           };
         }
 
@@ -1812,6 +2384,7 @@ async function executeDeterministicGit(
             verifyAttempts,
             bisectionSteps,
             durationMs: Math.max(0, deps.nowMs() - startedAt),
+            lastCommandExecution,
             error: `Bisection stopped: ${step.reason}`,
           };
         }
@@ -1822,6 +2395,14 @@ async function executeDeterministicGit(
           workingLots = workingLots.filter((lot) => lot.id !== step.culpritLotId);
           const candidateGood = [...promotedLots, ...workingLots];
           if (candidateGood.length === 0) {
+            const failMsg =
+              initialLotCount === 1 && lastCommandExecution
+                ? formatVerifyFailureMessage(lastCommandExecution, true)
+                : lastCommandExecution
+                  ? `todos os lotes expulsos na bissecção: ${formatVerifyFailureMessage(lastCommandExecution, false)}`
+                  : initialLotCount === 1
+                    ? "verificação do lote falhou"
+                    : "All lots evicted during bisection";
             return {
               status: "failed",
               executorKind: "deterministic-git",
@@ -1837,7 +2418,8 @@ async function executeDeterministicGit(
               verifyAttempts,
               bisectionSteps,
               durationMs: Math.max(0, deps.nowMs() - startedAt),
-              error: "All lots evicted during bisection",
+              lastCommandExecution,
+              error: failMsg,
             };
           }
 
@@ -1850,15 +2432,20 @@ async function executeDeterministicGit(
           });
           verifyAttempts += 1;
           history.attempts = verifyAttempts;
-          const recheck = await runVerifyOnComposite({
+          const recheckOut = await runVerifyOnComposite({
             repo,
+            trainId,
             compositeSha: recomposed.compositeSha,
             includedLots: recomposed.includedLots,
             config,
+            logsDir,
             gitRunner: deps.gitRunner,
             execFile: deps.execFile,
+            nowMs: deps.nowMs,
           });
-          if (recheck.status === 0) {
+          const recheck = recheckOut.result;
+          lastCommandExecution = recheckOut.record;
+          if (recheck.status === 0 && !recheck.timedOut) {
             activeLots = recomposed.includedLots;
             compositeSha = recomposed.compositeSha;
             compositeTree = recomposed.compositeTree;
@@ -1885,7 +2472,10 @@ async function executeDeterministicGit(
               verifyAttempts,
               bisectionSteps,
               durationMs: Math.max(0, deps.nowMs() - startedAt),
-              error: "External failure while verifying recomposed lots",
+              lastCommandExecution,
+              error: recheck.timedOut
+                ? formatVerifyFailureMessage(lastCommandExecution, false)
+                : "External failure while verifying recomposed lots",
             };
           }
           workingLots = [...recomposed.includedLots];
@@ -1928,16 +2518,21 @@ async function executeDeterministicGit(
 
         verifyAttempts += 1;
         history.attempts = verifyAttempts;
-        const subsetVerify = await runVerifyOnComposite({
+        const subsetVerifyOut = await runVerifyOnComposite({
           repo,
+          trainId,
           compositeSha: subsetComposed.compositeSha,
           includedLots: subsetComposed.includedLots,
           config,
+          logsDir,
           gitRunner: deps.gitRunner,
           execFile: deps.execFile,
+          nowMs: deps.nowMs,
         });
+        const subsetVerify = subsetVerifyOut.result;
+        lastCommandExecution = subsetVerifyOut.record;
 
-        if (subsetVerify.status === 0) {
+        if (subsetVerify.status === 0 && !subsetVerify.timedOut) {
           if (step.strategy === "speculative-o1" && step.suspectedCulprit) {
             evictedLotIds.push(step.suspectedCulprit);
             activeLots = subsetComposed.includedLots;
@@ -1966,16 +2561,21 @@ async function executeDeterministicGit(
           });
           verifyAttempts += 1;
           history.attempts = verifyAttempts;
-          const rightVerify = await runVerifyOnComposite({
+          const rightVerifyOut = await runVerifyOnComposite({
             repo,
+            trainId,
             compositeSha: rightComposed.compositeSha,
             includedLots: rightComposed.includedLots,
             config,
+            logsDir,
             gitRunner: deps.gitRunner,
             execFile: deps.execFile,
+            nowMs: deps.nowMs,
           });
+          const rightVerify = rightVerifyOut.result;
+          lastCommandExecution = rightVerifyOut.record;
 
-          if (rightVerify.status === 0) {
+          if (rightVerify.status === 0 && !rightVerify.timedOut) {
             history.bothHalvesPassed = true;
             continue;
           }
@@ -2000,7 +2600,10 @@ async function executeDeterministicGit(
               verifyAttempts,
               bisectionSteps,
               durationMs: Math.max(0, deps.nowMs() - startedAt),
-              error: "External failure while testing right bisection half",
+              lastCommandExecution,
+              error: rightVerify.timedOut
+                ? formatVerifyFailureMessage(lastCommandExecution, false)
+                : "External failure while testing right bisection half",
             };
           }
 
@@ -2030,7 +2633,10 @@ async function executeDeterministicGit(
             verifyAttempts,
             bisectionSteps,
             durationMs: Math.max(0, deps.nowMs() - startedAt),
-            error: "External failure while testing bisection subset",
+            lastCommandExecution,
+            error: subsetVerify.timedOut
+              ? formatVerifyFailureMessage(lastCommandExecution, false)
+              : "External failure while testing bisection subset",
           };
         }
 
@@ -2042,6 +2648,14 @@ async function executeDeterministicGit(
             evictedLotIds.push(subsetLots[0].id);
             const remainingGood = [...promotedLots, ...rightLots];
             if (remainingGood.length === 0) {
+              const splitMsg =
+                initialLotCount === 1 && lastCommandExecution
+                  ? formatVerifyFailureMessage(lastCommandExecution, true)
+                  : lastCommandExecution
+                    ? `todos os lotes expulsos na bissecção: ${formatVerifyFailureMessage(lastCommandExecution, false)}`
+                    : initialLotCount === 1
+                      ? "verificação do lote falhou"
+                      : "All lots evicted during binary split";
               return {
                 status: "failed",
                 executorKind: "deterministic-git",
@@ -2057,7 +2671,8 @@ async function executeDeterministicGit(
                 verifyAttempts,
                 bisectionSteps,
                 durationMs: Math.max(0, deps.nowMs() - startedAt),
-                error: "All lots evicted during binary split",
+                lastCommandExecution,
+                error: splitMsg,
               };
             }
             const recomposed = composeTrainInObjectStore({
@@ -2069,15 +2684,20 @@ async function executeDeterministicGit(
             });
             verifyAttempts += 1;
             history.attempts = verifyAttempts;
-            const recheck = await runVerifyOnComposite({
+            const recheckOut = await runVerifyOnComposite({
               repo,
+              trainId,
               compositeSha: recomposed.compositeSha,
               includedLots: recomposed.includedLots,
               config,
+              logsDir,
               gitRunner: deps.gitRunner,
               execFile: deps.execFile,
+              nowMs: deps.nowMs,
             });
-            if (recheck.status === 0) {
+            const recheck = recheckOut.result;
+            lastCommandExecution = recheckOut.record;
+            if (recheck.status === 0 && !recheck.timedOut) {
               activeLots = recomposed.includedLots;
               compositeSha = recomposed.compositeSha;
               compositeTree = recomposed.compositeTree;
@@ -2106,7 +2726,10 @@ async function executeDeterministicGit(
                 verifyAttempts,
                 bisectionSteps,
                 durationMs: Math.max(0, deps.nowMs() - startedAt),
-                error: "External failure while verifying recomposed lots",
+                lastCommandExecution,
+                error: recheck.timedOut
+                  ? formatVerifyFailureMessage(lastCommandExecution, false)
+                  : "External failure while verifying recomposed lots",
               };
             }
             history.depth += 1;
@@ -2140,6 +2763,7 @@ async function executeDeterministicGit(
   if (
     pushesDirectlyToTarget &&
     (unitGate ||
+      reusedSingleLotStatus ||
       config.requirePreMergeGuards ||
       config.preMergeCommand !== null ||
       config.autoIntegrationSwitchPath !== null ||
@@ -2148,10 +2772,13 @@ async function executeDeterministicGit(
   ) {
     const prePushGuard = await runLocalMergePushGuards({
       repo,
+      trainId,
       baseSha,
       activeLots,
       config,
       unitGate,
+      reusedSingleLotStatus,
+      logsDir,
       gitRunner: deps.gitRunner,
       execFile: deps.execFile,
       nowMs: deps.nowMs,
@@ -2178,7 +2805,31 @@ async function executeDeterministicGit(
         bisectionSteps,
         durationMs: Math.max(0, deps.nowMs() - startedAt),
         guardResults,
+        ...(prePushGuard.lastCommandExecution ? { lastCommandExecution: prePushGuard.lastCommandExecution } : {}),
         error: prePushGuard.reason,
+      };
+    }
+  } else if (reusedSingleLotStatus && deps.revalidatePr && activeLots.length === 1) {
+    // Revalidação obrigatória imediatamente antes do push mesmo em estratégias não directas
+    const rev = await revalidatePrLive({ repo, lot: activeLots[0]!, config, revalidatePr: deps.revalidatePr });
+    if (!rev.ok) {
+      if (!evictedLotIds.includes(activeLots[0]!.id)) evictedLotIds.push(activeLots[0]!.id);
+      return {
+        status: "failed",
+        executorKind: "deterministic-git",
+        trainId,
+        includedLotIds: [],
+        evictedLotIds,
+        deferredLotIds,
+        mainConflictLotIds,
+        compositeSha,
+        compositeTree,
+        trainRef,
+        localSync: null,
+        verifyAttempts,
+        bisectionSteps,
+        durationMs: Math.max(0, deps.nowMs() - startedAt),
+        error: rev.reason,
       };
     }
   }
@@ -2302,15 +2953,20 @@ async function executeDeterministicGit(
 
     if (config.verifyCommand) {
       verifyAttempts += 1;
-      const reverify = await runVerifyOnComposite({
+      const reverifyOut = await runVerifyOnComposite({
         repo,
+        trainId,
         compositeSha,
         includedLots: activeLots,
         config,
+        logsDir,
         gitRunner: deps.gitRunner,
         execFile: deps.execFile,
+        nowMs: deps.nowMs,
       });
-      if (reverify.status !== 0) {
+      const reverify = reverifyOut.result;
+      lastCommandExecution = reverifyOut.record;
+      if (reverify.status !== 0 || reverify.timedOut) {
         const reverifyClass =
           reverify.errorCode === "WORKTREE_MOUNT_FAILED"
             ? { failureKind: "external" as const, failingFiles: [] }
@@ -2330,7 +2986,8 @@ async function executeDeterministicGit(
           verifyAttempts,
           bisectionSteps,
           durationMs: Math.max(0, deps.nowMs() - startedAt),
-          error: reverify.stderr.trim() || reverify.stdout.trim() || "Verification failed after concurrent base rebase",
+          lastCommandExecution,
+          error: formatVerifyFailureMessage(lastCommandExecution, activeLots.length === 1),
         };
       }
     }
@@ -2408,6 +3065,7 @@ async function executeDeterministicGit(
     pullRequests: promoted.pullRequests,
     externalRef: promoted.pullRequests?.[0]?.prUrl,
     ...(guardResults ? { guardResults } : {}),
+    ...(reuseStatusFallbackReason ? { reuseStatusFallbackReason } : {}),
   };
 }
 

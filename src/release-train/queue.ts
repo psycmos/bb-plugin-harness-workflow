@@ -6,6 +6,8 @@ import {
   checkUntrustedLotsWithoutVerify,
   selectUnitGateBatch,
   executeTrainDelivery,
+  type CommandExecutionRecord,
+  type CommandFailureReasonKind,
   type ExecutorDeps,
   type PullRequestDeliveryRef,
   type ReleaseTrainGuardExecutionResult,
@@ -188,6 +190,16 @@ export interface LastRejectionRecord {
   prNumber: number | null;
   reason: string;
   atMs: number;
+  command?: string | null;
+  cwd?: string | null;
+  rc?: number | null;
+  durationMs?: number | null;
+  failureKind?: CommandFailureReasonKind | null;
+  stdoutTail?: string[];
+  stderrTail?: string[];
+  logPath?: string | null;
+  nodeVersion?: string | null;
+  effectivePath?: string | null;
 }
 
 export interface RepoQueueState {
@@ -1423,15 +1435,35 @@ export function createReleaseTrainEngine(options: ReleaseTrainEngineOptions) {
         (lot) => !evictedSet.has(lot.id) && !mainConflictSet.has(lot.id),
       );
     }
-    if (delivery.status === "failed" && delivery.error) {
+    if (
+      (delivery.status === "failed" ||
+        delivery.status === "parked-external" ||
+        delivery.status === "parked-flaky-or-budget") &&
+      delivery.error
+    ) {
       const firstId = delivery.evictedLotIds[0] ?? batchLots[0]?.id ?? delivery.trainId;
       const firstLot = batchLots.find((lot) => lot.id === firstId) ?? batchLots[0];
+      const execRec: CommandExecutionRecord | null = delivery.lastCommandExecution ?? null;
       state.lastRejection = {
         lotId: firstId,
         taskKey: firstLot?.taskKey ?? firstId,
         prNumber: firstLot?.source?.kind === "github-pr" ? firstLot.source.prNumber : null,
         reason: delivery.error,
         atMs: completedAtMs,
+        ...(execRec
+          ? {
+              command: execRec.command,
+              cwd: execRec.cwd,
+              rc: execRec.rc,
+              durationMs: execRec.durationMs,
+              failureKind: execRec.reasonKind,
+              stdoutTail: [...execRec.stdoutTail],
+              stderrTail: [...execRec.stderrTail],
+              logPath: execRec.logPath,
+              nodeVersion: execRec.nodeVersion,
+              effectivePath: execRec.effectivePath,
+            }
+          : {}),
       };
     }
     if (
@@ -1636,37 +1668,60 @@ export function createReleaseTrainEngine(options: ReleaseTrainEngineOptions) {
       }
     }
 
-    if (delivery.status === "failed" && delivery.error && options.attentionSink) {
+    if (
+      (delivery.status === "failed" ||
+        delivery.status === "parked-external" ||
+        delivery.status === "parked-flaky-or-budget") &&
+      delivery.error &&
+      options.attentionSink
+    ) {
+      const execRec = delivery.lastCommandExecution ?? null;
+      const formatAttentionSummary = (baseError: string): string => {
+        if (!execRec) return baseError;
+        const lines: string[] = [
+          baseError,
+          `comando: ${execRec.command}`,
+          `pasta: ${execRec.cwd}`,
+          `rc: ${execRec.rc} | duração: ${execRec.durationMs} ms | motivo: ${execRec.reasonKind}`,
+        ];
+        if (execRec.nodeVersion) lines.push(`node: ${execRec.nodeVersion}`);
+        if (execRec.logPath) lines.push(`log: ${execRec.logPath}`);
+        const tailPreview = [...execRec.stderrTail.slice(-5), ...execRec.stdoutTail.slice(-5)].filter(Boolean);
+        if (tailPreview.length > 0) {
+          lines.push(`saída: ${tailPreview.join(" | ")}`);
+        }
+        return lines.join("\n");
+      };
+      const richSummary = formatAttentionSummary(delivery.error);
+
       if (delivery.evictedLotIds.length > 0) {
         const firstId = delivery.evictedLotIds[0]!;
         const firstLot = batchLots.find((lot) => lot.id === firstId);
         const prLabel = firstLot?.source?.kind === "github-pr" ? `PR #${firstLot.source.prNumber}` : (firstLot?.taskKey ?? firstId);
-        try {
-          await options.attentionSink.publish({
-            dedupeKey: `release-train-reject:${trainId}:${firstId}`,
-            projectId,
-            repo,
-            trainId,
-            title: `${prLabel} recusado na porta de fusão`,
-            summary: delivery.error,
-            lotIds: [...delivery.evictedLotIds],
-            options: [],
-            kind: "finding",
-            severity: "medium",
-          });
-        } catch (err) {
-          recordNoticeError(state, lock, err);
-        }
+        await publishAttentionOnce(state, lock, {
+          dedupeKey: `release-train-reject:${trainId}:${firstId}`,
+          projectId,
+          repo,
+          trainId,
+          title: `${prLabel} recusado na porta de fusão`,
+          summary: richSummary,
+          lotIds: [...delivery.evictedLotIds],
+          options: [],
+          kind: "finding",
+          severity: "medium",
+        });
       } else {
-        // HAR-631: recusa sem expulsão (ex. pre-merge-guard-not-applicable) gera 1 Atenção por causa, não por tick.
-        const causeCode = delivery.error.split(":")[0]?.trim() || "guard-refusal";
+        // HAR-631 / HAR-642: recusa sem expulsão (ex. pre-merge-guard-not-applicable ou timeout) gera 1 Atenção por causa, não por tick.
+        const causeCode = execRec?.reasonKind === "timeout"
+          ? "verify-timeout"
+          : delivery.error.split(":")[0]?.trim() || "guard-refusal";
         await publishAttentionOnce(state, lock, {
           dedupeKey: `release-train-guard-refusal:${projectId}:${causeCode}`,
           projectId,
           repo,
           trainId,
           title: `Porta de fusão bloqueada (${causeCode})`,
-          summary: delivery.error,
+          summary: richSummary,
           lotIds: batchLots.map((lot) => lot.id),
           options: [],
           kind: "blocker",
@@ -2091,6 +2146,7 @@ export function createReleaseTrainEngine(options: ReleaseTrainEngineOptions) {
 
       const baseSha = preflightBaseSha;
       const manifestPath = join(repoDir(input.repo, targetBranch), "manifests", `${trainId}.json`);
+      const logsDir = join(repoDir(input.repo, targetBranch), "logs");
       lock.assertHeld();
       const delivery = await executeTrainDelivery({
         projectId: input.projectId,
@@ -2100,6 +2156,7 @@ export function createReleaseTrainEngine(options: ReleaseTrainEngineOptions) {
         lots: batchLots,
         config: effectiveConfig,
         manifestPath,
+        logsDir,
         deps: { ...options.deps, nowMs },
         assertLockHeld: () => lock.assertHeld(),
       });
@@ -2468,6 +2525,7 @@ export function createReleaseTrainEngine(options: ReleaseTrainEngineOptions) {
       }
 
       const manifestPath = join(repoDir(entry.repo, targetBranch), "manifests", `${trainId}.json`);
+      const logsDir = join(repoDir(entry.repo, targetBranch), "logs");
       lock.assertHeld();
       const delivery = await executeTrainDelivery({
         projectId: input.projectId,
@@ -2477,6 +2535,7 @@ export function createReleaseTrainEngine(options: ReleaseTrainEngineOptions) {
         lots: batchLots,
         config: effectiveConfig,
         manifestPath,
+        logsDir,
         deps: { ...options.deps, nowMs },
         assertLockHeld: () => lock.assertHeld(),
       });
@@ -2658,6 +2717,7 @@ export function createReleaseTrainEngine(options: ReleaseTrainEngineOptions) {
       // lido da fonte configurada (`target-ref` na ponta de origin/<targetBranch> ou `worktree`).
       let effectiveMode = cfg.mode;
       let configSourceInfo: RepoConfigSourceInfo | null = null;
+      let refusedOverrides: string[] = [];
       if (repo) {
         try {
           const loaded = loadRepoReleaseTrainConfig(repo, {
@@ -2669,7 +2729,9 @@ export function createReleaseTrainEngine(options: ReleaseTrainEngineOptions) {
             nowMs,
           });
           configSourceInfo = loaded.info;
-          effectiveMode = resolveEffectiveRepoConfig(cfg, loaded.config).config.mode;
+          const resolved = resolveEffectiveRepoConfig(cfg, loaded.config);
+          effectiveMode = resolved.config.mode;
+          refusedOverrides = resolved.refusedOverrides;
         } catch (err) {
           const message = err instanceof Error ? err.message : String(err);
           const ref = err instanceof ReleaseTrainRepoConfigError ? err.ref : `${cfg.remote}/${targetBranch}`;
@@ -2804,6 +2866,10 @@ export function createReleaseTrainEngine(options: ReleaseTrainEngineOptions) {
           guardWarning = "modo auto ligado sem guardas de pré-fusão configuradas";
         }
       }
+      if (refusedOverrides.length > 0) {
+        const overrideWarning = `campos recusados/ignorados do repositório: ${refusedOverrides.join("; ")}`;
+        guardWarning = guardWarning ? `${guardWarning} | ${overrideWarning}` : overrideWarning;
+      }
 
       const waitingOutdatedPrs = ("waitingOutdatedPrs" in state ? state.waitingOutdatedPrs : undefined) ?? [];
       const prUpdateStates = ("prUpdateStates" in state ? state.prUpdateStates : undefined) ?? [];
@@ -2897,6 +2963,20 @@ export function createReleaseTrainEngine(options: ReleaseTrainEngineOptions) {
     });
   }
 
+  async function recordExternalRejection(
+    projectId: string,
+    rejection: LastRejectionRecord,
+    repo?: string,
+  ): Promise<void> {
+    const { config } = await resolveProjectConfig(projectId);
+    const entry = resolveRepoEntry(projectId, repo, config.targetBranch);
+    await withRepoLock(entry.repo, entry.targetBranch, (lock) => {
+      const state = loadOrInitState(projectId, entry.projectName, entry.repo, entry.targetBranch);
+      state.lastRejection = { ...rejection };
+      saveState(state, lock);
+    });
+  }
+
   return {
     ingestLot,
     evaluateRepo,
@@ -2907,6 +2987,7 @@ export function createReleaseTrainEngine(options: ReleaseTrainEngineOptions) {
     resumeRepo,
     evictStalePrLots,
     setWaitingOutdatedPrs,
+    recordExternalRejection,
     excludeLot,
     promoteLot,
     getStatus,
