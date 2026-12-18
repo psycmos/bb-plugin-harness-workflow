@@ -784,6 +784,7 @@ export const en = {
       prSourceEnabled: "Ingest open PRs (PR source)",
       prSourceLabel: "PR label",
       prSourceRequiredStatus: "Required PR status check",
+      prSourceRequiredStatusSources: "Allowed check sources (e.g. app:github-actions)",
       prSourcePostMergeNoticeDir: "Post-merge notice directory (optional)",
       prSourceRequiresVerify: "PR source requires a verification command",
     },

@@ -92,7 +92,14 @@ function unitConfig(overrides: Record<string, unknown> = {}, prSource: Record<st
     verifyCommand: { program: "/bin/false", args: ["nunca-deve-correr"], timeoutMs: 10_000 },
     publishCommand: null,
     window: { minLots: 1, maxLots: 6, maxWaitMinutes: 10, quiescenceSeconds: 0, dispatchOnRepoIdle: true },
-    prSource: { enabled: true, label: "pronto", requiredStatus: "pr-verde", skipVerifyIfUpToDate: true, ...prSource },
+    prSource: {
+      enabled: true,
+      label: "pronto",
+      requiredStatus: "pr-verde",
+      requiredStatusSources: ["app:github-actions"],
+      skipVerifyIfUpToDate: true,
+      ...prSource,
+    },
     ...overrides,
   });
 }
@@ -160,7 +167,7 @@ function openPr(n: number, head: string, base: string, extra: Partial<OpenPullRe
     labels: ["pronto"],
     statusRollupHeadOid: head,
     statusRollupState: "SUCCESS",
-    statusChecks: [{ name: "pr-verde", state: "COMPLETED", conclusion: "SUCCESS" }],
+    statusChecks: [{ name: "pr-verde", state: "COMPLETED", conclusion: "SUCCESS", appSlug: "github-actions" }],
     ...extra,
   };
 }

@@ -28,7 +28,12 @@ import {
   type ReleaseTrainRepoConfig,
 } from "./schema";
 import type { DeployProdTarget } from "../delivery-routing/schema";
-import { classifyRequiredStatusOnHead, type OpenPullRequest } from "./pr-source";
+import {
+  classifyRequiredStatusOnHead,
+  hasValidRequiredStatusSources,
+  type OpenPullRequest,
+} from "./pr-source";
+import { isDirectPushIntegrationStrategy } from "./schema";
 import { matchesGlob } from "./window";
 
 export interface ExecFileOptions {
@@ -161,6 +166,8 @@ export interface SendCrewInput {
   projectId: string;
   manifestPath: string;
   trainId: string;
+  mergeKey?: string;
+  compositeSha?: string | null;
 }
 
 export interface SendCrewResult {
@@ -825,7 +832,23 @@ async function revalidatePrLive(params: {
       reason: `head-sha-changed: ponta do PR #${prNumber} mudou (${fresh.headRefOid.slice(0, 12)} != ${lot.headSha.slice(0, 12)})`,
     };
   }
-  const statusState = classifyRequiredStatusOnHead(fresh, config.prSource.requiredStatus);
+  const requireSources = isDirectPushIntegrationStrategy(config.integrationStrategy);
+  if (
+    requireSources &&
+    Boolean(config.prSource.requiredStatus?.trim()) &&
+    !hasValidRequiredStatusSources(config.prSource.requiredStatusSources)
+  ) {
+    return {
+      ok: false,
+      reason: `status-source-unconfigured: origem do check por configurar (define prSource.requiredStatusSources no dono)`,
+    };
+  }
+  const statusState = classifyRequiredStatusOnHead(
+    fresh,
+    config.prSource.requiredStatus,
+    config.prSource.requiredStatusSources,
+    { requireSources },
+  );
   if (statusState !== "green") {
     return {
       ok: false,

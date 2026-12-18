@@ -326,6 +326,10 @@ export const IntegrationStrategySchema = z.enum([
   "direct-main",
 ]);
 
+export function isDirectPushIntegrationStrategy(strategy: z.infer<typeof IntegrationStrategySchema>): boolean {
+  return strategy === "local-merge-push" || strategy === "direct-main";
+}
+
 export const PostReleaseLocalSyncSchema = z.strictObject({
   enabled: z.boolean().default(true),
   mode: z.literal("ff-only").default("ff-only"),
@@ -551,10 +555,18 @@ export const DEFAULT_PR_SOURCE_CONFIG = {
   allowedAuthorAssociations: ["OWNER", "MEMBER", "COLLABORATOR"] as const,
 } as const;
 
+const SafeRequiredStatusSourceSchema = nonBlank
+  .max(120)
+  .regex(
+    /^(app|login):[a-zA-Z0-9._\[\]-]+$/,
+    "Required status source must use explicit prefix 'app:<slug>' or 'login:<user>'",
+  );
+
 export const ReleaseTrainPrSourceRepoFileSchema = z.strictObject({
   enabled: z.boolean().optional(),
   label: SafePrLabelSchema.optional(),
   requiredStatus: SafePrStatusNameSchema.optional(),
+  requiredStatusSources: z.array(SafeRequiredStatusSourceSchema).min(1).max(16).optional(),
   scanIntervalSec: z.int().min(15).max(3600).optional(),
   idleScanIntervalSec: z.int().min(30).max(3600).optional(),
   requireUpToDateBranch: z.boolean().optional(),
@@ -575,6 +587,7 @@ export const ReleaseTrainPrSourceSchema = z.strictObject({
   enabled: z.boolean().default(DEFAULT_PR_SOURCE_CONFIG.enabled),
   label: SafePrLabelSchema.default(DEFAULT_PR_SOURCE_CONFIG.label),
   requiredStatus: SafePrStatusNameSchema.default(DEFAULT_PR_SOURCE_CONFIG.requiredStatus),
+  requiredStatusSources: z.array(SafeRequiredStatusSourceSchema).min(1).max(16).optional(),
   scanIntervalSec: z.int().min(15).max(3600).default(DEFAULT_PR_SOURCE_CONFIG.scanIntervalSec),
   idleScanIntervalSec: z.int().min(30).max(3600).default(DEFAULT_PR_SOURCE_CONFIG.idleScanIntervalSec),
   requireUpToDateBranch: z.boolean().default(DEFAULT_PR_SOURCE_CONFIG.requireUpToDateBranch),
@@ -647,6 +660,9 @@ export const ReleaseTrainRepoConfigSchema = z.strictObject({
   excludeMigrationPaths: z.array(SafeMigrationGlobSchema).default(() => []),
   postMergeIntegratorNotice: PostMergeIntegratorNoticeSchema.nullable().default(null),
   postMergeNoticeAlertAfterAttempts: z.int().min(1).max(50).default(3),
+  pendingMergeReconcileAlertAfterFailures: z.int().min(1).max(100).default(3),
+  pendingMergeReconcileMaxAttempts: z.int().min(1).max(100).default(5),
+  pendingPostMergeNoticesMaxQueue: z.int().min(1).max(500).default(20),
   requirePreMergeGuards: z.boolean().default(false),
   blackoutWindows: z.array(BlackoutWindowSchema).default(() => []),
   verifyCommand: CommandSpecSchema.nullable().default(null),
@@ -690,6 +706,9 @@ export const ReleaseTrainRepoFileConfigSchema = z.strictObject({
   excludeMigrationPaths: z.array(SafeMigrationGlobSchema).optional(),
   postMergeIntegratorNotice: PostMergeIntegratorNoticeSchema.nullable().optional(),
   postMergeNoticeAlertAfterAttempts: z.int().min(1).max(50).optional(),
+  pendingMergeReconcileAlertAfterFailures: z.int().min(1).max(100).optional(),
+  pendingMergeReconcileMaxAttempts: z.int().min(1).max(100).optional(),
+  pendingPostMergeNoticesMaxQueue: z.int().min(1).max(500).optional(),
   requirePreMergeGuards: z.boolean().optional(),
   blackoutWindows: z.array(BlackoutWindowSchema).optional(),
   verifyCommand: CommandSpecSchema.nullable().optional(),
@@ -1109,6 +1128,9 @@ export function resolveEffectiveRepoConfig(
     if (repo.prSource.requiredStatus !== undefined) {
       effectivePrSource.requiredStatus = repo.prSource.requiredStatus;
     }
+    if (repo.prSource.requiredStatusSources !== undefined) {
+      refusedOverrides.push("prSource.requiredStatusSources: owner-only setting ignored from repo config");
+    }
     if (repo.prSource.removeLabelOnEviction !== undefined) {
       effectivePrSource.removeLabelOnEviction = repo.prSource.removeLabelOnEviction;
     }
@@ -1188,6 +1210,29 @@ export function resolveEffectiveRepoConfig(
   if (repo.killGraceMs !== undefined) {
     refusedOverrides.push("killGraceMs: owner-only setting ignored from repo config");
   }
+  // BBP-192: destino e limites da fila de avisos pós-fusão são estritamente SÓ do dono.
+  if (repo.postMergeIntegratorNotice !== undefined) {
+    refusedOverrides.push("postMergeIntegratorNotice: owner-only setting ignored from repo config");
+  }
+  if (repo.postMergeNoticeAlertAfterAttempts !== undefined) {
+    refusedOverrides.push("postMergeNoticeAlertAfterAttempts: owner-only setting ignored from repo config");
+  }
+  if (repo.pendingMergeReconcileAlertAfterFailures !== undefined) {
+    refusedOverrides.push("pendingMergeReconcileAlertAfterFailures: owner-only setting ignored from repo config");
+  }
+  if (repo.pendingPostMergeNoticesMaxQueue !== undefined) {
+    refusedOverrides.push("pendingPostMergeNoticesMaxQueue: owner-only setting ignored from repo config");
+  }
+  // BBP-188: quando o dono definiu preMergeCommand/verifyCommand/publishCommand, o ficheiro do repositório não os substitui.
+  if (owner.preMergeCommand !== null && repo.preMergeCommand !== undefined) {
+    refusedOverrides.push("preMergeCommand: owner setting takes precedence over repo config");
+  }
+  if (owner.verifyCommand !== null && repo.verifyCommand !== undefined) {
+    refusedOverrides.push("verifyCommand: owner setting takes precedence over repo config");
+  }
+  if (owner.publishCommand !== null && repo.publishCommand !== undefined) {
+    refusedOverrides.push("publishCommand: owner setting takes precedence over repo config");
+  }
 
   const rawOwner = (ownerConfig ?? {}) as Record<string, unknown>;
   const effectiveOutputTailLines =
@@ -1214,8 +1259,11 @@ export function resolveEffectiveRepoConfig(
     preMergeCommand: owner.preMergeCommand ?? repo.preMergeCommand ?? null,
     autoIntegrationSwitchPath: owner.autoIntegrationSwitchPath ?? repo.autoIntegrationSwitchPath ?? null,
     excludeMigrationPaths: mergeUniqueStrings(owner.excludeMigrationPaths, repo.excludeMigrationPaths),
-    postMergeIntegratorNotice: owner.postMergeIntegratorNotice ?? repo.postMergeIntegratorNotice ?? null,
+    postMergeIntegratorNotice: owner.postMergeIntegratorNotice ?? null,
     postMergeNoticeAlertAfterAttempts: owner.postMergeNoticeAlertAfterAttempts,
+    pendingMergeReconcileAlertAfterFailures: owner.pendingMergeReconcileAlertAfterFailures,
+    pendingMergeReconcileMaxAttempts: owner.pendingMergeReconcileMaxAttempts,
+    pendingPostMergeNoticesMaxQueue: owner.pendingPostMergeNoticesMaxQueue,
     requirePreMergeGuards: owner.requirePreMergeGuards || (repo.requirePreMergeGuards ?? false),
     blackoutWindows: mergeByIdOwnerWins(owner.blackoutWindows, repo.blackoutWindows),
     verifyCommand: owner.verifyCommand ?? repo.verifyCommand ?? null,

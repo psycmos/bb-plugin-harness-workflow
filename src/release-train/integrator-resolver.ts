@@ -49,9 +49,9 @@ interface HarnessRuntimeConfigShape {
   projectDomainMap?: Record<string, string>;
 }
 
-function lookupRuntimeIntegrator(
+export function lookupRuntimeIntegrator(
   projectId: string,
-  runtimeConfigPath: string,
+  runtimeConfigPath: string = process.env.HARNESS_RUNTIME_CONFIG_PATH ?? defaultHarnessRuntimeConfigPath(),
 ): { integratorProjectId: string; memberAddress: string; crew: string } | null {
   if (!runtimeConfigPath || !existsSync(runtimeConfigPath)) return null;
   try {
@@ -230,7 +230,9 @@ export function createValidatedSendCrew(params: {
     }
 
     const subject = `Porta de fusão: ${input.trainId}`;
-    const body = `Fusão concluída no comboio ${input.trainId} (manifesto: ${input.manifestPath}). Avançar publicação/verificação segundo o mandato do domínio.`;
+    const mergeKeyLabel = input.mergeKey?.trim() || input.trainId;
+    const shaLabel = input.compositeSha?.trim() || "n/a";
+    const body = `Fusão concluída no comboio ${input.trainId} [mergeKey: ${mergeKeyLabel}; compositeSha: ${shaLabel}] (manifesto: ${input.manifestPath}). Avançar publicação/verificação segundo o mandato do domínio (idempotente se repetido).`;
     const sendRes = await params.runBb(
       [
         "crew",

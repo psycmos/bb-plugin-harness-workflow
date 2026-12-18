@@ -130,7 +130,9 @@ function makePr(overrides: Partial<OpenPullRequest> & { number: number; headRefO
     labels: overrides.labels ?? ["ready"],
     statusRollupHeadOid: overrides.statusRollupHeadOid ?? overrides.headRefOid,
     statusRollupState: overrides.statusRollupState ?? "SUCCESS",
-    statusChecks: overrides.statusChecks ?? [{ name: "ci-green", state: "COMPLETED", conclusion: "SUCCESS" }],
+    statusChecks: overrides.statusChecks ?? [
+      { name: "ci-green", state: "COMPLETED", conclusion: "SUCCESS", appSlug: "github-actions" },
+    ],
   };
 }
 
@@ -680,7 +682,12 @@ describe("BBP-142-PR-LIGACAO · PR source wiring, guards, runtime scenarios and 
         verifyCommand: { program: "node", args: ["-v"], timeoutMs: 10_000 },
         window: { minLots: 2, maxLots: 4, maxWaitMinutes: 10, quiescenceSeconds: 0, dispatchOnRepoIdle: true },
         bisection: { enabled: true, speculativeCulpritEviction: true },
-        prSource: { enabled: true, removeLabelOnEviction: true, commentOnEviction: true },
+        prSource: {
+          enabled: true,
+          requiredStatusSources: ["app:github-actions"],
+          removeLabelOnEviction: true,
+          commentOnEviction: true,
+        },
       }),
     });
 

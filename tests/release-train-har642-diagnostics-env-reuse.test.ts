@@ -142,7 +142,7 @@ function openPr(n: number, head: string, base: string, extra: Partial<OpenPullRe
     labels: ["pronto"],
     statusRollupHeadOid: head,
     statusRollupState: "SUCCESS",
-    statusChecks: [{ name: "pr-verde", state: "COMPLETED", conclusion: "SUCCESS" }],
+    statusChecks: [{ name: "pr-verde", state: "COMPLETED", conclusion: "SUCCESS", appSlug: "github-actions" }],
     ...extra,
   };
 }
@@ -154,7 +154,14 @@ function baseConfig(overrides: Record<string, unknown> = {}, prSource: Record<st
     verifyCommand: { program: "node", args: ["scripts/verify.mjs"], timeoutMs: 30_000 },
     publishCommand: null,
     window: { minLots: 1, maxLots: 6, maxWaitMinutes: 10, quiescenceSeconds: 0, dispatchOnRepoIdle: true },
-    prSource: { enabled: true, label: "pronto", requiredStatus: "pr-verde", skipVerifyIfUpToDate: false, ...prSource },
+    prSource: {
+      enabled: true,
+      label: "pronto",
+      requiredStatus: "pr-verde",
+      requiredStatusSources: ["app:github-actions"],
+      skipVerifyIfUpToDate: false,
+      ...prSource,
+    },
     ...overrides,
   });
 }

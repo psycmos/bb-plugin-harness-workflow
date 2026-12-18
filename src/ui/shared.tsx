@@ -1924,6 +1924,7 @@ export function buildReleaseTrainSettingsLabels(m: Messages, locale: Locale): Re
     prSourceEnabled: rt.fields.prSourceEnabled,
     prSourceLabel: rt.fields.prSourceLabel,
     prSourceRequiredStatus: rt.fields.prSourceRequiredStatus,
+    prSourceRequiredStatusSources: rt.fields.prSourceRequiredStatusSources,
     prSourcePostMergeNoticeDir: rt.fields.prSourcePostMergeNoticeDir,
     prSourceRequiresVerify: rt.fields.prSourceRequiresVerify,
     save: rt.actions.saveProject,

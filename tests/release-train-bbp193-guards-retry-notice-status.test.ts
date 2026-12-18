@@ -126,7 +126,9 @@ function makePrSnapshot(
     statusRollupHeadOid: headSha,
     mergeable: "MERGEABLE",
     labels: ["pronto"],
-    statusChecks,
+    statusChecks: (statusChecks ?? []).map((c) =>
+      c.appSlug === undefined && c.creatorLogin === undefined ? { ...c, appSlug: "github-actions" } : c,
+    ),
   };
 }
 
@@ -140,6 +142,7 @@ function makeLocalMergeConfig(overrides: Record<string, unknown> = {}): ReleaseT
       enabled: true,
       label: "pronto",
       requiredStatus: "pr-verde",
+      requiredStatusSources: ["app:github-actions"],
       requireUpToDateBranch: false,
       reuseRequiredStatusOnSingleLot: false,
     },
@@ -458,6 +461,7 @@ process.exit(rc);
         enabled: true,
         label: "pronto",
         requiredStatus: "pr-verde",
+        requiredStatusSources: ["app:github-actions"],
         requireUpToDateBranch: true,
         reuseRequiredStatusOnSingleLot: true,
       },

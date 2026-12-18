@@ -784,6 +784,7 @@ export const pt: Messages = {
       prSourceEnabled: "Ingerir PRs abertos (origem PR)",
       prSourceLabel: "Etiqueta de PR",
       prSourceRequiredStatus: "Estado obrigatório do PR",
+      prSourceRequiredStatusSources: "Origens permitidas do check (ex.: app:github-actions)",
       prSourcePostMergeNoticeDir: "Directório de aviso pós-fusão (opcional)",
       prSourceRequiresVerify: "A origem por PR exige um comando de verificação",
     },

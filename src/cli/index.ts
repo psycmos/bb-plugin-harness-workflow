@@ -25,6 +25,7 @@ import {
   ReleaseTrainConfigSourceSchema,
   ReleaseTrainModeSchema,
   ReleaseTrainPresetIdSchema,
+  ReleaseTrainRepoConfigSchema,
   type DeliveryExecutor,
 } from "../release-train/schema";
 import type { createHarnessService } from "../../server";
@@ -98,7 +99,7 @@ const commands = [
     usage: "bb harness skills resolve --request-json <json> [--json]",
   },
   { name: "release-train config", summary: "Show release train configuration and discovered capabilities", usage: "bb harness release-train config [--json]" },
-  { name: "release-train set", summary: "Configure release train settings for a project", usage: "bb harness release-train set <projectId> [--preset off|direct|streaming-train|propose-manual] [--mode off|propose|auto] [--strategy streaming-train-pr|streaming-train-burst-prs|local-merge-push|direct-main] [--executor deterministic-git|ephemeral-integrator-thread|crew-member|graph-studio-flow|external-command] [--repo <path>] [--branch <name>] [--min-lots N] [--max-lots N] [--max-wait N] [--quiescence N] [--sync-ff-only true|false] [--pr-source-enabled true|false] [--json]" },
+  { name: "release-train set", summary: "Configure release train settings for a project", usage: "bb harness release-train set <projectId> [--preset off|direct|streaming-train|propose-manual] [--mode off|propose|auto] [--strategy streaming-train-pr|streaming-train-burst-prs|local-merge-push|direct-main] [--executor deterministic-git|ephemeral-integrator-thread|crew-member|graph-studio-flow|external-command] [--repo <path>] [--branch <name>] [--min-lots N] [--max-lots N] [--max-wait N] [--quiescence N] [--sync-ff-only true|false] [--pr-source-enabled true|false] [--required-status-sources <app:slug,login:user>] [--json]" },
   { name: "release-train reset", summary: "Reset release train configuration for a project", usage: "bb harness release-train reset <projectId> [--json]" },
   { name: "release-train status", summary: "Show release train queue and runtime status", usage: "bb harness release-train status [--project <id>] [--json]" },
   { name: "release-train metrics", summary: "Show release train savings metrics", usage: "bb harness release-train metrics [--project <id>] [--json]" },
@@ -211,6 +212,7 @@ const optionDefinitions = {
   quiescence: { type: "string" },
   "sync-ff-only": { type: "string" },
   "pr-source-enabled": { type: "string" },
+  "required-status-sources": { type: "string" },
   "config-source": { type: "string" },
   project: { type: "string" },
   manifest: { type: "string" },
@@ -1096,6 +1098,16 @@ export async function runHarnessCli(
         if (values["pr-source-enabled"] !== undefined) {
           const enabled = z.enum(["true", "false"]).parse(values["pr-source-enabled"]) === "true";
           next = { ...next, prSource: { ...next.prSource, enabled } };
+        }
+        if (values["required-status-sources"] !== undefined) {
+          const parsedSources = values["required-status-sources"]
+            .split(",")
+            .map((s) => s.trim())
+            .filter(Boolean);
+          next = ReleaseTrainRepoConfigSchema.parse({
+            ...next,
+            prSource: { ...next.prSource, requiredStatusSources: parsedSources },
+          });
         }
         if (values["config-source"] !== undefined) {
           next = { ...next, configSource: ReleaseTrainConfigSourceSchema.parse(values["config-source"]) };

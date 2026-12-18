@@ -103,7 +103,7 @@ function openPr(
     labels: ["pronto"],
     statusRollupHeadOid: head,
     statusRollupState: "SUCCESS",
-    statusChecks: [{ name: "pr-verde", state: "COMPLETED", conclusion: "SUCCESS" }],
+    statusChecks: [{ name: "pr-verde", state: "COMPLETED", conclusion: "SUCCESS", appSlug: "github-actions" }],
     ...extra,
   };
 }
@@ -120,6 +120,7 @@ function unitConfig(
       enabled: true,
       label: "pronto",
       requiredStatus: "pr-verde",
+      requiredStatusSources: ["app:github-actions"],
       requireUpToDateBranch: true,
       skipVerifyIfUpToDate: true,
       ...prOverrides,
@@ -372,7 +373,7 @@ describe("HAR-632 · actualização automática do PR mais antigo (1 de cada vez
           openPr(820, c1New.headSha, mainM, {
             statusRollupHeadOid: c1New.headSha,
             statusRollupState: "FAILURE",
-            statusChecks: [{ name: "pr-verde", state: "COMPLETED", conclusion: "FAILURE" }],
+            statusChecks: [{ name: "pr-verde", state: "COMPLETED", conclusion: "FAILURE", appSlug: "github-actions" }],
           }),
           openPr(821, c2.headSha, baseSha),
         ],

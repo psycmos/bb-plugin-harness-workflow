@@ -345,6 +345,7 @@ const trainProjectConfigSchema = z.strictObject({
   prSourceEnabled: z.boolean().optional(),
   prSourceLabel: z.string().optional(),
   prSourceRequiredStatus: z.string().optional(),
+  prSourceRequiredStatusSources: z.string().optional(),
   prSourcePostMergeNoticeDir: z.string().optional(),
 });
 type TrainProjectConfigShape = z.infer<typeof trainProjectConfigSchema>;
@@ -4212,6 +4213,7 @@ export function createHarnessService({
       prSourceEnabled: cfg.prSource.enabled,
       prSourceLabel: cfg.prSource.label,
       prSourceRequiredStatus: cfg.prSource.requiredStatus,
+      prSourceRequiredStatusSources: (cfg.prSource.requiredStatusSources ?? []).join(", "),
       prSourcePostMergeNoticeDir: cfg.prSource.postMergeNoticeDir ?? "",
     };
   }
@@ -4316,6 +4318,16 @@ export function createHarnessService({
         ...(ui.prSourceLabel !== undefined && ui.prSourceLabel.trim() ? { label: ui.prSourceLabel.trim() } : {}),
         ...(ui.prSourceRequiredStatus !== undefined && ui.prSourceRequiredStatus.trim()
           ? { requiredStatus: ui.prSourceRequiredStatus.trim() }
+          : {}),
+        ...(ui.prSourceRequiredStatusSources !== undefined
+          ? {
+              requiredStatusSources: ui.prSourceRequiredStatusSources.trim()
+                ? ui.prSourceRequiredStatusSources
+                    .split(/[\r\n,]+/)
+                    .map((s) => s.trim())
+                    .filter(Boolean)
+                : undefined,
+            }
           : {}),
         ...(ui.prSourcePostMergeNoticeDir !== undefined
           ? { postMergeNoticeDir: ui.prSourcePostMergeNoticeDir.trim() || null }

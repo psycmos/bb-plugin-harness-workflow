@@ -45,6 +45,7 @@ export interface TrainProjectConfig {
   prSourceEnabled?: boolean;
   prSourceLabel?: string;
   prSourceRequiredStatus?: string;
+  prSourceRequiredStatusSources?: string;
   prSourcePostMergeNoticeDir?: string;
 }
 export interface TrainSettingsProject {
@@ -104,6 +105,7 @@ export interface ReleaseTrainSettingsLabels {
   prSourceEnabled?: string;
   prSourceLabel?: string;
   prSourceRequiredStatus?: string;
+  prSourceRequiredStatusSources?: string;
   prSourcePostMergeNoticeDir?: string;
   prSourceRequiresVerify?: string;
   save: string;
@@ -162,6 +164,7 @@ export const DEFAULT_RELEASE_TRAIN_SETTINGS_LABELS: ReleaseTrainSettingsLabels =
   prSourceEnabled: "Ingest open PRs (PR source)",
   prSourceLabel: "PR label",
   prSourceRequiredStatus: "Required PR status check",
+  prSourceRequiredStatusSources: "Allowed check sources (e.g. app:github-actions)",
   prSourcePostMergeNoticeDir: "Post-merge notice directory (optional)",
   prSourceRequiresVerify: "PR source requires a verification command",
   save: "Save",
@@ -399,6 +402,18 @@ function ProjectForm({
                   className={inputClass}
                   value={cfg.prSourceRequiredStatus ?? "ci-green"}
                   onChange={(e) => set("prSourceRequiredStatus", e.target.value)}
+                />
+              </div>
+              <div className="@xl:col-span-2">
+                <label htmlFor={id("prStatusSources")} className="mb-1 block text-xs font-medium">
+                  {labels.prSourceRequiredStatusSources ?? DEFAULT_RELEASE_TRAIN_SETTINGS_LABELS.prSourceRequiredStatusSources}
+                </label>
+                <input
+                  id={id("prStatusSources")}
+                  className={inputClass}
+                  placeholder="app:github-actions, login:ci-bot"
+                  value={cfg.prSourceRequiredStatusSources ?? ""}
+                  onChange={(e) => set("prSourceRequiredStatusSources", e.target.value)}
                 />
               </div>
               <div className="@xl:col-span-2">
