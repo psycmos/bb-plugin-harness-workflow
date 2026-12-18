@@ -179,7 +179,8 @@ export interface OverviewResult {
   complianceSummary: ComplianceSummary;
   /** Absent only in legacy replies that already carry the integrations: read as `ready`. */
   integrationsState?: IntegrationsState;
-  interactionEvents?: "subscribed" | "unavailable";
+  interactionEvents?: "subscribed" | "polling" | "unavailable";
+  interactionEventsDetail?: string;
   activeGraphRuns?: ActiveGraphRun[] | null;
   releaseTrains?: TrainView[] | null;
 }

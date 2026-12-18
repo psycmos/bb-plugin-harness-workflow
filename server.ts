@@ -722,7 +722,8 @@ export const rpcContract = defineRpcContract({
       alerts: z.array(alertSchema).max(20),
       catalog: catalogStatusSchema.optional(),
       integrationsState: integrationsStateSchema,
-      interactionEvents: z.enum(["subscribed", "unavailable"]),
+      interactionEvents: z.enum(["subscribed", "polling", "unavailable"]),
+      interactionEventsDetail: z.string().optional(),
     }),
   },
   get_overview_runtime: {
@@ -2837,15 +2838,37 @@ const interactionEnvelopeSchema = z.object({
 const userQuestionEnvelopeSchema = z.object({
   threadId: z.string().min(1), interactionId: z.string().min(1), status: interactionStatusSchema, payload: userQuestionPayloadSchema,
 });
+const nativePendingInteractionEnvelopeSchema = z.object({
+  thread: z.object({ id: z.string().min(1) }).passthrough(),
+  interaction: z.object({
+    id: z.string().min(1),
+    threadId: z.string().min(1).optional(),
+    status: interactionStatusSchema.optional(),
+    payload: z.unknown(),
+  }).passthrough(),
+});
 
 /**
- * Normalises `system/interaction/lifecycle` and `system/userQuestion/lifecycle` payloads (bare, or wrapped in
- * `{ payload }` / `{ params }`). Only user questions count: any other interaction kind or malformed input is `null`.
+ * Normalises `interaction.pending` (`{ thread, interaction }`), `system/interaction/lifecycle`, and
+ * `system/userQuestion/lifecycle` payloads (bare, or wrapped in `{ payload }` / `{ params }`).
+ * Only user questions count: any other interaction kind or malformed input is `null`.
  */
 export function normalizeInteractionEvent(payload: unknown): InteractionLifecycle | null {
   const wrapper = z.object({ payload: z.unknown(), params: z.unknown() }).safeParse(payload).data;
   const body = wrapper?.payload ?? wrapper?.params ?? payload;
   const joinQuestion = (questions: { prompt: string }[]) => questions.map(({ prompt }) => prompt).join(" / ");
+  const native = nativePendingInteractionEnvelopeSchema.safeParse(body);
+  if (native.success) {
+    const { thread, interaction } = native.data;
+    const question = userQuestionPayloadSchema.safeParse(interaction.payload);
+    if (!question.success) return null;
+    return {
+      threadId: interaction.threadId ?? thread.id,
+      interactionId: interaction.id,
+      status: interaction.status ?? "pending",
+      question: joinQuestion(question.data.questions),
+    };
+  }
   const nested = interactionEnvelopeSchema.safeParse(body);
   if (nested.success) {
     const { threadId, interaction } = nested.data;
@@ -3207,6 +3230,9 @@ export function createHarnessService({
   publishRealtime,
   nodesDeps,
   deliveryRouting,
+  pendingQuestionAlertMinutes = 10,
+  pendingQuestionPollIntervalMs = 60_000,
+  pendingQuestionPollBudgetMs = 3_000,
 }: {
   store: ReturnType<typeof createHarnessStore>;
   probe?: BbRuntimeProbe;
@@ -3256,6 +3282,12 @@ export function createHarnessService({
   nodesDeps?: HarnessNodesDeps;
   /** Optional declarative delivery routing service (BBP-163). */
   deliveryRouting?: DeliveryRoutingService;
+  /** Minutes a `waiting-human` graph question must remain unanswered before opening an Attention item (default: 10). */
+  pendingQuestionAlertMinutes?: number;
+  /** Interval between read-only `waiting-human` polling ticks in ms (default: 60 000). */
+  pendingQuestionPollIntervalMs?: number;
+  /** Per-tick time budget in ms for read-only `waiting-human` polling (default: 3 000). */
+  pendingQuestionPollBudgetMs?: number;
 }) {
   const releaseTrainStorageDir = storageDir?.trim() || join(tmpdir(), "bb-harness-release-train", randomUUID());
   const releaseTrainRepos = new Map<string, { repo: string; projectName?: string }>();
@@ -4483,8 +4515,12 @@ export function createHarnessService({
       return false;
     }
   }
-  let interactionEvents: "subscribed" | "unavailable" = "unavailable";
-  const setInteractionEventsState = (state: "subscribed" | "unavailable") => { interactionEvents = state; };
+  let interactionEvents: "subscribed" | "polling" | "unavailable" = "unavailable";
+  let interactionEventsDetail: string | undefined;
+  const setInteractionEventsState = (state: "subscribed" | "polling" | "unavailable", detail?: string) => {
+    interactionEvents = state;
+    interactionEventsDetail = detail;
+  };
 
   // Archived or deleted threads: best-effort, cached, fail-open (unknown, unreadable or no reader = alive).
   const threadStates = new Map<string, { alive: boolean | null; expiresAt: number }>();
@@ -6162,6 +6198,7 @@ export function createHarnessService({
       ];
       return {
         locale, mode, integrations, poolCapacity: capacity, modelsCount, integrationsState, interactionEvents,
+        ...(interactionEventsDetail ? { interactionEventsDetail } : {}),
         activeTemplateId: team.activeTemplateId, guardMode: config.mode, guardSummary: summarizeGuardEvents(events),
         watchdogSummary: watchdog.summary, complianceSummary: summarizeCompliance(receipts, findings),
         triageTelemetry, attentionSummary: summarizeAttention(attentionItems, crewAttention),
@@ -6205,7 +6242,11 @@ export function createHarnessService({
           ...integration, detail: localizeIntegrationDetail(integration.detail, locale),
         })),
         mode: state.mode, modelsCount: state.catalog.length, poolCapacity: state.capacity,
-        activeGraphRuns: graphRuns === null ? null : graphRuns.runs.slice(0, MAX_ACTIVE_GRAPH_RUNS),
+        activeGraphRuns: graphRuns === null
+          ? null
+          : graphRuns.runs.slice(0, MAX_ACTIVE_GRAPH_RUNS).map(({ runId, graphId, status, startedAt }) => ({
+              runId, graphId, status, startedAt,
+            })),
         releaseTrains,
         integrationsState: "ready" as const,
       };
@@ -7653,6 +7694,130 @@ export function createHarnessService({
     }
   }
 
+  const GRAPH_WAITING_HUMAN_PREFIX = "graph-waiting-human:";
+  const MAX_PENDING_QUESTION_POLL_RUNS = 20;
+  let pendingQuestionPollTimer: ReturnType<typeof setInterval> | null = null;
+  let pendingQuestionPollStopped = false;
+  let pendingQuestionPollInFlight = false;
+
+  async function pollPendingQuestionsOnce(): Promise<{
+    checked: number;
+    alerted: number;
+    dismissed: number;
+    timedOut: boolean;
+    skipped: boolean;
+  }> {
+    if (pendingQuestionPollInFlight || !probe.callPluginRpc) {
+      return { checked: 0, alerted: 0, dismissed: 0, timedOut: false, skipped: true };
+    }
+    pendingQuestionPollInFlight = true;
+    const startedMs = Date.now();
+    const budgetMs = Math.max(20, Math.floor(pendingQuestionPollBudgetMs));
+    const thresholdMs = Math.max(0, pendingQuestionAlertMinutes) * 60_000;
+    try {
+      let timer: ReturnType<typeof setTimeout> | undefined;
+      const snapshotResult = await Promise.race([
+        readActiveGraphRuns(probe).then((snapshot) => ({ timedOut: false as const, snapshot }), () => ({ timedOut: false as const, snapshot: null })),
+        new Promise<{ timedOut: true; snapshot: null }>((resolve) => {
+          timer = setTimeout(() => resolve({ timedOut: true, snapshot: null }), budgetMs);
+        }),
+      ]);
+      clearTimeout(timer);
+      if (snapshotResult.timedOut) {
+        return { checked: 0, alerted: 0, dismissed: 0, timedOut: true, skipped: false };
+      }
+      const snapshot = snapshotResult.snapshot;
+      if (snapshot === null) {
+        return { checked: 0, alerted: 0, dismissed: 0, timedOut: false, skipped: true };
+      }
+
+      const waitingRuns = snapshot.runs
+        .filter((run) => run.status === "waiting-human")
+        .slice(0, MAX_PENDING_QUESTION_POLL_RUNS);
+      const waitingRunIds = new Set(waitingRuns.map((run) => run.runId));
+      const nowMs = now();
+      let alerted = 0;
+
+      for (const run of waitingRuns) {
+        const sinceIso = run.updatedAt ?? run.startedAt;
+        const sinceMs = sinceIso ? Date.parse(sinceIso) : NaN;
+        const ageMs = Number.isFinite(sinceMs) ? Math.max(0, nowMs - sinceMs) : 0;
+        if (ageMs < thresholdMs) continue;
+
+        let questionText = run.pendingQuestion?.question ?? null;
+        const remainingMs = budgetMs - (Date.now() - startedMs);
+        if (!questionText && remainingMs > 200) {
+          let detailTimer: ReturnType<typeof setTimeout> | undefined;
+          const runDetail = await Promise.race([
+            probe.callPluginRpc("graph-studio", "getRun", { id: run.runId }).catch(() => null),
+            new Promise<null>((resolve) => {
+              detailTimer = setTimeout(() => resolve(null), remainingMs);
+            }),
+          ]);
+          clearTimeout(detailTimer);
+          const pq = runDetail && typeof runDetail === "object"
+            ? (runDetail as { pendingQuestion?: { question?: unknown } | null }).pendingQuestion
+            : null;
+          if (pq && typeof pq.question === "string" && pq.question.trim() !== "") {
+            questionText = pq.question.trim();
+          }
+        }
+
+        const ageMinutes = Math.max(1, Math.floor(ageMs / 60_000));
+        const detailBody = questionText
+          ? `${run.runId} (${run.graphId}, ${ageMinutes} min): ${questionText}`
+          : `${run.runId} (${run.graphId}) waiting for human decision for ${ageMinutes} min.`;
+
+        await handlers.attention_add({
+          kind: "blocker",
+          severity: "high",
+          source: "wave",
+          title: `Pergunta pendente numa onda (${run.runId})`,
+          detail: sanitizeAttentionText(detailBody, 600),
+          dedupeKey: `${GRAPH_WAITING_HUMAN_PREFIX}${run.runId}`,
+          replyThreadId: run.threadId ?? null,
+        });
+        alerted += 1;
+      }
+
+      let dismissed = 0;
+      const { items } = await handlers.attention_list({ status: "open" });
+      for (const item of items) {
+        if (!item.dedupeKey?.startsWith(GRAPH_WAITING_HUMAN_PREFIX)) continue;
+        const runId = item.dedupeKey.slice(GRAPH_WAITING_HUMAN_PREFIX.length);
+        if (waitingRunIds.has(runId)) continue;
+        await handlers.attention_resolve({ id: item.id, status: "dismissed" });
+        dismissed += 1;
+      }
+
+      return { checked: waitingRuns.length, alerted, dismissed, timedOut: false, skipped: false };
+    } catch {
+      return { checked: 0, alerted: 0, dismissed: 0, timedOut: false, skipped: true };
+    } finally {
+      pendingQuestionPollInFlight = false;
+    }
+  }
+
+  function startPendingQuestionPoller(): void {
+    if (pendingQuestionPollTimer !== null) return;
+    pendingQuestionPollStopped = false;
+    const intervalMs = Math.max(5_000, Math.floor(pendingQuestionPollIntervalMs));
+    const timer = setInterval(() => {
+      if (pendingQuestionPollStopped) return;
+      void pollPendingQuestionsOnce();
+    }, intervalMs);
+    timer.unref?.();
+    pendingQuestionPollTimer = timer;
+  }
+
+  function stopPendingQuestionPoller(): void {
+    pendingQuestionPollStopped = true;
+    if (pendingQuestionPollTimer !== null) {
+      clearInterval(pendingQuestionPollTimer);
+      pendingQuestionPollTimer = null;
+    }
+  }
+
   function startCapacitySampler(): void {
     if (capacitySamplerTimer !== null) return;
     capacitySamplerStopped = false;
@@ -7726,6 +7891,9 @@ export function createHarnessService({
     sampleCapacityOnce,
     startCapacitySampler,
     stopCapacitySampler,
+    pollPendingQuestionsOnce,
+    startPendingQuestionPoller,
+    stopPendingQuestionPoller,
   };
 }
 
@@ -7901,8 +8069,13 @@ export function createProductionCapacityDeps(options: {
 export default async function plugin(bb: BbPluginApi) {
   const settings = bb.settings.define({
     defaultLocale: { type: "string", label: "Default language (en or pt)", default: "en" },
+    pendingQuestionAlertMinutes: {
+      type: "number",
+      label: "Minutes before an unanswered waiting-human question opens an Attention item",
+      default: 10,
+    },
   });
-  const { defaultLocale } = await settings.get();
+  const { defaultLocale, pendingQuestionAlertMinutes } = await settings.get();
   let active = true;
   const store = createHarnessStore(bb.storage.kv, (topic) => {
     if (active) bb.realtime.publish(HARNESS_CHANGED_CHANNEL, { topic });
@@ -7930,9 +8103,13 @@ export default async function plugin(bb: BbPluginApi) {
     deliveryRouting,
     startNodesConnector, stopNodesConnector,
     sampleCapacityOnce: _sampleCapacityOnce, startCapacitySampler, stopCapacitySampler,
+    pollPendingQuestionsOnce: _pollPendingQuestionsOnce, startPendingQuestionPoller, stopPendingQuestionPoller,
     ...handlers
   } = createHarnessService({
     store, pluginDir, probe: createBbRuntimeProbe(bb), defaultLocale: localeSchema.safeParse(defaultLocale).data,
+    pendingQuestionAlertMinutes: typeof pendingQuestionAlertMinutes === "number" && Number.isFinite(pendingQuestionAlertMinutes)
+      ? Math.max(0, pendingQuestionAlertMinutes)
+      : 10,
     kv: bb.storage.kv,
     publishRealtime: (channel, payload) => {
       if (active) bb.realtime.publish(channel, payload);
@@ -8053,9 +8230,26 @@ export default async function plugin(bb: BbPluginApi) {
   };
   const stops: Array<() => unknown> = [];
   const unsubscribe = () => Promise.all(stops.map((stop) => stop()));
+  let nativeSubscribed = false;
+  let nativeError: string | null = null;
+  let sdkSubscribeAttempted = false;
+  let sdkError: string | null = null;
+
+  const hostEvents = (bb as { events?: { on?: (event: string, handler: (payload: unknown) => unknown) => unknown } }).events;
+  if (typeof hostEvents?.on === "function") {
+    try {
+      const stop = hostEvents.on("interaction.pending", (payload: unknown) => interactionEvent(payload));
+      if (typeof stop === "function") stops.push(() => stop());
+      nativeSubscribed = true;
+    } catch (error) {
+      nativeError = error instanceof Error ? error.message : String(error);
+    }
+  }
+
   try {
     const events = (bb.sdk as { events?: ContextSubscriber }).events;
     if (typeof events?.subscribe === "function") {
+      sdkSubscribeAttempted = true;
       const track = (subscription: unknown) => Promise.resolve(subscription).then((stop) => {
         if (typeof stop !== "function") return false;
         if (!active) { void stop(); return false; }
@@ -8070,11 +8264,36 @@ export default async function plugin(bb: BbPluginApi) {
           return Promise.resolve(false);
         }
       })).then((results) => {
-        if (results.some(Boolean)) setInteractionEventsState("subscribed");
+        if (results.some(Boolean)) {
+          setInteractionEventsState(
+            "subscribed",
+            nativeSubscribed
+              ? "Subscribed to host interaction.pending and SDK lifecycle events; read-only waiting-human polling also active."
+              : "Subscribed to SDK interaction lifecycle events; read-only waiting-human polling also active.",
+          );
+        } else if (!nativeSubscribed) {
+          setInteractionEventsState(
+            "polling",
+            "SDK interaction event subscription returned no active listener; using budgeted read-only polling for unanswered waiting-human questions.",
+          );
+        }
       });
     }
-  } catch {
-    // Hosts can omit event subscriptions or the SDK can still be binding.
+  } catch (error) {
+    sdkError = error instanceof Error ? error.message : String(error);
+  }
+
+  if (nativeSubscribed) {
+    setInteractionEventsState(
+      "subscribed",
+      "Subscribed to host interaction.pending events; budgeted read-only polling also monitors unanswered waiting-human questions.",
+    );
+  } else if (!sdkSubscribeAttempted) {
+    const reason = nativeError ?? sdkError ?? "host does not expose interaction event subscriptions in this BB version";
+    setInteractionEventsState(
+      "polling",
+      `Event subscription unavailable (${reason}); using budgeted read-only polling for unanswered waiting-human questions.`,
+    );
   }
   bb.cli.register({
     name: "harness",
@@ -8087,12 +8306,14 @@ export default async function plugin(bb: BbPluginApi) {
   if (!process.env.VITEST) {
     startPrSourceScanner();
     startCapacitySampler();
+    startPendingQuestionPoller();
     void startCapacityRuntime({ wakeImmediately: false }).catch(() => undefined);
   }
   bb.onDispose(async () => {
     active = false;
     stopPrSourceScanner();
     stopCapacitySampler();
+    stopPendingQuestionPoller();
     stopNodesConnector();
     releaseTrainTimerScheduler?.dispose();
     await disposeCapacityRuntime();

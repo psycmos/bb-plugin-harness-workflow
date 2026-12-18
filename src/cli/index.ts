@@ -563,10 +563,13 @@ export async function runHarnessCli(
     switch (verb) {
       case "status": {
         const result = await service.get_overview(null);
+        const interactionLine = result.interactionEventsDetail
+          ? `Interaction events: ${result.interactionEvents} (${result.interactionEventsDetail})`
+          : `Interaction events: ${result.interactionEvents}`;
         return reply(result, [
           `Mode: ${result.mode}`, `Guard: ${result.guardMode}`, `Models: ${result.modelsCount}`,
           `Active template: ${result.activeTemplateId}`, `Decisions: ${result.triageTelemetry.total}`,
-          `Alerts: ${result.alerts.length}`, "Integrations:", formatIntegrations(result.integrations),
+          `Alerts: ${result.alerts.length}`, interactionLine, "Integrations:", formatIntegrations(result.integrations),
         ].join("\n"));
       }
       case "triage": {

@@ -905,6 +905,11 @@ it("registers 66 RPCs and one CLI with the SDK, honors defaults and broadcasts m
     ]));
     expect(harness.registrations.settingsDescriptors).toEqual({
       defaultLocale: { type: "string", label: "Default language (en or pt)", default: "en" },
+      pendingQuestionAlertMinutes: {
+        type: "number",
+        label: "Minutes before an unanswered waiting-human question opens an Attention item",
+        default: 10,
+      },
     });
     expect(onDispose).toHaveBeenCalledTimes(1);
     expect(await harness.callRpc("get_overview", null)).toMatchObject({ locale: "pt", guardMode: "advisory" });
