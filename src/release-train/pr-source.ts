@@ -1,10 +1,11 @@
 import { createHash, randomUUID } from "node:crypto";
 import type { GitRunner } from "./git-ops";
 import type { IngestLotInput } from "./queue";
-import type {
-  PrAuthorAssociation,
-  ReleaseTrainPrSourceConfig,
-  ReleaseTrainRepoConfig,
+import {
+  isDirectPushIntegrationStrategy,
+  type PrAuthorAssociation,
+  type ReleaseTrainPrSourceConfig,
+  type ReleaseTrainRepoConfig,
 } from "./schema";
 import { classifyLotRisk, matchesGlob } from "./window";
 
@@ -20,6 +21,8 @@ export interface PrStatusCheck {
   completedAt?: string | null;
   startedAt?: string | null;
   createdAt?: string | null;
+  appSlug?: string | null;
+  creatorLogin?: string | null;
 }
 
 export interface OpenPullRequest {
@@ -310,11 +313,19 @@ export function buildOpenPrsGraphQlQuery(): string {
                       conclusion
                       startedAt
                       completedAt
+                      checkSuite {
+                        app {
+                          slug
+                        }
+                      }
                     }
                     ... on StatusContext {
                       context
                       state
                       createdAt
+                      creator {
+                        login
+                      }
                     }
                   }
                 }
@@ -347,11 +358,19 @@ export function buildCommitStatusContextsGraphQlQuery(): string {
                 conclusion
                 startedAt
                 completedAt
+                checkSuite {
+                  app {
+                    slug
+                  }
+                }
               }
               ... on StatusContext {
                 context
                 state
                 createdAt
+                creator {
+                  login
+                }
               }
             }
           }
@@ -364,19 +383,23 @@ export function buildCommitStatusContextsGraphQlQuery(): string {
 
 export function parseStatusCheckContextNode(c: Record<string, unknown>): PrStatusCheck {
   if (c.__typename === "StatusContext") {
+    const creator = c.creator as { login?: unknown } | null | undefined;
     return {
       name: String(c.context ?? ""),
       state: String(c.state ?? ""),
       conclusion: null,
       createdAt: typeof c.createdAt === "string" ? c.createdAt : null,
+      creatorLogin: typeof creator?.login === "string" ? creator.login : null,
     };
   }
+  const checkSuite = c.checkSuite as { app?: { slug?: unknown } | null } | null | undefined;
   return {
     name: String(c.name ?? ""),
     state: String(c.status ?? ""),
     conclusion: c.conclusion != null ? String(c.conclusion) : null,
     startedAt: typeof c.startedAt === "string" ? c.startedAt : null,
     completedAt: typeof c.completedAt === "string" ? c.completedAt : null,
+    appSlug: typeof checkSuite?.app?.slug === "string" ? checkSuite.app.slug : null,
   };
 }
 
@@ -499,15 +522,66 @@ function classifySingleCheck(check: PrStatusCheck): RequiredStatusClassification
   return "failed";
 }
 
+export function parseAllowedRequiredStatusSources(
+  allowedSources: readonly string[] | undefined,
+): { apps: Set<string>; logins: Set<string>; hasAny: boolean } {
+  const apps = new Set<string>();
+  const logins = new Set<string>();
+  if (!allowedSources) return { apps, logins, hasAny: false };
+  for (const raw of allowedSources) {
+    if (typeof raw !== "string") continue;
+    const trimmed = raw.trim();
+    const lower = trimmed.toLowerCase();
+    if (lower.startsWith("app:")) {
+      const slug = lower.slice(4).trim();
+      if (slug) apps.add(slug);
+    } else if (lower.startsWith("login:")) {
+      const login = lower.slice(6).trim();
+      if (login) logins.add(login);
+    }
+  }
+  return { apps, logins, hasAny: apps.size > 0 || logins.size > 0 };
+}
+
+export function hasValidRequiredStatusSources(
+  allowedSources: readonly string[] | undefined,
+): boolean {
+  return parseAllowedRequiredStatusSources(allowedSources).hasAny;
+}
+
+function matchesRequiredStatusSource(
+  check: PrStatusCheck,
+  allowedSources: readonly string[] | undefined,
+  requireSources = false,
+): boolean {
+  if (allowedSources === undefined) {
+    return !requireSources;
+  }
+  // Lista explícita vazia ou sem entradas válidas falha SEMPRE fechado.
+  const parsed = parseAllowedRequiredStatusSources(allowedSources);
+  if (!parsed.hasAny) return false;
+  const appSlug = typeof check.appSlug === "string" ? check.appSlug.trim().toLowerCase() : "";
+  const creatorLogin = typeof check.creatorLogin === "string" ? check.creatorLogin.trim().toLowerCase() : "";
+  if (appSlug && parsed.apps.has(appSlug)) return true;
+  if (creatorLogin && parsed.logins.has(creatorLogin)) return true;
+  return false;
+}
+
 function selectUniqueLatestRequiredStatusCheck(
   checks: readonly PrStatusCheck[],
   requiredStatus: string,
+  requiredStatusSources?: readonly string[],
+  requireSources = false,
 ): {
   kind: "none" | "single" | "unique-latest" | "pending" | "ambiguous";
   check: PrStatusCheck | null;
   matching: PrStatusCheck[];
 } {
-  const matching = checks.filter((check) => check.name === requiredStatus);
+  const matching = checks.filter(
+    (check) =>
+      check.name === requiredStatus &&
+      matchesRequiredStatusSource(check, requiredStatusSources, requireSources),
+  );
   if (matching.length === 0) {
     return { kind: "none", check: null, matching };
   }
@@ -538,11 +612,21 @@ function selectUniqueLatestRequiredStatusCheck(
   return { kind: "unique-latest", check: top[0]!.check, matching };
 }
 
-function hasExplicitTerminalFailureOnHead(pr: OpenPullRequest, requiredStatus: string): boolean {
+function hasExplicitTerminalFailureOnHead(
+  pr: OpenPullRequest,
+  requiredStatus: string,
+  requiredStatusSources?: readonly string[],
+  options?: { requireSources?: boolean },
+): boolean {
   if (!HEX40_RE.test(pr.headRefOid)) return false;
   if (!pr.statusRollupHeadOid || !HEX40_RE.test(pr.statusRollupHeadOid)) return false;
   if (pr.statusRollupHeadOid.toLowerCase() !== pr.headRefOid.toLowerCase()) return false;
-  const selection = selectUniqueLatestRequiredStatusCheck(pr.statusChecks ?? [], requiredStatus);
+  const selection = selectUniqueLatestRequiredStatusCheck(
+    pr.statusChecks ?? [],
+    requiredStatus,
+    requiredStatusSources,
+    options?.requireSources === true,
+  );
   if (selection.kind === "none" || selection.kind === "pending") return false;
   if (selection.check) {
     return isTerminalFailureCheck(selection.check);
@@ -556,6 +640,8 @@ export type RequiredStatusClassification = "green" | "pending" | "failed";
 export function classifyRequiredStatusOnHead(
   pr: OpenPullRequest,
   requiredStatus: string,
+  requiredStatusSources?: readonly string[],
+  options?: { requireSources?: boolean },
 ): RequiredStatusClassification {
   if (!HEX40_RE.test(pr.headRefOid)) return "failed";
   if (!pr.statusRollupHeadOid || !HEX40_RE.test(pr.statusRollupHeadOid)) return "failed";
@@ -565,7 +651,19 @@ export function classifyRequiredStatusOnHead(
   if (pr.statusChecksTruncated === true) {
     return "failed";
   }
-  const selection = selectUniqueLatestRequiredStatusCheck(pr.statusChecks ?? [], requiredStatus);
+  const requireSources = options?.requireSources === true;
+  if (requiredStatusSources !== undefined && !hasValidRequiredStatusSources(requiredStatusSources)) {
+    return "failed";
+  }
+  if (requireSources && !hasValidRequiredStatusSources(requiredStatusSources)) {
+    return "failed";
+  }
+  const selection = selectUniqueLatestRequiredStatusCheck(
+    pr.statusChecks ?? [],
+    requiredStatus,
+    requiredStatusSources,
+    requireSources,
+  );
   if (selection.kind === "none" || selection.kind === "ambiguous") return "failed";
   if (selection.kind === "pending") return "pending";
   return classifySingleCheck(selection.check!);
@@ -843,7 +941,29 @@ export async function collectPrLots(params: CollectPrLotsParams): Promise<Collec
     }
 
     // 4. Exact-head required status check
-    const requiredStatusState = classifyRequiredStatusOnHead(pr, prSource.requiredStatus);
+    const requireSources = isDirectPushIntegrationStrategy(config.integrationStrategy);
+    const missingSources =
+      requireSources &&
+      Boolean(prSource.requiredStatus?.trim()) &&
+      !hasValidRequiredStatusSources(prSource.requiredStatusSources);
+    if (missingSources) {
+      markStaleIfPending(pr.number);
+      evictions.push(
+        makeEviction(
+          pr,
+          "status-not-success",
+          `origem do check por configurar: define prSource.requiredStatusSources (app:<slug> ou login:<user>) no dono para ${config.integrationStrategy}`,
+          prSource,
+        ),
+      );
+      continue;
+    }
+    const requiredStatusState = classifyRequiredStatusOnHead(
+      pr,
+      prSource.requiredStatus,
+      prSource.requiredStatusSources,
+      { requireSources },
+    );
     const prevUpdate = prevUpdateByPr.get(pr.number);
     const isRecentlyUpdatedWaitingCi =
       prSource.onOutdated === "update" &&
@@ -853,7 +973,9 @@ export async function collectPrLots(params: CollectPrLotsParams): Promise<Collec
       requiredStatusState === "pending" ||
       (requiredStatusState !== "green" &&
         isRecentlyUpdatedWaitingCi &&
-        !hasExplicitTerminalFailureOnHead(pr, prSource.requiredStatus))
+        !hasExplicitTerminalFailureOnHead(pr, prSource.requiredStatus, prSource.requiredStatusSources, {
+          requireSources,
+        }))
     ) {
       markStaleIfPending(pr.number);
       if (isRecentlyUpdatedWaitingCi && prevUpdate) {

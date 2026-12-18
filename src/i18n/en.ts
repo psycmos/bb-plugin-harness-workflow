@@ -348,6 +348,69 @@ export const en = {
           alerts: "Watch slot usage and Pool headroom.",
         },
       },
+      genericIntakeEnabled: {
+        section: "intakeReview", label: "Automatic intake of Tasks with a plan", unit: "on/off",
+        help: {
+          contract: "Turns on or off automatic queueing of normal Tasks that include a valid plan. Starts off by default.",
+          raise: "When on, matching Tasks enter the execution queue automatically in the selected order.",
+          lower: "When off, no normal Task enters automatically; only explicit owner dispatches run.",
+          alerts: "Recommended value: off until dry-run succeeds; enable only with cutoff date and allowed folders set.",
+        },
+      },
+      genericIntakeStatuses: {
+        section: "intakeReview", label: "Accepted Task statuses", unit: "statuses",
+        help: {
+          contract: "Selects which Task statuses are allowed to enter the queue automatically.",
+          raise: "Adding statuses like backlog lets unrefined work enter automatically.",
+          lower: "Keeping only 'todo' ensures only ready work enters.",
+          alerts: "Recommended value: 'todo' only.",
+        },
+      },
+      genericIntakeLabel: {
+        section: "intakeReview", label: "Required intake label", unit: "label",
+        help: {
+          contract: "Only Tasks carrying this exact label can enter automatically.",
+          raise: "Using a broad label may admit Tasks meant for manual review.",
+          lower: "Using a dedicated label clearly separates automatic intake from manual work.",
+          alerts: "Recommended value: 'loop:elegivel'.",
+        },
+      },
+      genericIntakeOrder: {
+        section: "intakeReview", label: "Queue ordering", unit: "order",
+        help: {
+          contract: "Decides which ready Tasks go first when several are waiting.",
+          raise: "'Priority then oldest' puts urgent Tasks first while keeping arrival order within the same priority.",
+          lower: "'Oldest first' treats all Tasks strictly by arrival date regardless of priority.",
+          alerts: "Recommended value: 'Priority then oldest'.",
+        },
+      },
+      genericIntakeCutoffAt: {
+        section: "intakeReview", label: "Intake cutoff date", unit: "ISO-8601 date",
+        help: {
+          contract: "Only Tasks created or moved to ready after this ISO timestamp (e.g. 2026-12-18T00:00:00Z) can enter. Blank means no cutoff.",
+          raise: "Setting a recent cutoff stops old out-of-format Tasks from entering automatically.",
+          lower: "Leaving blank allows any older Task with matching status and label to enter.",
+          alerts: "Recommended value: the timestamp when you enable automatic intake (blank while off).",
+        },
+      },
+      genericIntakeMaxPerCycle: {
+        section: "intakeReview", label: "Max Tasks per cycle", unit: "tasks (1–10)",
+        help: {
+          contract: "Limits how many new Tasks can enter the queue in each automatic cycle.",
+          raise: "Higher values fill the queue faster when many plans arrive together.",
+          lower: "Lower values keep queue growth steady and easier to observe.",
+          alerts: "Recommended value: 2 Tasks per cycle.",
+        },
+      },
+      genericIntakeAllowedRoots: {
+        section: "intakeReview", label: "Allowed plan folders", unit: "absolute paths",
+        help: {
+          contract: "List of absolute folder paths where Task plan files may live (one per line). Blank uses system defaults only.",
+          raise: "Adding folders widens where automatic intake is allowed to read plans.",
+          lower: "Restricting to known folders prevents Tasks from pointing outside approved locations.",
+          alerts: "Recommended value: only the folders where approved plans are stored (blank by default).",
+        },
+      },
       intakeBatchSize: {
         section: "intakeReview", label: "Tasks per intake window", unit: "tasks",
         help: {
@@ -721,6 +784,7 @@ export const en = {
       prSourceEnabled: "Ingest open PRs (PR source)",
       prSourceLabel: "PR label",
       prSourceRequiredStatus: "Required PR status check",
+      prSourceRequiredStatusSources: "Allowed check sources (e.g. app:github-actions)",
       prSourcePostMergeNoticeDir: "Post-merge notice directory (optional)",
       prSourceRequiresVerify: "PR source requires a verification command",
     },

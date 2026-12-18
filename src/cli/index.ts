@@ -25,6 +25,7 @@ import {
   ReleaseTrainConfigSourceSchema,
   ReleaseTrainModeSchema,
   ReleaseTrainPresetIdSchema,
+  ReleaseTrainRepoConfigSchema,
   type DeliveryExecutor,
 } from "../release-train/schema";
 import type { createHarnessService } from "../../server";
@@ -77,7 +78,7 @@ const commands = [
   { name: "compliance close", summary: "Archive the threads of a receipt that has no pending blind reviews", usage: "bb harness compliance close <receiptId> [--no-archive] [--json]" },
   { name: "templates", summary: "List team templates and overrides", usage: "bb harness templates [--json]" },
   { name: "templates dual-review", summary: "Enable or disable dual T3 review", usage: "bb harness templates dual-review <on|off> [--json]" },
-  { name: "templates set", summary: "Set an execution policy field", usage: "bb harness templates set <field> <true|false|number> [--json]" },
+  { name: "templates set", summary: "Set an execution policy field", usage: "bb harness templates set <field> <value> [--json]" },
   { name: "templates cascade", summary: "Set a model cascade list, or reset to the seed", usage: "bb harness templates cascade <worker|reserve|reviewer> --set \"<id>[:off|:on][:effort=<v>][:tier=<v>],...\" [--json] | bb harness templates cascade reset [--json]" },
   { name: "templates projects", summary: "List, set, delete or reset discovery-loop projects (auto-discovered from BB Tasks and BB)", usage: "bb harness templates projects [--json] | bb harness templates projects set <PREFIX> [--enabled true|false] [--bb-project <id>] [--repo <path>] [--verify-cmd <cmd>] [--note <text>] [--json] | bb harness templates projects delete <PREFIX> [--json] | bb harness templates projects reset [--json]" },
   { name: "templates reset", summary: "Restore the execution policy defaults", usage: "bb harness templates reset [--json]" },
@@ -98,7 +99,7 @@ const commands = [
     usage: "bb harness skills resolve --request-json <json> [--json]",
   },
   { name: "release-train config", summary: "Show release train configuration and discovered capabilities", usage: "bb harness release-train config [--json]" },
-  { name: "release-train set", summary: "Configure release train settings for a project", usage: "bb harness release-train set <projectId> [--preset off|direct|streaming-train|propose-manual] [--mode off|propose|auto] [--strategy streaming-train-pr|streaming-train-burst-prs|local-merge-push|direct-main] [--executor deterministic-git|ephemeral-integrator-thread|crew-member|graph-studio-flow|external-command] [--repo <path>] [--branch <name>] [--min-lots N] [--max-lots N] [--max-wait N] [--quiescence N] [--sync-ff-only true|false] [--pr-source-enabled true|false] [--json]" },
+  { name: "release-train set", summary: "Configure release train settings for a project", usage: "bb harness release-train set <projectId> [--preset off|direct|streaming-train|propose-manual] [--mode off|propose|auto] [--strategy streaming-train-pr|streaming-train-burst-prs|local-merge-push|direct-main] [--executor deterministic-git|ephemeral-integrator-thread|crew-member|graph-studio-flow|external-command] [--repo <path>] [--branch <name>] [--min-lots N] [--max-lots N] [--max-wait N] [--quiescence N] [--sync-ff-only true|false] [--pr-source-enabled true|false] [--required-status-sources <app:slug,login:user>] [--json]" },
   { name: "release-train reset", summary: "Reset release train configuration for a project", usage: "bb harness release-train reset <projectId> [--json]" },
   { name: "release-train status", summary: "Show release train queue and runtime status", usage: "bb harness release-train status [--project <id>] [--json]" },
   { name: "release-train metrics", summary: "Show release train savings metrics", usage: "bb harness release-train metrics [--project <id>] [--json]" },
@@ -211,6 +212,7 @@ const optionDefinitions = {
   quiescence: { type: "string" },
   "sync-ff-only": { type: "string" },
   "pr-source-enabled": { type: "string" },
+  "required-status-sources": { type: "string" },
   "config-source": { type: "string" },
   project: { type: "string" },
   manifest: { type: "string" },
@@ -758,7 +760,7 @@ export async function runHarnessCli(
       }
       case "templates": {
         const {
-          activeTemplateId, roleOverrides, templates, dualReview, executionPolicy,
+          activeTemplateId, roleOverrides, templates, dualReview, executionPolicy, executionPolicySources,
           cascadeVersion, cascadeRevision, cascadeSource, cascades, triager,
           models, cascadeSelectableModels, discoveryProjects, discoveryProjectsByPrefix,
         } = await service.team_get(null);
@@ -794,13 +796,17 @@ export async function runHarnessCli(
           }];
         });
         return reply({
-          activeTemplateId, roleOverrides, templates, dualReview, executionPolicy,
+          activeTemplateId, roleOverrides, templates, dualReview, executionPolicy, executionPolicySources,
           cascadeVersion, cascadeRevision, cascadeSource, cascades: exported, cascadeModels, triager, discoveryProjects, discoveryProjectsByPrefix,
         }, [
           `Active template: ${activeTemplateId}`,
           ...templates.map(({ id }) => `  ${id}`),
           `Overrides: ${Object.entries(roleOverrides).map(([role, model]) => `${role}=${model}`).join(", ") || "none"}`,
-          ...Object.entries(executionPolicy).map(([field, value]) => `  ${field}: ${value}`),
+          ...Object.entries(executionPolicy).map(([field, value]) => {
+            const src = executionPolicySources?.[field as keyof typeof executionPolicy];
+            const rendered = Array.isArray(value) ? JSON.stringify(value) : String(value);
+            return `  ${field}: ${rendered}${src ? ` (${src})` : ""}`;
+          }),
         ].join("\n"));
       }
       case "templates cascade": {
@@ -856,13 +862,41 @@ export async function runHarnessCli(
       case "templates set": {
         const field = executionPolicyFields.keyof().parse(args[0]);
         const raw = args[1];
-        const value = executionPolicyFields.shape[field] instanceof z.ZodBoolean
-          ? z.enum(["true", "false"]).parse(raw) === "true"
-          : field === "intakeConfidenceMin"
-            ? Number(z.string().regex(/^(?:[0-9]+(?:\.[0-9]+)?|\.[0-9]+)$/, `${field} must be a decimal number`).parse(raw))
-            : Number(z.string().regex(/^[0-9]+$/, `${field} must be an integer`).parse(raw));
+        const shape = executionPolicyFields.shape[field];
+        const parseList = (text: string, allowEmpty: boolean): string[] => {
+          const trimmed = text.trim();
+          if (trimmed === "" || trimmed === "[]" || trimmed.toLowerCase() === "none") {
+            return allowEmpty ? [] : [""];
+          }
+          if (trimmed.startsWith("[")) {
+            const parsed = JSON.parse(trimmed);
+            if (!Array.isArray(parsed) || !parsed.every((v) => typeof v === "string")) {
+              throw new Error(`${field} must be a list of strings`);
+            }
+            return parsed.map((v) => v.trim());
+          }
+          return trimmed.split(",").map((v) => v.trim());
+        };
+        let value: unknown;
+        if (shape instanceof z.ZodBoolean) {
+          value = z.enum(["true", "false"]).parse(raw) === "true";
+        } else if (field === "intakeConfidenceMin") {
+          value = Number(z.string().regex(/^(?:[0-9]+(?:\.[0-9]+)?|\.[0-9]+)$/, `${field} must be a decimal number`).parse(raw));
+        } else if (field === "genericIntakeCutoffAt") {
+          const trimmed = raw.trim();
+          value = trimmed === "" || trimmed.toLowerCase() === "null" || trimmed.toLowerCase() === "none" ? null : trimmed;
+        } else if (field === "genericIntakeLabel" || field === "genericIntakeOrder") {
+          value = raw.trim();
+        } else if (field === "genericIntakeStatuses") {
+          value = parseList(raw, false).map((s) => s.toLowerCase());
+        } else if (field === "genericIntakeAllowedRoots") {
+          value = parseList(raw, true);
+        } else {
+          value = Number(z.string().regex(/^[0-9]+$/, `${field} must be an integer`).parse(raw));
+        }
         const result = await service.team_set_execution_policy({ [field]: value });
-        return reply(result, `${field}: ${result.executionPolicy[field]}`);
+        const saved = result.executionPolicy[field];
+        return reply(result, `${field}: ${Array.isArray(saved) ? JSON.stringify(saved) : String(saved)}`);
       }
       case "templates projects": {
         const action = projectsAction ?? "list";
@@ -1064,6 +1098,16 @@ export async function runHarnessCli(
         if (values["pr-source-enabled"] !== undefined) {
           const enabled = z.enum(["true", "false"]).parse(values["pr-source-enabled"]) === "true";
           next = { ...next, prSource: { ...next.prSource, enabled } };
+        }
+        if (values["required-status-sources"] !== undefined) {
+          const parsedSources = values["required-status-sources"]
+            .split(",")
+            .map((s) => s.trim())
+            .filter(Boolean);
+          next = ReleaseTrainRepoConfigSchema.parse({
+            ...next,
+            prSource: { ...next.prSource, requiredStatusSources: parsedSources },
+          });
         }
         if (values["config-source"] !== undefined) {
           next = { ...next, configSource: ReleaseTrainConfigSourceSchema.parse(values["config-source"]) };

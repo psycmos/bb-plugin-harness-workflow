@@ -193,6 +193,9 @@ const executionPolicyDefaults = {
   intakeConfidenceMin: 0.6, intakeAutoLaunch: false,
   loopDescobertas: false, loopMaxAttempts: 2, loopCooldownMinutes: 360, loopMaxDepth: 3, loopMaxActiveItems: 2,
   autofillMaxDispatchesPerTurn: 3, blockOnCoupledTestPin: true,
+  genericIntakeEnabled: false, genericIntakeStatuses: ["todo"], genericIntakeLabel: "loop:elegivel",
+  genericIntakeOrder: "priority_then_oldest", genericIntakeCutoffAt: null, genericIntakeMaxPerCycle: 2,
+  genericIntakeAllowedRoots: [],
 };
 
 function setup(
@@ -1103,7 +1106,7 @@ it("reads and updates dual T3 review through the team RPC and templates CLI", as
     exitCode: 0, stdout: JSON.stringify({ dualReview: true }),
   });
   expect(await kv.get("harness:team")).toEqual({
-    activeTemplateId: "quality", roleOverrides: {}, executionPolicy: expect.objectContaining({ dualReview: true }), cascadeRevision: 1,
+    activeTemplateId: "quality", roleOverrides: {}, executionPolicy: expect.objectContaining({ dualReview: true }), executionPolicyStoredKeys: ["dualReview"], cascadeRevision: 1,
   });
   expect(await service.team_apply_template({ templateId: "economy", clearOverrides: true }))
     .toMatchObject({ dualReview: true });
@@ -1127,11 +1130,20 @@ it("reads and updates dual T3 review and the rest of the execution policy atomic
   await kv.set("harness:team", { activeTemplateId: "quality", executionPolicy: { maxSlots: 12 } });
   const before = JSON.parse((await run(["templates"], true)).stdout!);
   expect(before).toMatchObject({ dualReview: false, executionPolicy: { ...defaults, maxSlots: 12 } });
+  const expectedSources = Object.fromEntries(
+    Object.keys(defaults).map((k) => [
+      k,
+      ["maxSlots", "batchMinTasks", "batchMaxTasks", "dualReviewOnRework"].includes(k) ? "stored" : "default",
+    ]),
+  );
   expect(await service.team_set_execution_policy({
     batchMinTasks: 8, batchMaxTasks: 9, dualReviewOnRework: true,
-  })).toEqual({ executionPolicy: {
-    ...defaults, maxSlots: 12, batchMinTasks: 8, batchMaxTasks: 9, dualReviewOnRework: true,
-  } });
+  })).toEqual({
+    executionPolicy: {
+      ...defaults, maxSlots: 12, batchMinTasks: 8, batchMaxTasks: 9, dualReviewOnRework: true,
+    },
+    executionPolicySources: expectedSources,
+  });
   const saved = await kv.get("harness:team");
   for (const invalid of [
     { dualReviewOnRework: "true" }, { maxSlots: 0 }, { maxSlots: 17 }, { maxSlots: 1.5 },
@@ -1187,7 +1199,7 @@ it("retains the selected template but retires legacy KV overrides even when old 
     worker: "claude-code/claude-opus-5-5", integrator: "codex/gpt-6.3-astra",
   });
   expect(await kv.get("harness:team")).toEqual({
-    activeTemplateId: "quality", roleOverrides: {}, executionPolicy: executionPolicyDefaults, cascadeRevision: 1,
+    activeTemplateId: "quality", roleOverrides: {}, executionPolicy: executionPolicyDefaults, executionPolicyStoredKeys: [], cascadeRevision: 1,
   });
 });
 
@@ -4933,7 +4945,7 @@ it("purges legacy mapped role overrides from KV idempotently on startup and refl
     expect(await svc.purgeMappedRoleOverrides()).toBe(1);
     expect(await svc.purgeMappedRoleOverrides()).toBe(0);
     expect(await kv.get("harness:team")).toEqual({
-      activeTemplateId: "balanced", roleOverrides: {}, executionPolicy: executionPolicyDefaults, cascadeRevision: 1,
+      activeTemplateId: "balanced", roleOverrides: {}, executionPolicy: executionPolicyDefaults, executionPolicyStoredKeys: [], cascadeRevision: 1,
     });
     expect(await svc.diagnostics()).toMatchObject({
       purgedMappedOverrides: 1,
@@ -4976,7 +4988,7 @@ it("purges legacy mapped role overrides from KV idempotently on startup and refl
     try {
       await plugin(bb);
       expect(await bb.storage.kv.get("harness:team")).toEqual({
-        activeTemplateId: "economy", roleOverrides: {}, executionPolicy: executionPolicyDefaults, cascadeRevision: 1,
+        activeTemplateId: "economy", roleOverrides: {}, executionPolicy: executionPolicyDefaults, executionPolicyStoredKeys: [], cascadeRevision: 1,
       });
       const doctor = await harness.runCli(["doctor", "--json"]);
       expect(doctor.exitCode).toBe(0);

@@ -34,7 +34,7 @@ import {
   type CatalogModel, type Tier,
 } from "./src/engine";
 import {
-  DEFAULT_EXECUTION_POLICY, discoveryProjectInputSchema, discoveryProjectSchema, executionPolicyFields, executionPolicySchema, isOrchestratorAliasModel, isUnversionedAliasModel,
+  DEFAULT_EXECUTION_POLICY, discoveryProjectInputSchema, discoveryProjectSchema, executionPolicyFields, executionPolicySchema, isOrchestratorAliasModel, isUnversionedAliasModel, normalizeGenericIntakeRootPath,
 } from "./src/engine/model-catalog";
 import { cascadeEntrySchema, CASCADE_LISTS, cascadesSchema, effectiveCascades, MAX_CASCADE_ENTRIES, resolveCascadeEntries, seedCascades, type CascadeList, type Cascades } from "./src/engine/cascade";
 import {
@@ -345,6 +345,7 @@ const trainProjectConfigSchema = z.strictObject({
   prSourceEnabled: z.boolean().optional(),
   prSourceLabel: z.string().optional(),
   prSourceRequiredStatus: z.string().optional(),
+  prSourceRequiredStatusSources: z.string().optional(),
   prSourcePostMergeNoticeDir: z.string().optional(),
 });
 type TrainProjectConfigShape = z.infer<typeof trainProjectConfigSchema>;
@@ -434,11 +435,13 @@ const discoveryProjectViewSchema = z.object({
   note: z.string().optional(),
 });
 const discoveryListSchema = z.object({ projects: z.array(discoveryProjectViewSchema), warnings: z.array(z.string()) });
+const executionPolicySourcesSchema = z.record(executionPolicyFields.keyof(), z.enum(["default", "stored"]));
 const teamStateSchema = z.object({
   activeTemplateId: z.string(),
   roleOverrides: roleOverridesSchema,
   dualReview: z.boolean(),
   executionPolicy: executionPolicySchema,
+  executionPolicySources: executionPolicySourcesSchema.optional(),
   effectivePolicy: z.record(overrideRoleSchema, catalogModelSchema),
   catalog: catalogStatusSchema.optional(),
   pendingCatalogOverrides: z.array(pendingCatalogOverrideSchema).optional(),
@@ -816,7 +819,10 @@ export const rpcContract = defineRpcContract({
   },
   team_set_execution_policy: {
     input: z.union([executionPolicyFields.partial(), z.strictObject({ reset: z.literal(true) })]),
-    output: z.object({ executionPolicy: executionPolicySchema }),
+    output: z.object({
+      executionPolicy: executionPolicySchema,
+      executionPolicySources: executionPolicySourcesSchema.optional(),
+    }),
   },
   team_set_cascade: {
     input: z.strictObject({
@@ -4207,6 +4213,7 @@ export function createHarnessService({
       prSourceEnabled: cfg.prSource.enabled,
       prSourceLabel: cfg.prSource.label,
       prSourceRequiredStatus: cfg.prSource.requiredStatus,
+      prSourceRequiredStatusSources: (cfg.prSource.requiredStatusSources ?? []).join(", "),
       prSourcePostMergeNoticeDir: cfg.prSource.postMergeNoticeDir ?? "",
     };
   }
@@ -4311,6 +4318,16 @@ export function createHarnessService({
         ...(ui.prSourceLabel !== undefined && ui.prSourceLabel.trim() ? { label: ui.prSourceLabel.trim() } : {}),
         ...(ui.prSourceRequiredStatus !== undefined && ui.prSourceRequiredStatus.trim()
           ? { requiredStatus: ui.prSourceRequiredStatus.trim() }
+          : {}),
+        ...(ui.prSourceRequiredStatusSources !== undefined
+          ? {
+              requiredStatusSources: ui.prSourceRequiredStatusSources.trim()
+                ? ui.prSourceRequiredStatusSources
+                    .split(/[\r\n,]+/)
+                    .map((s) => s.trim())
+                    .filter(Boolean)
+                : undefined,
+            }
           : {}),
         ...(ui.prSourcePostMergeNoticeDir !== undefined
           ? { postMergeNoticeDir: ui.prSourcePostMergeNoticeDir.trim() || null }
@@ -4719,6 +4736,13 @@ export function createHarnessService({
     ));
   }
 
+  function buildExecutionPolicySources(team: HarnessTeam): Record<keyof typeof DEFAULT_EXECUTION_POLICY, "default" | "stored"> {
+    const stored = new Set<string>(team.executionPolicyStoredKeys ?? []);
+    return Object.fromEntries(
+      executionPolicyFields.keyof().options.map((key) => [key, stored.has(key) ? "stored" : "default"]),
+    ) as Record<keyof typeof DEFAULT_EXECUTION_POLICY, "default" | "stored">;
+  }
+
   function teamState(team: HarnessTeam, catalog: typeof DEFAULT_MODELS, liveCodingModels: typeof DEFAULT_MODELS) {
     const templates = resolveTeamTemplates(catalog, liveCodingModels);
     return {
@@ -4726,6 +4750,7 @@ export function createHarnessService({
       state: {
         ...team,
         dualReview: team.executionPolicy.dualReview,
+        executionPolicySources: buildExecutionPolicySources(team),
         effectivePolicy: getEffectiveRolePolicy(catalog, team.activeTemplateId, availableOverrides(team, catalog), templates),
       },
     };
@@ -4734,10 +4759,54 @@ export function createHarnessService({
   function updateExecutionPolicy(input: RpcInput<"team_set_execution_policy">) {
     return mutate(async () => {
       const team = await store.getTeam();
+      let normalizedInput = input;
+      if (!("reset" in input) && input.genericIntakeAllowedRoots !== undefined) {
+        const canonicalRoots: string[] = [];
+        for (const root of input.genericIntakeAllowedRoots) {
+          const preCanon = normalizeGenericIntakeRootPath(root);
+          if (!preCanon) {
+            throw new Error(
+              `genericIntakeAllowedRoots: caminho inválido "${root}" (exige caminho POSIX absoluto com pelo menos 2 segmentos, sem ".", ".." nem raiz do sistema)`,
+            );
+          }
+          const resolved = resolve(preCanon);
+          const canonical = normalizeGenericIntakeRootPath(resolved);
+          if (!canonical) {
+            throw new Error(
+              `genericIntakeAllowedRoots: caminho canonizado inválido "${resolved}"`,
+            );
+          }
+          let isDir = false;
+          try {
+            isDir = nodeFs.existsSync(canonical) && nodeFs.statSync(canonical).isDirectory();
+          } catch {
+            isDir = false;
+          }
+          if (!isDir) {
+            throw new Error(`genericIntakeAllowedRoots: a pasta "${canonical}" não existe no disco ou não é um directório`);
+          }
+          if (!canonicalRoots.includes(canonical)) {
+            canonicalRoots.push(canonical);
+          }
+        }
+        normalizedInput = { ...input, genericIntakeAllowedRoots: canonicalRoots };
+      }
       const executionPolicy = executionPolicySchema.parse(
-        "reset" in input ? DEFAULT_EXECUTION_POLICY : { ...team.executionPolicy, ...input },
+        "reset" in normalizedInput ? DEFAULT_EXECUTION_POLICY : { ...team.executionPolicy, ...normalizedInput },
       );
-      return (await store.setTeam({ ...team, executionPolicy })).executionPolicy;
+      const executionPolicyStoredKeys = "reset" in input
+        ? []
+        : [...new Set([
+          ...(team.executionPolicyStoredKeys ?? []),
+          ...Object.keys(input).filter((k): k is keyof typeof DEFAULT_EXECUTION_POLICY =>
+            Object.hasOwn(DEFAULT_EXECUTION_POLICY, k) && (input as Record<string, unknown>)[k] !== undefined,
+          ),
+        ])];
+      const saved = await store.setTeam({ ...team, executionPolicy, executionPolicyStoredKeys });
+      return {
+        executionPolicy: saved.executionPolicy,
+        executionPolicySources: buildExecutionPolicySources(saved),
+      };
     });
   }
 
@@ -6500,12 +6569,12 @@ export function createHarnessService({
     },
     async team_set_dual_review(input: RpcInput<"team_set_dual_review">) {
       const patch = rpcContract.team_set_dual_review.input.parse(input);
-      const { dualReview } = await updateExecutionPolicy(patch);
-      return { dualReview };
+      const { executionPolicy } = await updateExecutionPolicy(patch);
+      return { dualReview: executionPolicy.dualReview };
     },
     async team_set_execution_policy(input: RpcInput<"team_set_execution_policy">) {
       const patch = rpcContract.team_set_execution_policy.input.parse(input);
-      return { executionPolicy: await updateExecutionPolicy(patch) };
+      return await updateExecutionPolicy(patch);
     },
     async team_set_cascade(input: RpcInput<"team_set_cascade">) {
       return setCascade(rpcContract.team_set_cascade.input.parse(input));

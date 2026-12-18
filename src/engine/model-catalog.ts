@@ -2,6 +2,58 @@ import { z } from "zod";
 import { DEFAULT_MODELS, DEFAULT_TEAM_TEMPLATES, H4_SCHEDULING_DEFAULTS } from "./catalog-data";
 import { reasoningLevelSchema, roleIdSchema, teamTemplateSchema, type CatalogModel, type ModelClass, type RoleId, type TeamTemplate } from "./types";
 
+export const GENERIC_INTAKE_STATUS_VALUES = [
+  "backlog",
+  "todo",
+  "in_progress",
+  "in_review",
+  "blocked",
+] as const;
+export type GenericIntakeStatus = (typeof GENERIC_INTAKE_STATUS_VALUES)[number];
+
+export const GENERIC_INTAKE_ORDER_VALUES = [
+  "priority_then_oldest",
+  "oldest_first",
+  "priority_then_newest",
+] as const;
+export type GenericIntakeOrder = (typeof GENERIC_INTAKE_ORDER_VALUES)[number];
+
+const STRICT_ISO_DATE_TIME_RE =
+  /^\d{4}-\d{2}-\d{2}(?:T\d{2}:\d{2}(?::\d{2}(?:\.\d{1,3})?)?(?:Z|[+-]\d{2}:\d{2}))?$/;
+
+export function isStrictIsoDateTime(value: string): boolean {
+  const trimmed = value.trim();
+  if (!STRICT_ISO_DATE_TIME_RE.test(trimmed)) return false;
+  const parsed = Date.parse(trimmed);
+  if (!Number.isFinite(parsed)) return false;
+  const [datePart] = trimmed.split("T");
+  const [year, month, day] = datePart!.split("-").map(Number);
+  const check = new Date(Date.UTC(year!, month! - 1, day!));
+  return (
+    check.getUTCFullYear() === year &&
+    check.getUTCMonth() === month! - 1 &&
+    check.getUTCDate() === day
+  );
+}
+
+export function normalizeGenericIntakeRootPath(value: string): string | null {
+  const trimmed = value.trim();
+  if (!trimmed || /[\x00-\x1f\x7f]/.test(trimmed)) return null;
+  // Apenas caminhos POSIX absolutos (recusa Windows C:\x, UNC \\servidor\x e relativos)
+  if (!trimmed.startsWith("/") || trimmed.includes("\\")) return null;
+  const rawSegments = trimmed.split("/");
+  // Recusa segmentos "." e ".." em qualquer posição (inclui "/.", "/./", "/.//", "/a/../b")
+  if (rawSegments.some((seg) => seg === "." || seg === "..")) return null;
+  const segments = rawSegments.filter(Boolean);
+  // Recusa a raiz do sistema ("/", "//") e caminhos de topo com menos de 2 segmentos (ex.: "/tmp", "/projects")
+  if (segments.length < 2) return null;
+  return `/${segments.join("/")}`;
+}
+
+export function isCleanAbsoluteRootPath(value: string): boolean {
+  return normalizeGenericIntakeRootPath(value) !== null;
+}
+
 export const executionPolicyFields = z.strictObject({
   dualReview: z.boolean(),
   dualReviewOnRework: z.boolean(),
@@ -41,6 +93,33 @@ export const executionPolicyFields = z.strictObject({
   loopMaxActiveItems: z.int().min(1).max(4),
   autofillMaxDispatchesPerTurn: z.int().min(1).max(6),
   blockOnCoupledTestPin: z.boolean(),
+  genericIntakeEnabled: z.boolean(),
+  genericIntakeStatuses: z
+    .array(z.enum(GENERIC_INTAKE_STATUS_VALUES))
+    .min(1, "genericIntakeStatuses deve ter pelo menos um estado válido")
+    .transform((items) => [...new Set(items)]),
+  genericIntakeLabel: z
+    .string()
+    .trim()
+    .min(1, "genericIntakeLabel não pode ficar vazio")
+    .max(64, "genericIntakeLabel tem no máximo 64 caracteres")
+    .regex(/^[A-Za-z0-9][A-Za-z0-9:._-]{0,63}$/, "genericIntakeLabel tem caracteres inválidos"),
+  genericIntakeOrder: z.enum(GENERIC_INTAKE_ORDER_VALUES),
+  genericIntakeCutoffAt: z
+    .string()
+    .trim()
+    .refine(isStrictIsoDateTime, "genericIntakeCutoffAt deve ser uma data/hora ISO-8601 válida (ex.: 2026-12-18T00:00:00Z)")
+    .nullable(),
+  genericIntakeMaxPerCycle: z.int().min(1).max(10),
+  genericIntakeAllowedRoots: z
+    .array(
+      z
+        .string()
+        .trim()
+        .min(1, "Cada raiz em genericIntakeAllowedRoots não pode ficar vazia")
+        .refine(isCleanAbsoluteRootPath, "Cada raiz em genericIntakeAllowedRoots tem de ser um caminho absoluto sem '..'"),
+    )
+    .transform((items) => [...new Set(items)]),
 });
 
 export const executionPolicySchema = executionPolicyFields.refine(
@@ -89,7 +168,17 @@ export const DEFAULT_EXECUTION_POLICY: Readonly<ExecutionPolicy> = {
   loopMaxActiveItems: 2,
   autofillMaxDispatchesPerTurn: 3,
   blockOnCoupledTestPin: true,
+  genericIntakeEnabled: false,
+  genericIntakeStatuses: ["todo"],
+  genericIntakeLabel: "loop:elegivel",
+  genericIntakeOrder: "priority_then_oldest",
+  genericIntakeCutoffAt: null,
+  genericIntakeMaxPerCycle: 2,
+  genericIntakeAllowedRoots: [],
 };
+
+export type ExecutionPolicySource = "default" | "stored";
+export type ExecutionPolicySources = Record<keyof ExecutionPolicy, ExecutionPolicySource>;
 
 const discoveryProjectFields = z.strictObject({
   prefix: z.string().trim().toUpperCase().regex(/^[A-Z][A-Z0-9]{1,9}$/, "prefix must match ^[A-Z][A-Z0-9]{1,9}$"),

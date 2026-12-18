@@ -1,6 +1,21 @@
 import { spawn, type ChildProcess } from "node:child_process";
 import { createHash, randomBytes } from "node:crypto";
-import { existsSync, lstatSync, mkdirSync, readFileSync, realpathSync, renameSync, unlinkSync, writeFileSync } from "node:fs";
+import {
+  closeSync,
+  constants as fsConstants,
+  existsSync,
+  fchmodSync,
+  fstatSync,
+  lstatSync,
+  mkdirSync,
+  openSync,
+  readFileSync,
+  realpathSync,
+  renameSync,
+  unlinkSync,
+  writeFileSync,
+  writeSync,
+} from "node:fs";
 import { dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
 import {
   checkUntrustedLotsWithoutVerify,
@@ -15,6 +30,7 @@ import {
   type TrainDeliveryResult,
 } from "./executors";
 import type { PushActorDiagnostics } from "./push-actor";
+import { lookupRuntimeIntegrator } from "./integrator-resolver";
 import {
   composeTrainInObjectStore,
   DEFAULT_GIT_TIMEOUT_MS,
@@ -29,9 +45,15 @@ import {
   type TrainLotInput,
   type VerifyLotAttestationResult,
 } from "./git-ops";
-import type { PrLotSourceMetadata, PrUpdateState, WaitingOutdatedPr } from "./pr-source";
+import {
+  hasValidRequiredStatusSources,
+  type PrLotSourceMetadata,
+  type PrUpdateState,
+  type WaitingOutdatedPr,
+} from "./pr-source";
 import {
   createDefaultRepoConfig,
+  isDirectPushIntegrationStrategy,
   parseRepoReleaseTrainFile,
   resolveEffectiveRepoConfig,
   type PostMergeIntegratorNotice,
@@ -219,6 +241,8 @@ export interface PendingPostMergeNotice {
   lastAttemptAtMs: number | null;
   lastError: string | null;
   attentionRaised: boolean;
+  inFlightSinceMs?: number | null;
+  inFlightOwner?: string | null;
 }
 
 export interface PendingMergeIntent {
@@ -234,6 +258,9 @@ export interface PendingMergeIntent {
   manifestPath: string;
   target: { crew: string; memberAddress: string; projectId?: string | null } | null;
   recordedAtMs: number;
+  reconcileFailures?: number;
+  lastReconcileError?: string | null;
+  reconcileAttentionRaised?: boolean;
 }
 
 export interface RepoQueueState {
@@ -337,6 +364,7 @@ export interface ReleaseTrainEngineOptions {
     reason: string;
   }) => Promise<void> | void;
   onPostMergeNotify?: (event: PostMergeIntegratorNoticeEvent) => Promise<void> | void;
+  runtimeConfigPath?: string;
   diagnosePushActor?: (params: { repo: string; remote: string }) => Promise<PushActorDiagnostics | null> | PushActorDiagnostics | null;
 }
 
@@ -1624,70 +1652,295 @@ export function createReleaseTrainEngine(options: ReleaseTrainEngineOptions) {
     return null;
   }
 
-  function reconcilePendingMergeIntentLocked(
+  const POST_MERGE_NOTICE_INFLIGHT_TIMEOUT_MS = 120_000;
+
+  function assertPathNotSymlinkIfExists(filePath: string): void {
+    try {
+      const st = lstatSync(filePath);
+      if (st.isSymbolicLink()) {
+        throw new Error(`refused symlink at ${filePath}`);
+      }
+      if (!st.isFile()) {
+        throw new Error(`refused non-regular file at ${filePath}`);
+      }
+    } catch (err) {
+      if ((err as NodeJS.ErrnoException)?.code === "ENOENT") return;
+      throw err;
+    }
+  }
+
+  function appendOverflowNoticeSecure(
+    storageDir: string,
+    lines: string,
+    limits: { maxBytes: number; maxFiles: number },
+  ): string {
+    const overflowPath = join(storageDir, "post-merge-notices-overflow.jsonl");
+    mkdirSync(storageDir, { recursive: true });
+    assertPathNotSymlinkIfExists(overflowPath);
+
+    const maxBytes = Math.max(4096, limits.maxBytes);
+    const maxFiles = Math.max(1, limits.maxFiles);
+    const payloadBytes = Buffer.byteLength(lines, "utf8");
+    const openFlags =
+      fsConstants.O_WRONLY |
+      fsConstants.O_CREAT |
+      fsConstants.O_APPEND |
+      (typeof fsConstants.O_NOFOLLOW === "number" ? fsConstants.O_NOFOLLOW : 0);
+
+    let fd = openSync(overflowPath, openFlags, 0o600);
+    try {
+      const st = fstatSync(fd);
+      if (!st.isFile()) {
+        throw new Error(`refused non-regular file descriptor at ${overflowPath}`);
+      }
+      fchmodSync(fd, 0o600);
+
+      if (st.size > 0 && st.size + payloadBytes > maxBytes) {
+        closeSync(fd);
+        fd = -1;
+        // Rotação: mantém no máximo maxFiles ficheiros (activo + .1 .. .(maxFiles-1))
+        if (maxFiles === 1) {
+          assertPathNotSymlinkIfExists(overflowPath);
+          unlinkSync(overflowPath);
+        } else {
+          const maxArchiveIdx = maxFiles - 1;
+          for (let idx = maxArchiveIdx; idx >= 1; idx -= 1) {
+            const dst = `${overflowPath}.${idx}`;
+            assertPathNotSymlinkIfExists(dst);
+            if (idx === maxArchiveIdx && existsSync(dst)) {
+              unlinkSync(dst);
+            }
+            const src = idx === 1 ? overflowPath : `${overflowPath}.${idx - 1}`;
+            if (existsSync(src)) {
+              assertPathNotSymlinkIfExists(src);
+              renameSync(src, dst);
+            }
+          }
+        }
+        fd = openSync(overflowPath, openFlags, 0o600);
+        const stNew = fstatSync(fd);
+        if (!stNew.isFile()) {
+          throw new Error(`refused non-regular file descriptor at ${overflowPath}`);
+        }
+        fchmodSync(fd, 0o600);
+      }
+
+      writeSync(fd, lines, null, "utf8");
+    } finally {
+      if (fd >= 0) {
+        try {
+          closeSync(fd);
+        } catch {
+          // ignore close error
+        }
+      }
+    }
+    return overflowPath;
+  }
+
+  async function enqueuePendingPostMergeNoticeLocked(
     state: RepoQueueState,
     config: ReleaseTrainRepoConfig,
     lock: AtomicFileLockHandle,
-  ): void {
+    notice: PendingPostMergeNotice,
+  ): Promise<void> {
+    lock.assertHeld();
+    const notified = state.notifiedMergeKeys ?? [];
+    const pending = state.pendingPostMergeNotices ?? [];
+    if (
+      notified.includes(notice.eventKey) ||
+      pending.some((n) => n.eventKey === notice.eventKey)
+    ) {
+      return;
+    }
+    const maxQueue = Math.max(1, config.pendingPostMergeNoticesMaxQueue ?? 20);
+    const nextQueue = [...pending, notice];
+    if (nextQueue.length > maxQueue) {
+      const overflowCount = nextQueue.length - maxQueue;
+      const evicted = nextQueue.slice(0, overflowCount);
+      const archivedAtMs = nowMs();
+      const lines =
+        evicted
+          .map((item) => JSON.stringify({ archivedAtMs, ...item }))
+          .join("\n") + "\n";
+      try {
+        const overflowPath = appendOverflowNoticeSecure(options.storageDir, lines, {
+          maxBytes: config.logMaxBytes,
+          maxFiles: config.logMaxFiles,
+        });
+        state.pendingPostMergeNotices = nextQueue.slice(-maxQueue);
+        await publishAttentionOnce(state, lock, {
+          dedupeKey: `release-train-post-merge-queue-overflow:${state.projectId}`,
+          projectId: state.projectId,
+          repo: state.repo,
+          trainId: notice.trainId,
+          title: `Fila de avisos pós-fusão excedida (${maxQueue})`,
+          summary: `${overflowCount} aviso(s) pós-fusão mais antigos foram guardados em disco (${overflowPath}, 0600) sem descarte silencioso.`,
+          lotIds: evicted.flatMap((e) => e.deliveredLotIds),
+          options: [],
+          kind: "blocker",
+          severity: "high",
+        });
+      } catch (err) {
+        const errMsg = err instanceof Error ? err.message : String(err);
+        state.lastNoticeError = `falha ao arquivar transbordo de avisos pós-fusão: ${errMsg}`;
+        // Não descarta os avisos se o arquivo seguro falhar (ex.: symlink recusado).
+        state.pendingPostMergeNotices = nextQueue;
+        await publishAttentionOnce(state, lock, {
+          dedupeKey: `release-train-post-merge-queue-overflow-err:${state.projectId}`,
+          projectId: state.projectId,
+          repo: state.repo,
+          trainId: notice.trainId,
+          title: `Falha ao arquivar transbordo de avisos pós-fusão`,
+          summary: `Recusado escrever post-merge-notices-overflow.jsonl (${errMsg}); avisos mantidos em fila.`,
+          lotIds: evicted.flatMap((e) => e.deliveredLotIds),
+          options: [],
+          kind: "blocker",
+          severity: "high",
+        });
+      }
+    } else {
+      state.pendingPostMergeNotices = nextQueue;
+    }
+  }
+
+  async function reconcilePendingMergeIntentLocked(
+    state: RepoQueueState,
+    config: ReleaseTrainRepoConfig,
+    lock: AtomicFileLockHandle,
+  ): Promise<void> {
     const intent = state.pendingMergeIntent;
     if (!intent) return;
     lock.assertHeld();
 
-    // Best-effort fetch do ramo alvo para confirmar se o push antes do crash chegou ao remoto.
-    gitRunner(intent.repo, ["fetch", "--no-tags", config.remote, intent.targetBranch]);
+    const fetchRes = gitRunner(intent.repo, [
+      "fetch",
+      "--no-tags",
+      config.remote,
+      intent.targetBranch,
+    ]);
     const remoteRef = `refs/remotes/${config.remote}/${intent.targetBranch}`;
     const localRef = `refs/heads/${intent.targetBranch}`;
-    const isAncestorRemote = gitRunner(intent.repo, [
-      "merge-base",
-      "--is-ancestor",
-      intent.compositeSha,
-      remoteRef,
-    ]);
-    const isAncestorLocal =
-      isAncestorRemote.status === 0
-        ? isAncestorRemote
-        : gitRunner(intent.repo, [
-            "merge-base",
-            "--is-ancestor",
-            intent.compositeSha,
-            localRef,
-          ]);
 
-    if (isAncestorLocal.status === 0) {
-      const notified = state.notifiedMergeKeys ?? [];
-      const pending = state.pendingPostMergeNotices ?? [];
-      if (
-        !notified.includes(intent.eventKey) &&
-        !pending.some((n) => n.eventKey === intent.eventKey)
-      ) {
-        state.pendingPostMergeNotices = [
-          ...pending,
-          {
-            eventKey: intent.eventKey,
-            projectId: intent.projectId,
-            repo: intent.repo,
-            targetBranch: intent.targetBranch,
-            domain: intent.domain,
-            trainId: intent.trainId,
-            compositeSha: intent.compositeSha,
-            deliveredLotIds: [...intent.deliveredLotIds],
-            ...(intent.deliveredLots ? { deliveredLots: intent.deliveredLots } : {}),
-            manifestPath: intent.manifestPath,
-            target: intent.target,
-            attempts: 0,
-            firstFailedAtMs: null,
-            lastAttemptAtMs: null,
-            lastError: null,
-            attentionRaised: false,
-          },
-        ].slice(-20);
-      }
+    const isAncestorRemote =
+      fetchRes.status === 0
+        ? gitRunner(intent.repo, ["merge-base", "--is-ancestor", intent.compositeSha, remoteRef])
+        : null;
+    const isAncestorLocal =
+      isAncestorRemote && isAncestorRemote.status === 0
+        ? isAncestorRemote
+        : gitRunner(intent.repo, ["merge-base", "--is-ancestor", intent.compositeSha, localRef]);
+
+    const provenMerged =
+      (isAncestorRemote !== null && isAncestorRemote.status === 0) ||
+      isAncestorLocal.status === 0;
+
+    if (provenMerged) {
+      await enqueuePendingPostMergeNoticeLocked(state, config, lock, {
+        eventKey: intent.eventKey,
+        projectId: intent.projectId,
+        repo: intent.repo,
+        targetBranch: intent.targetBranch,
+        domain: intent.domain,
+        trainId: intent.trainId,
+        compositeSha: intent.compositeSha,
+        deliveredLotIds: [...intent.deliveredLotIds],
+        ...(intent.deliveredLots ? { deliveredLots: intent.deliveredLots } : {}),
+        manifestPath: intent.manifestPath,
+        target: intent.target,
+        attempts: 0,
+        firstFailedAtMs: null,
+        lastAttemptAtMs: null,
+        lastError: null,
+        attentionRaised: false,
+      });
       if (state.runtimeState === "verifying") {
         state.runtimeState = "idle";
       }
+      state.pendingMergeIntent = null;
+      await dismissAttentionKey(
+        state,
+        lock,
+        `release-train-reconcile-intent:${state.projectId}:${intent.eventKey}`,
+      );
+      saveState(state, lock);
+      return;
     }
 
-    state.pendingMergeIntent = null;
+    // Prova negativa: fetch sucedeu e git merge-base --is-ancestor confirmou rc=1 (não é ancestral).
+    const provenNotMerged =
+      fetchRes.status === 0 &&
+      isAncestorRemote !== null &&
+      isAncestorRemote.status === 1 &&
+      (isAncestorLocal.status === 1 || isAncestorLocal.status === 128);
+
+    if (provenNotMerged) {
+      state.pendingMergeIntent = null;
+      await dismissAttentionKey(
+        state,
+        lock,
+        `release-train-reconcile-intent:${state.projectId}:${intent.eventKey}`,
+      );
+      saveState(state, lock);
+      return;
+    }
+
+    // Leitura inconclusiva (fetch falhou ou git merge-base devolveu rc diferente de 0/1, ex. rc 128):
+    // MANTÉM a intenção, emite Atenção única e estaciona com motivo ao atingir pendingMergeReconcileMaxAttempts.
+    const failures = (intent.reconcileFailures ?? 0) + 1;
+    const errDetail =
+      fetchRes.status !== 0
+        ? `git fetch falhou (rc=${fetchRes.status}): ${(fetchRes.stderr || fetchRes.stdout || "erro de rede").trim().slice(0, 240)}`
+        : `git merge-base inconclusivo (remote rc=${isAncestorRemote?.status ?? "n/a"}, local rc=${isAncestorLocal.status})`;
+    const alertThreshold = Math.max(1, config.pendingMergeReconcileAlertAfterFailures ?? 3);
+    const maxAttempts = Math.max(1, config.pendingMergeReconcileMaxAttempts ?? 5);
+    const updatedIntent: PendingMergeIntent = {
+      ...intent,
+      reconcileFailures: failures,
+      lastReconcileError: errDetail,
+    };
+    if (failures >= alertThreshold && !updatedIntent.reconcileAttentionRaised) {
+      const published = await publishAttentionOnce(state, lock, {
+        dedupeKey: `release-train-reconcile-intent:${state.projectId}:${intent.eventKey}`,
+        projectId: state.projectId,
+        repo: state.repo,
+        trainId: intent.trainId,
+        title: `Reconciliação pós-fusão falhou ${failures}x (${intent.trainId})`,
+        summary: `Não foi possível confirmar se ${intent.compositeSha.slice(0, 12)} entrou em ${intent.targetBranch} (${errDetail}). A intenção mantém-se para nova tentativa.`,
+        lotIds: [...intent.deliveredLotIds],
+        options: [],
+        kind: "blocker",
+        severity: "high",
+      });
+      if (published) {
+        updatedIntent.reconcileAttentionRaised = true;
+      }
+    }
+    if (failures >= maxAttempts) {
+      const exhaustedReason = `pending-merge-reconcile-exhausted: reconciliação inconclusiva ${failures}/${maxAttempts} para ${intent.eventKey} (${errDetail})`;
+      state.paused = true;
+      state.runtimeState = "paused";
+      state.lastRejection = {
+        lotId: intent.deliveredLotIds[0] ?? intent.trainId,
+        taskKey: intent.deliveredLots?.[0]?.taskKey ?? intent.trainId,
+        prNumber: intent.deliveredLots?.[0]?.source?.kind === "github-pr" ? intent.deliveredLots[0].source.prNumber : null,
+        reason: exhaustedReason,
+        atMs: nowMs(),
+      };
+      await publishAttentionOnce(state, lock, {
+        dedupeKey: `release-train-reconcile-exhausted:${state.projectId}:${intent.eventKey}`,
+        projectId: state.projectId,
+        repo: state.repo,
+        trainId: intent.trainId,
+        title: `Fila estacionada: reconciliação inconclusiva (${failures}/${maxAttempts})`,
+        summary: `${exhaustedReason}. Confirma o estado em ${intent.targetBranch} e retoma explicitamente.`,
+        lotIds: [...intent.deliveredLotIds],
+        options: [],
+        kind: "blocker",
+        severity: "high",
+      });
+    }
+    state.pendingMergeIntent = updatedIntent;
     saveState(state, lock);
   }
 
@@ -1700,8 +1953,14 @@ export function createReleaseTrainEngine(options: ReleaseTrainEngineOptions) {
     maxPerTick?: number;
   }): Promise<void> {
     const maxPerTick = Math.max(1, params.maxPerTick ?? 3);
+    const flightOwner = `pid-${process.pid}-${randomBytes(4).toString("hex")}`;
 
-    // Passo 1 (sob bloqueio, rápido): recolher snapshot de até maxPerTick avisos pendentes.
+    // Passo 1 (sob bloqueio, rápido): seleccionar até maxPerTick avisos pendentes não em curso
+    // e persistir a marca inFlightSinceMs ANTES de libertar o lock.
+    // Semântica declarada: entrega pelo menos uma vez (at-least-once). Se o processo cair
+    // exactamente entre o envio bem-sucedido no Passo 2 e a gravação do Passo 3, a marca expira
+    // após POST_MERGE_NOTICE_INFLIGHT_TIMEOUT_MS (120 s) e o aviso é reenviado com o mesmo
+    // mergeKey e compositeSha no texto para deduplicação idempotente no receptor.
     const toSend = await withRepoLock(params.repo, params.targetBranch, (lock) => {
       lock.assertHeld();
       const state = loadOrInitState(
@@ -1713,10 +1972,52 @@ export function createReleaseTrainEngine(options: ReleaseTrainEngineOptions) {
       const queue = state.pendingPostMergeNotices ?? [];
       if (queue.length === 0) return [] as PendingPostMergeNotice[];
       const notified = new Set<string>(state.notifiedMergeKeys ?? []);
-      return queue.filter((n) => !notified.has(n.eventKey)).slice(0, maxPerTick);
+      const now = nowMs();
+      const selected: PendingPostMergeNotice[] = [];
+      let mutated = false;
+      const nextQueue = queue.map((n) => {
+        if (notified.has(n.eventKey)) return n;
+        const inFlightFresh =
+          typeof n.inFlightSinceMs === "number" &&
+          now - n.inFlightSinceMs < POST_MERGE_NOTICE_INFLIGHT_TIMEOUT_MS;
+        if (inFlightFresh || selected.length >= maxPerTick) {
+          return n;
+        }
+        const marked: PendingPostMergeNotice = {
+          ...n,
+          inFlightSinceMs: now,
+          inFlightOwner: flightOwner,
+        };
+        selected.push(marked);
+        mutated = true;
+        return marked;
+      });
+      if (mutated) {
+        state.pendingPostMergeNotices = nextQueue;
+        saveState(state, lock);
+      }
+      return selected;
     });
 
     if (toSend.length === 0) return;
+
+    function resolveOwnerPostMergeTarget(
+      noticeTarget: PendingPostMergeNotice["target"],
+      ownerConfigTarget: ReleaseTrainRepoConfig["postMergeIntegratorNotice"],
+      projectId: string,
+    ): { crew: string; memberAddress: string; projectId?: string | null } | null {
+      const direct = noticeTarget ?? ownerConfigTarget ?? null;
+      if (direct) return direct;
+      const runtimeMapped = lookupRuntimeIntegrator(projectId, options.runtimeConfigPath);
+      if (runtimeMapped) {
+        return {
+          crew: runtimeMapped.crew,
+          memberAddress: runtimeMapped.memberAddress,
+          projectId: runtimeMapped.integratorProjectId,
+        };
+      }
+      return null;
+    }
 
     // Passo 2 (FORA do bloqueio do repositório): enviar cada aviso sem segurar o lock.
     const outcomes: Array<{
@@ -1724,11 +2025,16 @@ export function createReleaseTrainEngine(options: ReleaseTrainEngineOptions) {
       ok: boolean;
       error: string | null;
       attemptAtMs: number;
+      immediateAlert?: boolean;
     }> = [];
 
     for (const notice of toSend) {
       const attemptAtMs = nowMs();
-      const target = notice.target ?? params.config.postMergeIntegratorNotice ?? null;
+      const target = resolveOwnerPostMergeTarget(
+        notice.target,
+        params.config.postMergeIntegratorNotice,
+        notice.projectId,
+      );
       const deliveredLots = notice.deliveredLots ?? [];
       try {
         if (options.onPostMergeNotify) {
@@ -1744,13 +2050,25 @@ export function createReleaseTrainEngine(options: ReleaseTrainEngineOptions) {
             deliveredAtMs: attemptAtMs,
             target,
           });
-        } else if (target && options.deps?.sendCrew) {
+        } else if (!target) {
+          outcomes.push({
+            eventKey: notice.eventKey,
+            ok: false,
+            error:
+              "destino por definir: configura postMergeIntegratorNotice no dono ou no harness-runtime-config.json",
+            attemptAtMs,
+            immediateAlert: true,
+          });
+          continue;
+        } else if (options.deps?.sendCrew) {
           const res = await options.deps.sendCrew({
             crew: target.crew,
             memberAddress: target.memberAddress,
             projectId: target.projectId ?? notice.projectId,
             manifestPath: notice.manifestPath,
             trainId: notice.trainId,
+            mergeKey: notice.eventKey,
+            compositeSha: notice.compositeSha,
           });
           if (res && res.ok === false) {
             throw new Error(res.error?.trim() || "sendCrew devolveu ok: false");
@@ -1817,9 +2135,11 @@ export function createReleaseTrainEngine(options: ReleaseTrainEngineOptions) {
             firstFailedAtMs: notice.firstFailedAtMs ?? outcome.attemptAtMs,
             lastAttemptAtMs: outcome.attemptAtMs,
             lastError: outcome.error,
+            inFlightSinceMs: null,
+            inFlightOwner: null,
           };
           state.lastNoticeError = updated.lastError;
-          if (updated.attempts >= alertThreshold && !updated.attentionRaised) {
+          if ((outcome.immediateAlert || updated.attempts >= alertThreshold) && !updated.attentionRaised) {
             const targetLabel = target ? target.memberAddress : "integrador do domínio";
             const published = await publishAttentionOnce(state, lock, {
               dedupeKey: `release-train-post-merge-notice:${state.projectId}:${updated.eventKey}`,
@@ -1903,35 +2223,31 @@ export function createReleaseTrainEngine(options: ReleaseTrainEngineOptions) {
       });
     }
 
-    if (delivery.status === "delivered" && (config.postMergeIntegratorNotice || options.onPostMergeNotify)) {
+    if (
+      delivery.status === "delivered" &&
+      (config.postMergeIntegratorNotice || options.onPostMergeNotify || options.deps?.sendCrew)
+    ) {
       const includedSet = new Set(delivery.includedLotIds);
       const deliveredLots = batchLots.filter((lot) => includedSet.has(lot.id));
       const eventKey = `${trainId}:${delivery.compositeSha ?? ""}`;
-      const notified = state.notifiedMergeKeys ?? [];
-      const pendingNotices = state.pendingPostMergeNotices ?? [];
-      if (!notified.includes(eventKey) && !pendingNotices.some((n) => n.eventKey === eventKey)) {
-        state.pendingPostMergeNotices = [
-          ...pendingNotices,
-          {
-            eventKey,
-            projectId,
-            repo,
-            targetBranch,
-            domain: batchDomain,
-            trainId,
-            compositeSha: delivery.compositeSha,
-            deliveredLotIds: deliveredLots.map((l) => l.id),
-            deliveredLots,
-            manifestPath,
-            target: config.postMergeIntegratorNotice ?? null,
-            attempts: 0,
-            firstFailedAtMs: null,
-            lastAttemptAtMs: null,
-            lastError: null,
-            attentionRaised: false,
-          },
-        ].slice(-20);
-      }
+      await enqueuePendingPostMergeNoticeLocked(state, config, lock, {
+        eventKey,
+        projectId,
+        repo,
+        targetBranch,
+        domain: batchDomain,
+        trainId,
+        compositeSha: delivery.compositeSha,
+        deliveredLotIds: deliveredLots.map((l) => l.id),
+        deliveredLots,
+        manifestPath,
+        target: config.postMergeIntegratorNotice ?? null,
+        attempts: 0,
+        firstFailedAtMs: null,
+        lastAttemptAtMs: null,
+        lastError: null,
+        attentionRaised: false,
+      });
       state.pendingMergeIntent = null;
       saveState(state, lock);
     } else if (state.pendingMergeIntent) {
@@ -2189,9 +2505,22 @@ export function createReleaseTrainEngine(options: ReleaseTrainEngineOptions) {
       });
 
       const state = loadOrInitState(input.projectId, projectName, input.repo, targetBranch);
-      reconcilePendingMergeIntentLocked(state, config, lock);
+      await reconcilePendingMergeIntentLocked(state, config, lock);
       if ((state.pendingPostMergeNotices?.length ?? 0) > 0) {
         shouldFlushNotices = true;
+      }
+      if (state.pendingMergeIntent) {
+        lock.assertHeld();
+        state.runtimeState = "guard-blocked";
+        state.nextWakeAtMs = null;
+        saveState(state, lock);
+        return {
+          action: "wait",
+          reason: "pending-merge-intent-unresolved",
+          trainId: state.pendingMergeIntent.trainId,
+          nextWakeAtMs: null,
+          refusedOverrides,
+        };
       }
       if (config.mode === "off") {
         lock.assertHeld();
@@ -2438,12 +2767,22 @@ export function createReleaseTrainEngine(options: ReleaseTrainEngineOptions) {
         deps: { ...options.deps, nowMs },
         assertLockHeld: () => lock.assertHeld(),
         onBeforePromote: (intent) => {
-          if (!effectiveConfig.postMergeIntegratorNotice && !options.onPostMergeNotify) return;
+          if (!effectiveConfig.postMergeIntegratorNotice && !options.onPostMergeNotify && !options.deps?.sendCrew) return;
           lock.assertHeld();
+          const nextEventKey = `${intent.trainId}:${intent.compositeSha}`;
+          if (
+            state.pendingMergeIntent &&
+            state.pendingMergeIntent.eventKey !== nextEventKey &&
+            state.pendingMergeIntent.trainId !== intent.trainId
+          ) {
+            throw new Error(
+              `pending-merge-intent-unresolved: não é permitido substituir intenção ${state.pendingMergeIntent.eventKey} por ${nextEventKey}`,
+            );
+          }
           const includedIds = new Set(intent.includedLots.map((l) => l.id));
           const includedQueued = batchLots.filter((l) => includedIds.has(l.id));
           state.pendingMergeIntent = {
-            eventKey: `${intent.trainId}:${intent.compositeSha}`,
+            eventKey: nextEventKey,
             projectId: input.projectId,
             repo: input.repo,
             targetBranch,
@@ -2728,9 +3067,32 @@ export function createReleaseTrainEngine(options: ReleaseTrainEngineOptions) {
         entry.repo,
         targetBranch,
       );
-      reconcilePendingMergeIntentLocked(state, config, lock);
+      await reconcilePendingMergeIntentLocked(state, config, lock);
       if ((state.pendingPostMergeNotices?.length ?? 0) > 0) {
         shouldFlushNotices = true;
+      }
+      if (state.pendingMergeIntent) {
+        state.runtimeState = "guard-blocked";
+        state.nextWakeAtMs = null;
+        saveState(state, lock);
+        return {
+          status: "parked-external",
+          executorKind: config.deliveryExecutor.kind,
+          trainId: state.pendingMergeIntent.trainId,
+          domain: state.pendingMergeIntent.domain,
+          includedLotIds: [],
+          evictedLotIds: [],
+          deferredLotIds: state.pendingLots.map((l) => l.id),
+          mainConflictLotIds: [],
+          compositeSha: null,
+          compositeTree: null,
+          trainRef: null,
+          localSync: null,
+          verifyAttempts: 0,
+          bisectionSteps: 0,
+          durationMs: 0,
+          error: `pending-merge-intent-unresolved: reconciliação pós-fusão pendente para ${state.pendingMergeIntent.eventKey}`,
+        };
       }
 
       let batchLots = [...state.pendingLots];
@@ -2859,12 +3221,22 @@ export function createReleaseTrainEngine(options: ReleaseTrainEngineOptions) {
         deps: { ...options.deps, nowMs },
         assertLockHeld: () => lock.assertHeld(),
         onBeforePromote: (intent) => {
-          if (!effectiveConfig.postMergeIntegratorNotice && !options.onPostMergeNotify) return;
+          if (!effectiveConfig.postMergeIntegratorNotice && !options.onPostMergeNotify && !options.deps?.sendCrew) return;
           lock.assertHeld();
+          const nextEventKey = `${intent.trainId}:${intent.compositeSha}`;
+          if (
+            state.pendingMergeIntent &&
+            state.pendingMergeIntent.eventKey !== nextEventKey &&
+            state.pendingMergeIntent.trainId !== intent.trainId
+          ) {
+            throw new Error(
+              `pending-merge-intent-unresolved: não é permitido substituir intenção ${state.pendingMergeIntent.eventKey} por ${nextEventKey}`,
+            );
+          }
           const includedIds = new Set(intent.includedLots.map((l) => l.id));
           const includedQueued = batchLots.filter((l) => includedIds.has(l.id));
           state.pendingMergeIntent = {
-            eventKey: `${intent.trainId}:${intent.compositeSha}`,
+            eventKey: nextEventKey,
             projectId: input.projectId,
             repo: entry.repo,
             targetBranch,
@@ -2939,9 +3311,14 @@ export function createReleaseTrainEngine(options: ReleaseTrainEngineOptions) {
   async function resumeRepo(projectId: string, repo?: string): Promise<void> {
     const { config } = await resolveProjectConfig(projectId);
     const entry = resolveRepoEntry(projectId, repo, config.targetBranch);
-    await withRepoLock(entry.repo, entry.targetBranch, (lock) => {
+    await withRepoLock(entry.repo, entry.targetBranch, async (lock) => {
       const state = loadOrInitState(projectId, entry.projectName, entry.repo, entry.targetBranch);
       state.paused = false;
+      if (state.pendingMergeIntent) {
+        const key = `release-train-reconcile-exhausted:${projectId}:${state.pendingMergeIntent.eventKey}`;
+        state.pendingMergeIntent = { ...state.pendingMergeIntent, reconcileFailures: 0 };
+        await dismissAttentionKey(state, lock, key);
+      }
       state.runtimeState = state.pendingLots.length > 0 ? "collecting" : "idle";
       saveState(state, lock);
     });
@@ -3213,15 +3590,43 @@ export function createReleaseTrainEngine(options: ReleaseTrainEngineOptions) {
       }
 
       let guardWarning: string | null = null;
+      let blockingGuardWarning: string | null = null;
       if (configSourceInfo?.error) {
         guardWarning = configSourceInfo.summary;
+        blockingGuardWarning = configSourceInfo.summary;
       } else if (effectiveMode === "auto") {
         if (cfg.requirePreMergeGuards && (!cfg.preMergeCommand || !cfg.autoIntegrationSwitchPath)) {
           guardWarning =
             "modo auto bloqueado: requirePreMergeGuards exige preMergeCommand e autoIntegrationSwitchPath";
+          blockingGuardWarning = guardWarning;
         } else if (!cfg.preMergeCommand && !cfg.autoIntegrationSwitchPath && cfg.preMergeGuards.length === 0) {
           guardWarning = "modo auto ligado sem guardas de pré-fusão configuradas";
+          blockingGuardWarning = guardWarning;
         }
+      }
+      if (
+        cfg.prSource.enabled &&
+        !hasValidRequiredStatusSources(cfg.prSource.requiredStatusSources)
+      ) {
+        if (isDirectPushIntegrationStrategy(cfg.integrationStrategy)) {
+          const sourceWarn =
+            "origem do check por configurar (define prSource.requiredStatusSources no dono)";
+          guardWarning = guardWarning ? `${guardWarning} | ${sourceWarn}` : sourceWarn;
+          blockingGuardWarning = blockingGuardWarning
+            ? `${blockingGuardWarning} | ${sourceWarn}`
+            : sourceWarn;
+        } else {
+          const sourceWarn =
+            "origem do check obrigatório não restringida (define prSource.requiredStatusSources no dono)";
+          guardWarning = guardWarning ? `${guardWarning} | ${sourceWarn}` : sourceWarn;
+        }
+      }
+      if ("pendingMergeIntent" in state && state.pendingMergeIntent) {
+        const intentWarn = `reconciliação pós-fusão pendente (${state.pendingMergeIntent.eventKey}): nova entrega bloqueada até confirmar na ${state.pendingMergeIntent.targetBranch}`;
+        guardWarning = guardWarning ? `${guardWarning} | ${intentWarn}` : intentWarn;
+        blockingGuardWarning = blockingGuardWarning
+          ? `${blockingGuardWarning} | ${intentWarn}`
+          : intentWarn;
       }
       if (refusedOverrides.length > 0) {
         const overrideWarning = `campos recusados/ignorados do repositório: ${refusedOverrides.join("; ")}`;
@@ -3253,8 +3658,8 @@ export function createReleaseTrainEngine(options: ReleaseTrainEngineOptions) {
         statusSummary = "Porta em pausa";
       } else if (pendingPostMergeNoticesCount > 0) {
         statusSummary = `Fundido, aviso por entregar (${pendingPostMergeNoticesCount})${lastNoticeError ? `: ${lastNoticeError}` : ""}`;
-      } else if (guardWarning && cfg.requirePreMergeGuards) {
-        statusSummary = guardWarning;
+      } else if (blockingGuardWarning && cfg.requirePreMergeGuards) {
+        statusSummary = blockingGuardWarning;
       } else if (effectiveState === "guard-blocked" && state.lastRejection?.reason) {
         statusSummary = `Parada: ${state.lastRejection.reason}`;
       } else if (waitingOutdatedPrs.length > 0) {

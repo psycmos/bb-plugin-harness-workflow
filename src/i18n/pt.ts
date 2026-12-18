@@ -348,6 +348,69 @@ export const pt: Messages = {
           alerts: "Acompanhe a ocupação de slots e a folga da Pool.",
         },
       },
+      genericIntakeEnabled: {
+        section: "intakeReview", label: "Entrada automática de Tasks com plano", unit: "ligado/desligado",
+        help: {
+          contract: "Liga ou desliga a entrada automática de Tasks normais que tragam um plano válido, sem precisar de as mandar à mão. Arranca desligada por segurança.",
+          raise: "Ao ligar, as Tasks que cumpram as regras abaixo entram sozinhas na fila de execução pela ordem escolhida.",
+          lower: "Ao desligar, nenhuma Task normal entra sozinha; só entra o que o dono mandar explicitamente.",
+          alerts: "Valor recomendado: desligado até concluir o ensaio; ligue apenas com data de corte e pastas permitidas preenchidas.",
+        },
+      },
+      genericIntakeStatuses: {
+        section: "intakeReview", label: "Estados de Task aceites na entrada", unit: "estados",
+        help: {
+          contract: "Escolhe em que estados uma Task pode entrar automaticamente na fila.",
+          raise: "Adicionar estados como backlog faz entrar tarefas que ainda podem estar por arrumar.",
+          lower: "Deixar apenas «todo» garante que só entra trabalho já pronto para fazer.",
+          alerts: "Valor recomendado: apenas «todo».",
+        },
+      },
+      genericIntakeLabel: {
+        section: "intakeReview", label: "Etiqueta obrigatória da entrada", unit: "etiqueta",
+        help: {
+          contract: "Só entram automaticamente Tasks que tenham esta etiqueta exacta.",
+          raise: "Usar uma etiqueta demasiado larga pode deixar entrar tarefas que deviam esperar pelo dono.",
+          lower: "Usar uma etiqueta dedicada separa com clareza o trabalho automático do trabalho manual.",
+          alerts: "Valor recomendado: «loop:elegivel».",
+        },
+      },
+      genericIntakeOrder: {
+        section: "intakeReview", label: "Ordem de entrada na fila", unit: "ordem",
+        help: {
+          contract: "Define que Tasks passam à frente quando há várias prontas ao mesmo tempo.",
+          raise: "«Prioridade e data (mais antiga primeiro)» faz as urgentes passar à frente e respeita a ordem de chegada dentro da mesma prioridade.",
+          lower: "«Só data (mais antiga primeiro)» trata todas por ordem de chegada, sem dar prioridade às urgentes.",
+          alerts: "Valor recomendado: «Prioridade e data (mais antiga primeiro)».",
+        },
+      },
+      genericIntakeCutoffAt: {
+        section: "intakeReview", label: "Data de corte da entrada", unit: "data ISO-8601",
+        help: {
+          contract: "Só entram Tasks criadas ou passadas a prontas depois desta data e hora (formato ISO, ex.: 2026-12-18T00:00:00Z). Vazio significa sem corte.",
+          raise: "Definir uma data recente impede que tarefas antigas fora do formato entrem sozinhas na fila.",
+          lower: "Deixar vazio permite que qualquer Task antiga com a etiqueta e estado certos entre automaticamente.",
+          alerts: "Valor recomendado: a data e hora em que ligar a entrada (ou vazio enquanto estiver desligada).",
+        },
+      },
+      genericIntakeMaxPerCycle: {
+        section: "intakeReview", label: "Máximo de Tasks por volta", unit: "tasks (1–10)",
+        help: {
+          contract: "Limita quantas Tasks novas podem entrar na fila em cada volta do ciclo automático.",
+          raise: "Subir este número enche a fila mais depressa quando chegam muitos planos de uma vez.",
+          lower: "Manter baixo evita sobrecarregar a fila e dá tempo para acompanhar as primeiras entregas.",
+          alerts: "Valor recomendado: 2 Tasks por volta.",
+        },
+      },
+      genericIntakeAllowedRoots: {
+        section: "intakeReview", label: "Pastas permitidas para planos", unit: "caminhos absolutos",
+        help: {
+          contract: "Lista de pastas absolutas onde os ficheiros de plano das Tasks podem viver (uma pasta por linha). Vazio usa apenas as pastas padrão do sistema.",
+          raise: "Acrescentar pastas alarga os locais de onde o sistema aceita ler planos automaticamente.",
+          lower: "Restringir às pastas conhecidas impede que uma Task aponte para ficheiros fora do sítio esperado.",
+          alerts: "Valor recomendado: apenas as pastas onde a equipa grava os planos aprovados (vazio por omissão).",
+        },
+      },
       intakeBatchSize: {
         section: "intakeReview", label: "Tarefas por janela de entrada", unit: "tarefas",
         help: {
@@ -721,6 +784,7 @@ export const pt: Messages = {
       prSourceEnabled: "Ingerir PRs abertos (origem PR)",
       prSourceLabel: "Etiqueta de PR",
       prSourceRequiredStatus: "Estado obrigatório do PR",
+      prSourceRequiredStatusSources: "Origens permitidas do check (ex.: app:github-actions)",
       prSourcePostMergeNoticeDir: "Directório de aviso pós-fusão (opcional)",
       prSourceRequiresVerify: "A origem por PR exige um comando de verificação",
     },
