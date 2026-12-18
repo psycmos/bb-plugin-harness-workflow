@@ -6,7 +6,7 @@ import type {
   ReleaseTrainPrSourceConfig,
   ReleaseTrainRepoConfig,
 } from "./schema";
-import { classifyLotRisk } from "./window";
+import { classifyLotRisk, matchesGlob } from "./window";
 
 export const RATE_LIMIT_BACKOFF_MS = 15 * 60 * 1000;
 
@@ -127,9 +127,17 @@ export interface CollectPrLotsParams {
   deps: CollectPrLotsDeps;
 }
 
+export interface WaitingOutdatedPr {
+  prNumber: number;
+  lotId: string;
+  headSha: string;
+  detail: string;
+}
+
 export interface CollectPrLotsResult {
   lots: CollectedPrLotInput[];
   evictions: PrEvictionAction[];
+  waitingOutdated: WaitingOutdatedPr[];
   supersedesLotIds: string[];
   stalePendingLotIds: string[];
   scannedPrCount: number;
@@ -377,6 +385,7 @@ export async function collectPrLots(params: CollectPrLotsParams): Promise<Collec
     return {
       lots: [],
       evictions: [],
+      waitingOutdated: [],
       supersedesLotIds: [],
       stalePendingLotIds: [...pendingByPrNumber.values()].map((pending) => pending.id),
       scannedPrCount: 0,
@@ -402,6 +411,7 @@ export async function collectPrLots(params: CollectPrLotsParams): Promise<Collec
 
   const lots: CollectedPrLotInput[] = [];
   const evictions: PrEvictionAction[] = [];
+  const waitingOutdated: WaitingOutdatedPr[] = [];
   const supersedesLotIds: string[] = [];
   const stalePendingLotIds = new Set<string>();
   const seenPendingPrNumbers = new Set<number>();
@@ -567,7 +577,11 @@ export async function collectPrLots(params: CollectPrLotsParams): Promise<Collec
       },
       config.risk,
     );
+    const matchesExcludedMigrationGlob =
+      config.excludeMigrationPaths.length > 0 &&
+      ownedPaths.some((p) => config.excludeMigrationPaths.some((glob) => matchesGlob(glob, p)));
     if (
+      matchesExcludedMigrationGlob ||
       riskClasses.includes("migration") ||
       matchesAnyRegex(ownedPaths, config.risk.pathClassifiers.migrations)
     ) {
@@ -576,7 +590,7 @@ export async function collectPrLots(params: CollectPrLotsParams): Promise<Collec
         makeEviction(
           pr,
           "migration-path-excluded",
-          `PR #${pr.number} touches migration paths excluded from automatic PR train ingestion`,
+          `PR #${pr.number} excluído (migracao): toca caminhos de migração excluídos da porta automática`,
           prSource,
         ),
       );
@@ -678,6 +692,15 @@ export async function collectPrLots(params: CollectPrLotsParams): Promise<Collec
       const ancestorRes = deps.gitRunner(repo, ["merge-base", "--is-ancestor", targetSha, headSha]);
       if (ancestorRes.status !== 0) {
         markStaleIfPending(pr.number);
+        if (prSource.onOutdated === "wait") {
+          waitingOutdated.push({
+            prNumber: pr.number,
+            lotId: `pr-${pr.number}`,
+            headSha,
+            detail: `PR #${pr.number} à espera de actualização com ${config.targetBranch} (${targetSha.slice(0, 12)})`,
+          });
+          continue;
+        }
         evictions.push(
           makeEviction(
             pr,
@@ -763,6 +786,7 @@ export async function collectPrLots(params: CollectPrLotsParams): Promise<Collec
   return {
     lots,
     evictions,
+    waitingOutdated,
     supersedesLotIds,
     stalePendingLotIds: [...stalePendingLotIds],
     scannedPrCount: openPrs.length,

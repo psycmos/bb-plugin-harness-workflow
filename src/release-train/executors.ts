@@ -1,5 +1,5 @@
 import { execFileSync } from "node:child_process";
-import { createHash } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
 import { existsSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, unlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
@@ -28,6 +28,8 @@ import {
   type ReleaseTrainRepoConfig,
 } from "./schema";
 import type { DeployProdTarget } from "../delivery-routing/schema";
+import { classifyRequiredStatusOnHead, type OpenPullRequest } from "./pr-source";
+import { matchesGlob } from "./window";
 
 export interface ExecFileOptions {
   cwd?: string;
@@ -207,6 +209,13 @@ export interface ExecutorDeps {
   verifyPackageInstallReadback?: (
     ctx: PackageInstallReadbackContext,
   ) => Promise<PackageInstallReadbackResult> | PackageInstallReadbackResult;
+  revalidatePr?: (params: {
+    repo: string;
+    prNumber: number;
+    targetBranch: string;
+    label: string;
+    headSha: string;
+  }) => Promise<OpenPullRequest | null> | OpenPullRequest | null;
   nowMs?: () => number;
   classifyVerifyFailure?: (
     result: ExecFileResult,
@@ -236,6 +245,17 @@ export type TrainDeliveryStatus =
   | "no-op"
   | "failed";
 
+export type ReleaseTrainGuardStatus = "pending" | "ok" | "failed";
+
+export interface ReleaseTrainGuardExecutionResult {
+  id: string;
+  label: string;
+  status: ReleaseTrainGuardStatus;
+  ok: boolean;
+  detail?: string | null;
+  ranAtMs: number;
+}
+
 export interface TrainDeliveryResult {
   status: TrainDeliveryStatus;
   executorKind: DeliveryExecutor["kind"];
@@ -255,6 +275,7 @@ export interface TrainDeliveryResult {
   pullRequests?: PullRequestDeliveryRef[];
   externalRef?: string;
   preconditionFailures?: PackageInstallPreconditionFailure[];
+  guardResults?: ReleaseTrainGuardExecutionResult[];
   rollbackAttempted?: boolean;
   rollbackSucceeded?: boolean;
   error?: string;
@@ -265,6 +286,468 @@ const EXTERNAL_FAILURE_RE =
 
 const NON_FAST_FORWARD_RE =
   /(?:non-fast-forward|fetch first|\[rejected\]|failed to push some refs)/i;
+
+const HEX40_RE = /^[0-9a-f]{40}$/i;
+const ANSI_ESCAPE_RE = /\x1b\[[0-9;]*[a-zA-Z]/g;
+const OUTPUT_CONTROL_RE = /[\x00-\x08\x0b-\x1f\x7f]/g;
+
+function extractPrNumber(lot: TrainLotInput): number | null {
+  const candidate = lot as TrainLotInput & { source?: { kind?: unknown; prNumber?: unknown } | null };
+  if (candidate.source?.kind === "github-pr" && typeof candidate.source.prNumber === "number" && Number.isInteger(candidate.source.prNumber) && candidate.source.prNumber > 0) {
+    return candidate.source.prNumber;
+  }
+  const m = /^pr-(\d+)$/.exec(lot.id);
+  if (m) {
+    const n = Number(m[1]);
+    if (Number.isInteger(n) && n > 0) return n;
+  }
+  return null;
+}
+
+function formatOutputTail(stdout: string, stderr: string, maxChars = 400): string {
+  const combined = [stderr.trim(), stdout.trim()].filter(Boolean).join("\n");
+  if (!combined) return "";
+  const cleaned = combined
+    .replace(ANSI_ESCAPE_RE, "")
+    .replace(OUTPUT_CONTROL_RE, "")
+    .split(/\r?\n/)
+    .map((line) => line.trim())
+    .filter(Boolean)
+    .join(" | ");
+  if (cleaned.length <= maxChars) return cleaned;
+  return `...${cleaned.slice(-maxChars)}`;
+}
+
+function resolvePreMergeCommandArgs(
+  args: readonly string[],
+  prNumber: number | null,
+  worktreeDir: string,
+): { ok: true; args: string[] } | { ok: false; reason: string } {
+  if (!worktreeDir || !isSafeCommandArg(worktreeDir)) {
+    return { ok: false, reason: "pre-merge-command-invalid-worktree" };
+  }
+  const resolved: string[] = [];
+  for (const rawArg of args) {
+    let next = rawArg;
+    if (next.includes("{pr}")) {
+      if (prNumber === null || !Number.isInteger(prNumber) || prNumber <= 0) {
+        return { ok: false, reason: "pre-merge-command-missing-pr-number" };
+      }
+      next = next.split("{pr}").join(String(prNumber));
+    }
+    if (next.includes("{worktree}")) {
+      next = next.split("{worktree}").join(worktreeDir);
+    }
+    if (!isSafeCommandArg(next)) {
+      return { ok: false, reason: "pre-merge-command-unsafe-resolved-arg" };
+    }
+    resolved.push(next);
+  }
+  return { ok: true, args: resolved };
+}
+
+function checkAutoIntegrationSwitch(switchPath: string): { ok: true } | { ok: false; reason: string } {
+  try {
+    const content = readFileSync(switchPath, "utf8");
+    if (content === "on\n") {
+      return { ok: true };
+    }
+    const preview = content.trim().slice(0, 32) || "<vazio>";
+    return {
+      ok: false,
+      reason: `auto-integration-switch-off: interruptor ${switchPath} não está exacto em "on\\n" (actual: ${preview})`,
+    };
+  } catch {
+    return {
+      ok: false,
+      reason: `auto-integration-switch-off: interruptor ${switchPath} ausente ou ilegível`,
+    };
+  }
+}
+
+function parseNulNameStatusPaths(stdout: string): string[] {
+  const tokens = stdout.split("\0").filter((entry) => entry.length > 0);
+  const paths: string[] = [];
+  let i = 0;
+  while (i < tokens.length) {
+    const status = tokens[i]!;
+    if (status.startsWith("R") || status.startsWith("C")) {
+      const from = tokens[i + 1];
+      const to = tokens[i + 2];
+      if (from) paths.push(from);
+      if (to) paths.push(to);
+      i += 3;
+    } else {
+      const file = tokens[i + 1];
+      if (file) paths.push(file);
+      i += 2;
+    }
+  }
+  return paths;
+}
+
+function checkExcludedMigrationPaths(params: {
+  repo: string;
+  baseSha: string;
+  lot: TrainLotInput;
+  patterns: readonly string[];
+  gitRunner: GitRunner;
+}): { ok: true } | { ok: false; reason: string } {
+  const { repo, baseSha, lot, patterns, gitRunner } = params;
+  if (patterns.length === 0) return { ok: true };
+
+  // Fail-closed: git diff -z --name-status --no-renames contra a base real (trata não-ASCII, renomeações e apagamentos).
+  let diffRes = gitRunner(repo, ["diff", "-z", "--name-status", "--no-renames", `${baseSha}...${lot.headSha}`]);
+  if (diffRes.status !== 0) {
+    diffRes = gitRunner(repo, ["diff", "-z", "--name-status", "--no-renames", `${baseSha}..${lot.headSha}`]);
+  }
+  if (diffRes.status !== 0) {
+    const detail = formatOutputTail(diffRes.stdout, diffRes.stderr, 200) || `exit ${diffRes.status}`;
+    return {
+      ok: false,
+      reason: `migracao-diff-failed: falha ao obter diff real de ${lot.taskKey} contra ${baseSha.slice(0, 12)} (${detail})`,
+    };
+  }
+
+  const paths = new Set<string>();
+  for (const rawPath of parseNulNameStatusPaths(diffRes.stdout)) {
+    const norm = rawPath.trim().replace(/\\/g, "/").replace(/^\.\/+/, "");
+    if (norm) paths.add(norm);
+  }
+  for (const owned of lot.ownedPaths) {
+    const norm = owned.trim().replace(/\\/g, "/").replace(/^\.\/+/, "");
+    if (norm) paths.add(norm);
+  }
+
+  const matched: string[] = [];
+  for (const p of paths) {
+    if (patterns.some((glob) => matchesGlob(glob, p))) {
+      matched.push(p);
+    }
+  }
+  if (matched.length > 0) {
+    const sample = matched.slice(0, 3).join(", ");
+    return {
+      ok: false,
+      reason: `migracao: PR ${lot.taskKey} toca caminhos de migração excluídos (${sample})`,
+    };
+  }
+  return { ok: true };
+}
+
+function checkFreshRemoteTargetAncestry(params: {
+  repo: string;
+  remote: string;
+  targetBranch: string;
+  headSha: string;
+  gitRunner: GitRunner;
+}): { ok: true; targetSha: string } | { ok: false; reason: string } {
+  const { repo, remote, targetBranch, headSha, gitRunner } = params;
+  const tmpRef = `refs/bb-release-train/tmp/prepush-${randomUUID().replace(/[^a-zA-Z0-9-]/g, "")}`;
+  try {
+    const fetchRes = gitRunner(repo, [
+      "fetch",
+      "--no-tags",
+      remote,
+      `+refs/heads/${targetBranch}:${tmpRef}`,
+    ]);
+    if (fetchRes.status !== 0) {
+      return {
+        ok: false,
+        reason: `unit-gate-pr-behind-target: falha ao obter ${remote}/${targetBranch} antes do push`,
+      };
+    }
+    const shaRes = gitRunner(repo, ["rev-parse", "--verify", "--quiet", tmpRef]);
+    const targetSha = shaRes.status === 0 ? shaRes.stdout.trim().toLowerCase() : "";
+    if (!HEX40_RE.test(targetSha)) {
+      return {
+        ok: false,
+        reason: `unit-gate-pr-behind-target: SHA inválido em ${remote}/${targetBranch}`,
+      };
+    }
+    const ancRes = gitRunner(repo, ["merge-base", "--is-ancestor", targetSha, headSha]);
+    if (ancRes.status !== 0) {
+      return {
+        ok: false,
+        reason: `unit-gate-pr-behind-target: ponta ${headSha.slice(0, 12)} não contém ${targetBranch} (${targetSha.slice(0, 12)})`,
+      };
+    }
+    return { ok: true, targetSha };
+  } finally {
+    gitRunner(repo, ["update-ref", "-d", tmpRef]);
+  }
+}
+
+async function revalidatePrLive(params: {
+  repo: string;
+  lot: TrainLotInput;
+  config: ReleaseTrainRepoConfig;
+  revalidatePr: NonNullable<ExecutorDeps["revalidatePr"]>;
+}): Promise<{ ok: true } | { ok: false; reason: string }> {
+  const { repo, lot, config, revalidatePr } = params;
+  const prNumber = extractPrNumber(lot);
+  if (prNumber === null) {
+    return { ok: false, reason: "unit-gate-revalidate-missing-pr-number" };
+  }
+  const fresh = await revalidatePr({
+    repo,
+    prNumber,
+    targetBranch: config.targetBranch,
+    label: config.prSource.label,
+    headSha: lot.headSha,
+  });
+  if (!fresh) {
+    return { ok: false, reason: `pr-not-open: PR #${prNumber} não encontrado ou fechado na revalidação pré-push` };
+  }
+  if (fresh.state.toUpperCase() !== "OPEN") {
+    return { ok: false, reason: `pr-not-open: PR #${prNumber} está ${fresh.state} na revalidação pré-push` };
+  }
+  if (fresh.isDraft) {
+    return { ok: false, reason: `draft-pr: PR #${prNumber} passou a rascunho antes do push` };
+  }
+  if (!fresh.labels.includes(config.prSource.label)) {
+    return {
+      ok: false,
+      reason: `label-removed: PR #${prNumber} perdeu a etiqueta "${config.prSource.label}" antes do push`,
+    };
+  }
+  if (fresh.headRefOid.toLowerCase() !== lot.headSha.toLowerCase()) {
+    return {
+      ok: false,
+      reason: `head-sha-changed: ponta do PR #${prNumber} mudou (${fresh.headRefOid.slice(0, 12)} != ${lot.headSha.slice(0, 12)})`,
+    };
+  }
+  const statusState = classifyRequiredStatusOnHead(fresh, config.prSource.requiredStatus);
+  if (statusState !== "green") {
+    return {
+      ok: false,
+      reason: `status-not-success: estado "${config.prSource.requiredStatus}" é ${statusState} na ponta ${lot.headSha.slice(0, 12)} do PR #${prNumber}`,
+    };
+  }
+  return { ok: true };
+}
+
+async function runPreMergeCommandOnCleanWorktree(params: {
+  repo: string;
+  lot: TrainLotInput;
+  config: ReleaseTrainRepoConfig;
+  gitRunner: GitRunner;
+  execFile: NonNullable<ExecutorDeps["execFile"]>;
+}): Promise<{ ok: true } | { ok: false; reason: string }> {
+  const cmd = params.config.preMergeCommand;
+  if (!cmd) return { ok: true };
+  if (!cmd.program.startsWith("/") || !isSafeProgramName(cmd.program)) {
+    return { ok: false, reason: `pre-merge-command-unsafe-program: ${cmd.program}` };
+  }
+
+  const prNumber = extractPrNumber(params.lot);
+  let worktreeDir: string | null = null;
+  let worktreeAdded = false;
+
+  try {
+    worktreeDir = mkdtempSync(join(tmpdir(), "bb-rt-premerge-"));
+    const addRes = params.gitRunner(params.repo, [
+      "worktree",
+      "add",
+      "--detach",
+      worktreeDir,
+      params.lot.headSha,
+    ]);
+    if (addRes.status !== 0) {
+      const detail = formatOutputTail(addRes.stdout, addRes.stderr, 240) || `exit ${addRes.status}`;
+      return {
+        ok: false,
+        reason: `pre-merge-command-worktree-failed: ${detail}`,
+      };
+    }
+    worktreeAdded = true;
+
+    const argRes = resolvePreMergeCommandArgs(cmd.args, prNumber, worktreeDir);
+    if (!argRes.ok) {
+      return { ok: false, reason: argRes.reason };
+    }
+
+    const res = await params.execFile(cmd.program, argRes.args, {
+      cwd: worktreeDir,
+      timeoutMs: cmd.timeoutMs,
+      compositeSha: params.lot.headSha,
+      includedLotIds: [params.lot.id],
+    });
+    if (res.status === 0 && !res.timedOut) {
+      return { ok: true };
+    }
+    const tail = formatOutputTail(res.stdout, res.stderr, 400);
+    if (res.timedOut) {
+      return {
+        ok: false,
+        reason: `pre-merge-command-timeout (${cmd.timeoutMs}ms)${tail ? `: ${tail}` : ""}`,
+      };
+    }
+    return {
+      ok: false,
+      reason: `pre-merge-command-failed (rc ${res.status})${tail ? `: ${tail}` : ""}`,
+    };
+  } finally {
+    if (worktreeAdded && worktreeDir) {
+      params.gitRunner(params.repo, ["worktree", "remove", "--force", worktreeDir]);
+    }
+    if (worktreeDir) {
+      rmSync(worktreeDir, { recursive: true, force: true });
+    }
+  }
+}
+
+async function runLocalMergePushGuards(params: {
+  repo: string;
+  baseSha: string;
+  activeLots: readonly IncludedTrainLot[];
+  config: ReleaseTrainRepoConfig;
+  unitGate: boolean;
+  gitRunner: GitRunner;
+  execFile: NonNullable<ExecutorDeps["execFile"]>;
+  nowMs: () => number;
+  revalidatePr?: ExecutorDeps["revalidatePr"];
+}): Promise<
+  | { ok: true; guardResults: ReleaseTrainGuardExecutionResult[] }
+  | { ok: false; reason: string; evictLotIds: string[]; guardResults: ReleaseTrainGuardExecutionResult[] }
+> {
+  const { repo, baseSha, activeLots, config, unitGate, gitRunner, execFile, nowMs, revalidatePr } = params;
+  const singleLot = activeLots.length === 1 ? activeLots[0]! : null;
+  const isSinglePr = singleLot !== null && isGithubPrLot(singleLot);
+  const guardMap = new Map<string, ReleaseTrainGuardExecutionResult>();
+  const recordGuard = (id: string, ok: boolean, detail: string | null = null) => {
+    guardMap.set(id, {
+      id,
+      label: id,
+      status: ok ? "ok" : "failed",
+      ok,
+      detail,
+      ranAtMs: nowMs(),
+    });
+  };
+  const results = () => [...guardMap.values()];
+
+  // 0. requirePreMergeGuards em modo auto exige preMergeCommand + autoIntegrationSwitchPath configurados
+  if (config.requirePreMergeGuards && config.mode === "auto") {
+    if (!config.preMergeCommand || !config.autoIntegrationSwitchPath) {
+      const reason =
+        "missing-required-pre-merge-guards: modo auto com requirePreMergeGuards exige preMergeCommand e autoIntegrationSwitchPath";
+      recordGuard("pre-merge-command", false, reason);
+      return { ok: false, reason, evictLotIds: [], guardResults: results() };
+    }
+  }
+
+  // 1. Interruptor de integração automática (global: não expulsa o PR da fila)
+  if (config.autoIntegrationSwitchPath) {
+    const sw = checkAutoIntegrationSwitch(config.autoIntegrationSwitchPath);
+    recordGuard("auto-integration-switch", sw.ok, sw.ok ? null : sw.reason);
+    if (!sw.ok) {
+      return { ok: false, reason: sw.reason, evictLotIds: [], guardResults: results() };
+    }
+  }
+
+  // 2. Exclusão de caminhos de migração no diff real (expulsa o PR da fila com motivo migracao)
+  if (config.excludeMigrationPaths.length > 0) {
+    for (const lot of activeLots) {
+      const mig = checkExcludedMigrationPaths({
+        repo,
+        baseSha,
+        lot,
+        patterns: config.excludeMigrationPaths,
+        gitRunner,
+      });
+      if (!mig.ok) {
+        recordGuard("migration-exclusion", false, mig.reason);
+        return { ok: false, reason: mig.reason, evictLotIds: [lot.id], guardResults: results() };
+      }
+    }
+    recordGuard("migration-exclusion", true);
+  }
+
+  // 3. Revalidação do PR (aberto, etiqueta, estado pr-verde na ponta exacta) para todos os lotes PR
+  if (revalidatePr) {
+    const prLots = activeLots.filter(isGithubPrLot);
+    for (const prLot of prLots) {
+      const rev = await revalidatePrLive({ repo, lot: prLot, config, revalidatePr });
+      recordGuard("pr-revalidation", rev.ok, rev.ok ? null : rev.reason);
+      if (!rev.ok) {
+        return { ok: false, reason: rev.reason, evictLotIds: [prLot.id], guardResults: results() };
+      }
+    }
+  }
+
+  // 4. Ancestralidade fresca contra a main remota antes de correr o comando de pré-fusão
+  if (unitGate || config.prSource.requireUpToDateBranch) {
+    const prLots = activeLots.filter(isGithubPrLot);
+    for (const prLot of prLots) {
+      const anc = checkFreshRemoteTargetAncestry({
+        repo,
+        remote: config.remote,
+        targetBranch: config.targetBranch,
+        headSha: prLot.headSha,
+        gitRunner,
+      });
+      recordGuard("up-to-date-branch", anc.ok, anc.ok ? null : anc.reason);
+      if (!anc.ok) {
+        return { ok: false, reason: anc.reason, evictLotIds: [], guardResults: results() };
+      }
+    }
+  }
+
+  // 5. Comando de pré-fusão (argv sem shell, worktree limpa na ponta exacta do PR) — falha fechada se não aplicável
+  if (config.preMergeCommand) {
+    if (!singleLot || activeLots.length !== 1 || !isGithubPrLot(singleLot)) {
+      const reason =
+        activeLots.length !== 1
+          ? `pre-merge-guard-not-applicable: preMergeCommand exige lote unitário (recebidos ${activeLots.length} lotes)`
+          : `pre-merge-guard-not-applicable: preMergeCommand exige lote de PR GitHub (recebido ${singleLot?.id ?? "vazio"})`;
+      recordGuard("pre-merge-command", false, reason);
+      return { ok: false, reason, evictLotIds: [], guardResults: results() };
+    }
+    const preRes = await runPreMergeCommandOnCleanWorktree({
+      repo,
+      lot: singleLot,
+      config,
+      gitRunner,
+      execFile,
+    });
+    recordGuard("pre-merge-command", preRes.ok, preRes.ok ? null : preRes.reason);
+    if (!preRes.ok) {
+      return { ok: false, reason: preRes.reason, evictLotIds: [singleLot.id], guardResults: results() };
+    }
+
+    // Revalidar imediatamente antes do push após o comando de pré-fusão (fecha janela de corrida)
+    if (config.autoIntegrationSwitchPath) {
+      const sw2 = checkAutoIntegrationSwitch(config.autoIntegrationSwitchPath);
+      recordGuard("auto-integration-switch", sw2.ok, sw2.ok ? null : sw2.reason);
+      if (!sw2.ok) {
+        return { ok: false, reason: sw2.reason, evictLotIds: [], guardResults: results() };
+      }
+    }
+    if (revalidatePr && isSinglePr) {
+      const rev2 = await revalidatePrLive({ repo, lot: singleLot, config, revalidatePr });
+      recordGuard("pr-revalidation", rev2.ok, rev2.ok ? null : rev2.reason);
+      if (!rev2.ok) {
+        return { ok: false, reason: rev2.reason, evictLotIds: [singleLot.id], guardResults: results() };
+      }
+    }
+    if (isSinglePr && (unitGate || config.prSource.requireUpToDateBranch)) {
+      const anc2 = checkFreshRemoteTargetAncestry({
+        repo,
+        remote: config.remote,
+        targetBranch: config.targetBranch,
+        headSha: singleLot.headSha,
+        gitRunner,
+      });
+      recordGuard("up-to-date-branch", anc2.ok, anc2.ok ? null : anc2.reason);
+      if (!anc2.ok) {
+        return { ok: false, reason: anc2.reason, evictLotIds: [], guardResults: results() };
+      }
+    }
+  }
+
+  return { ok: true, guardResults: results() };
+}
 
 export function isUntrustedTrainLot(lot: TrainLotInput): boolean {
   const candidate = lot as TrainLotInput & {
@@ -1111,7 +1594,8 @@ async function promoteComposite(params: {
 
 async function executeDeterministicGit(
   params: ExecuteTrainDeliveryParams,
-  deps: Required<Pick<ExecutorDeps, "execFile" | "gitRunner" | "nowMs" | "classifyVerifyFailure" | "ensurePullRequest">>,
+  deps: Required<Pick<ExecutorDeps, "execFile" | "gitRunner" | "nowMs" | "classifyVerifyFailure" | "ensurePullRequest">> &
+    Pick<ExecutorDeps, "revalidatePr">,
 ): Promise<TrainDeliveryResult> {
   const startedAt = deps.nowMs();
   const { repo, baseSha, trainId, config } = params;
@@ -1649,6 +2133,56 @@ async function executeDeterministicGit(
   }
 
   params.assertLockHeld?.();
+  let guardResults: ReleaseTrainGuardExecutionResult[] | undefined;
+  const pushesDirectlyToTarget =
+    config.integrationStrategy === "local-merge-push" ||
+    config.integrationStrategy === "direct-main";
+  if (
+    pushesDirectlyToTarget &&
+    (unitGate ||
+      config.requirePreMergeGuards ||
+      config.preMergeCommand !== null ||
+      config.autoIntegrationSwitchPath !== null ||
+      config.excludeMigrationPaths.length > 0 ||
+      Boolean(deps.revalidatePr))
+  ) {
+    const prePushGuard = await runLocalMergePushGuards({
+      repo,
+      baseSha,
+      activeLots,
+      config,
+      unitGate,
+      gitRunner: deps.gitRunner,
+      execFile: deps.execFile,
+      nowMs: deps.nowMs,
+      revalidatePr: deps.revalidatePr,
+    });
+    guardResults = prePushGuard.guardResults;
+    if (!prePushGuard.ok) {
+      for (const lotId of prePushGuard.evictLotIds) {
+        if (!evictedLotIds.includes(lotId)) evictedLotIds.push(lotId);
+      }
+      return {
+        status: "failed",
+        executorKind: "deterministic-git",
+        trainId,
+        includedLotIds: [],
+        evictedLotIds,
+        deferredLotIds,
+        mainConflictLotIds,
+        compositeSha,
+        compositeTree,
+        trainRef,
+        localSync: null,
+        verifyAttempts,
+        bisectionSteps,
+        durationMs: Math.max(0, deps.nowMs() - startedAt),
+        guardResults,
+        error: prePushGuard.reason,
+      };
+    }
+  }
+
   let currentBaseSha = baseSha;
   let promoted = await promoteComposite({
     repo,
@@ -1873,6 +2407,7 @@ async function executeDeterministicGit(
     durationMs: Math.max(0, deps.nowMs() - startedAt),
     pullRequests: promoted.pullRequests,
     externalRef: promoted.pullRequests?.[0]?.prUrl,
+    ...(guardResults ? { guardResults } : {}),
   };
 }
 
@@ -1972,6 +2507,7 @@ export async function executeTrainDelivery(
         nowMs,
         classifyVerifyFailure,
         ensurePullRequest,
+        revalidatePr: params.deps?.revalidatePr,
       });
       if (res.status === "delivered" && deployStage) {
         const deployRes = await executePackageInstallDeploy(

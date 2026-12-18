@@ -263,6 +263,14 @@ export const CommandSpecSchema = z
     }
   });
 
+export const PreMergeCommandSpecSchema = CommandSpecSchema.refine(
+  (cmd) => cmd.program.startsWith("/"),
+  {
+    path: ["program"],
+    message: "preMergeCommand.program must be an absolute path starting with /",
+  },
+);
+
 export const SmokeConfigSchema = z.strictObject({
   enabled: z.boolean().default(false),
   command: CommandSpecSchema.nullable().default(null),
@@ -416,6 +424,7 @@ export const BlackoutWindowSchema = z.strictObject({
 });
 
 export const PrAuthorAssociationSchema = z.enum(["OWNER", "MEMBER", "COLLABORATOR"]);
+export const PrOnOutdatedPolicySchema = z.enum(["evict", "wait"]);
 
 const SafePrLabelSchema = nonBlank.max(64).refine((value) => !CONTROL_CHAR_RE.test(value), {
   message: "PR label must not contain control characters",
@@ -436,6 +445,40 @@ const SafeNoticeDirSchema = z
       message: "postMergeNoticeDir must not contain path traversal, shell metacharacters, or control characters",
     },
   );
+
+const SafeAbsoluteFilePathSchema = z
+  .string()
+  .trim()
+  .min(1)
+  .max(512)
+  .refine(
+    (value) =>
+      value.startsWith("/") &&
+      !PATH_TRAVERSAL_RE.test(value) &&
+      !SHELL_METACHAR_RE.test(value) &&
+      !CONTROL_CHAR_RE.test(value),
+    {
+      message: "File path must be a clean absolute path without traversal, shell metacharacters, or control characters",
+    },
+  );
+
+const SafeMigrationGlobSchema = nonBlank
+  .max(256)
+  .regex(/^[a-zA-Z0-9._/*-]+$/, "Migration path glob contains unsupported characters")
+  .refine(
+    (value) => !value.startsWith("/") && !PATH_TRAVERSAL_RE.test(value),
+    {
+      message: "Migration path glob must be repo-relative without path traversal",
+    },
+  );
+
+export const PostMergeIntegratorNoticeSchema = z.strictObject({
+  crew: nonBlank.max(120),
+  memberAddress: nonBlank
+    .max(160)
+    .regex(/^[a-z0-9._-]+@[a-z0-9._-]+$/i, "Member address must be in the form <member>@<crew>"),
+  projectId: nonBlank.max(120).nullable().optional(),
+});
 
 export const DEFAULT_PR_SOURCE_CONFIG = {
   enabled: false,
@@ -458,6 +501,7 @@ export const ReleaseTrainPrSourceRepoFileSchema = z.strictObject({
   idleScanIntervalSec: z.int().min(30).max(3600).optional(),
   requireUpToDateBranch: z.boolean().optional(),
   skipVerifyIfUpToDate: z.boolean().optional(),
+  onOutdated: PrOnOutdatedPolicySchema.optional(),
   removeLabelOnEviction: z.boolean().optional(),
   commentOnEviction: z.boolean().optional(),
   allowedAuthorAssociations: z.array(PrAuthorAssociationSchema).min(1).optional(),
@@ -472,6 +516,7 @@ export const ReleaseTrainPrSourceSchema = z.strictObject({
   idleScanIntervalSec: z.int().min(30).max(3600).default(DEFAULT_PR_SOURCE_CONFIG.idleScanIntervalSec),
   requireUpToDateBranch: z.boolean().default(DEFAULT_PR_SOURCE_CONFIG.requireUpToDateBranch),
   skipVerifyIfUpToDate: z.boolean().default(DEFAULT_PR_SOURCE_CONFIG.skipVerifyIfUpToDate),
+  onOutdated: PrOnOutdatedPolicySchema.optional(),
   removeLabelOnEviction: z.boolean().default(DEFAULT_PR_SOURCE_CONFIG.removeLabelOnEviction),
   commentOnEviction: z.boolean().default(DEFAULT_PR_SOURCE_CONFIG.commentOnEviction),
   allowedAuthorAssociations: z
@@ -528,6 +573,11 @@ export const ReleaseTrainRepoConfigSchema = z.strictObject({
     alertAfterMinutes: 30,
   })),
   preMergeGuards: z.array(PreMergeGuardSchema).default(() => []),
+  preMergeCommand: PreMergeCommandSpecSchema.nullable().default(null),
+  autoIntegrationSwitchPath: SafeAbsoluteFilePathSchema.nullable().default(null),
+  excludeMigrationPaths: z.array(SafeMigrationGlobSchema).default(() => []),
+  postMergeIntegratorNotice: PostMergeIntegratorNoticeSchema.nullable().default(null),
+  requirePreMergeGuards: z.boolean().default(false),
   blackoutWindows: z.array(BlackoutWindowSchema).default(() => []),
   verifyCommand: CommandSpecSchema.nullable().default(null),
   publishCommand: CommandSpecSchema.nullable().default(null),
@@ -554,6 +604,11 @@ export const ReleaseTrainRepoFileConfigSchema = z.strictObject({
   window: WindowPolicyFieldsSchema.partial().optional(),
   pathClassifiers: PathClassifiersSchema.partial().optional(),
   preMergeGuards: z.array(PreMergeGuardSchema).optional(),
+  preMergeCommand: PreMergeCommandSpecSchema.nullable().optional(),
+  autoIntegrationSwitchPath: SafeAbsoluteFilePathSchema.nullable().optional(),
+  excludeMigrationPaths: z.array(SafeMigrationGlobSchema).optional(),
+  postMergeIntegratorNotice: PostMergeIntegratorNoticeSchema.nullable().optional(),
+  requirePreMergeGuards: z.boolean().optional(),
   blackoutWindows: z.array(BlackoutWindowSchema).optional(),
   verifyCommand: CommandSpecSchema.nullable().optional(),
   publishCommand: CommandSpecSchema.nullable().optional(),
@@ -584,8 +639,10 @@ export type RiskPolicy = z.infer<typeof RiskPolicySchema>;
 export type BisectionPolicy = z.infer<typeof BisectionPolicySchema>;
 export type LocalTruthGuard = z.infer<typeof LocalTruthGuardSchema>;
 export type PreMergeGuard = z.infer<typeof PreMergeGuardSchema>;
+export type PostMergeIntegratorNotice = z.infer<typeof PostMergeIntegratorNoticeSchema>;
 export type BlackoutWindow = z.infer<typeof BlackoutWindowSchema>;
 export type PrAuthorAssociation = z.infer<typeof PrAuthorAssociationSchema>;
+export type PrOnOutdatedPolicy = z.infer<typeof PrOnOutdatedPolicySchema>;
 export type ReleaseTrainPrSourceConfig = z.infer<typeof ReleaseTrainPrSourceSchema>;
 export type ReleaseTrainRepoConfig = z.infer<typeof ReleaseTrainRepoConfigSchema>;
 export type ReleaseTrainStore = z.infer<typeof ReleaseTrainStoreSchema>;
@@ -958,6 +1015,9 @@ export function resolveEffectiveRepoConfig(
     if (repo.prSource.postMergeNoticeDir !== undefined) {
       effectivePrSource.postMergeNoticeDir = repo.prSource.postMergeNoticeDir;
     }
+    if (repo.prSource.onOutdated !== undefined) {
+      effectivePrSource.onOutdated = repo.prSource.onOutdated;
+    }
   }
 
   // Domain: owner pinning wins; repo may supply domain only when owner has not pinned one.
@@ -985,6 +1045,11 @@ export function resolveEffectiveRepoConfig(
       pathClassifiers: effectivePathClassifiers,
     },
     preMergeGuards: mergeByIdOwnerWins(owner.preMergeGuards, repo.preMergeGuards),
+    preMergeCommand: owner.preMergeCommand ?? repo.preMergeCommand ?? null,
+    autoIntegrationSwitchPath: owner.autoIntegrationSwitchPath ?? repo.autoIntegrationSwitchPath ?? null,
+    excludeMigrationPaths: mergeUniqueStrings(owner.excludeMigrationPaths, repo.excludeMigrationPaths),
+    postMergeIntegratorNotice: owner.postMergeIntegratorNotice ?? repo.postMergeIntegratorNotice ?? null,
+    requirePreMergeGuards: owner.requirePreMergeGuards || (repo.requirePreMergeGuards ?? false),
     blackoutWindows: mergeByIdOwnerWins(owner.blackoutWindows, repo.blackoutWindows),
     verifyCommand: owner.verifyCommand ?? repo.verifyCommand ?? null,
     publishCommand: owner.publishCommand ?? repo.publishCommand ?? null,
