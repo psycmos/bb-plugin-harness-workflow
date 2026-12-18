@@ -612,11 +612,19 @@ export async function loadSkillCatalog(options: LoadSkillCatalogOptions): Promis
     ...(!options.authorizedRoots?.pluginRoots && !options.pluginDir ? [join(resolvedHome, ".bb")] : []),
   ]);
 
-  const [userBbReal, userProviderReal, pluginReal] = await Promise.all([
+  const releaseLexicalSet = new Set(normalizeAbsoluteRoots(releaseSkillRoots));
+  const providerOnlyLexical = userProviderLexical.filter((r) => !releaseLexicalSet.has(r));
+  const [userBbReal, providerOnlyReal, pluginReal, releasesRootReal, releaseSkillsReal] = await Promise.all([
     resolveExistingRoots(userBbLexical, fs),
-    resolveExistingRoots(userProviderLexical, fs),
+    resolveExistingRoots(providerOnlyLexical, fs),
     resolveExistingRoots(pluginLexical, fs),
+    resolveExistingRoots([releasesRoot], fs),
+    resolveExistingRoots([...releaseLexicalSet], fs),
   ]);
+  // A raiz real de cada release tem de ficar dentro da árvore canónica de releases
+  // (current/ e skills/ podem ser symlinks, mas nunca para fora de releasesRoot).
+  const releaseConfined = releaseSkillsReal.filter((r) => isPathInsideAnyRoot(r, releasesRootReal));
+  const userProviderReal = [...new Set([...providerOnlyReal, ...releaseConfined])];
 
   const rootsForScope = (
     scope: string,

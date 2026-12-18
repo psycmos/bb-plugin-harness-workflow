@@ -1,4 +1,4 @@
-import { mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
+import { mkdir, mkdtemp, rm, symlink, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
@@ -70,6 +70,37 @@ describe("HAR-732 L2 · skill-catalog releases", () => {
     const f = await writeSkill(join(root, SHA, "skills", "x"));
     const r = await catalogFor({ home, filePath: f, releasesRoot: root, releaseSha: SHA });
     expect(r.ok && r.skills).toHaveLength(1);
+  });
+
+  it("current legítimo (symlink para <sha>) dentro da árvore de releases é autorizado", async () => {
+    const home = await tmp();
+    const root = join(await tmp(), "rel");
+    await writeSkill(join(root, SHA, "skills", "x"));
+    await symlink(join(root, SHA), join(root, "current"));
+    const r = await catalogFor({ home, filePath: join(root, "current", "skills", "x", "SKILL.md"), releasesRoot: root });
+    expect(r.ok && r.skills).toHaveLength(1);
+  });
+
+  it("current/skills a apontar para fora da árvore de releases é rejeitado", async () => {
+    const home = await tmp();
+    const root = join(await tmp(), "rel");
+    const outside = join(await tmp(), "fora");
+    await writeSkill(join(outside, "x"));
+    await mkdir(join(root, "current"), { recursive: true });
+    await symlink(outside, join(root, "current", "skills"));
+    const r = await catalogFor({ home, filePath: join(root, "current", "skills", "x", "SKILL.md"), releasesRoot: root });
+    expect(r.ok && r.skills).toHaveLength(0);
+  });
+
+  it("current inteiro a apontar para fora da árvore de releases é rejeitado", async () => {
+    const home = await tmp();
+    const root = join(await tmp(), "rel");
+    const outside = join(await tmp(), "fora");
+    await writeSkill(join(outside, "skills", "x"));
+    await mkdir(root, { recursive: true });
+    await symlink(outside, join(root, "current"));
+    const r = await catalogFor({ home, filePath: join(root, "current", "skills", "x", "SKILL.md"), releasesRoot: root });
+    expect(r.ok && r.skills).toHaveLength(0);
   });
 
   it("sem releaseSha a release por sha não é autorizada", async () => {
