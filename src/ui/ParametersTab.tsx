@@ -1,6 +1,12 @@
 import { useId } from "react";
 import { Button } from "../../components/ui/button";
-import { executionPolicyFields } from "../engine/model-catalog";
+import {
+  GENERIC_INTAKE_ORDER_VALUES,
+  GENERIC_INTAKE_STATUS_VALUES,
+  executionPolicyFields,
+  type GenericIntakeOrder,
+  type GenericIntakeStatus,
+} from "../engine/model-catalog";
 import type { ParameterSectionId } from "../i18n/types";
 import {
   InfoDisclosure,
@@ -80,14 +86,68 @@ export function ParametersTab() {
                           <input id={inputId} disabled={editor.disabled} type="checkbox" role="switch" className="size-4 accent-primary"
                             checked={value} aria-describedby={description}
                             onChange={(event) => editor.edit(key, event.currentTarget.checked)} />
+                        ) : key === "genericIntakeOrder" ? (
+                          <select id={inputId} disabled={editor.disabled} className={inputClass}
+                            value={String(value)} aria-invalid={error ? true : undefined} aria-describedby={description}
+                            onChange={(event) => editor.edit("genericIntakeOrder", event.currentTarget.value as GenericIntakeOrder)}>
+                            {GENERIC_INTAKE_ORDER_VALUES.map((opt) => (
+                              <option key={opt} value={opt}>
+                                {opt === "priority_then_oldest"
+                                  ? t("Priority, then oldest first", "Prioridade e depois data (mais antiga primeiro)")
+                                  : opt === "oldest_first"
+                                    ? t("Oldest first", "Só data (mais antiga primeiro)")
+                                    : t("Priority, then newest first", "Prioridade e depois data (mais recente primeiro)")}
+                              </option>
+                            ))}
+                          </select>
+                        ) : key === "genericIntakeStatuses" ? (
+                          <div id={inputId} className="flex flex-wrap gap-2 pt-1" role="group" aria-label={label} aria-describedby={description}>
+                            {GENERIC_INTAKE_STATUS_VALUES.map((status) => {
+                              const current = Array.isArray(value) ? (value as GenericIntakeStatus[]) : [];
+                              const checked = current.includes(status);
+                              return (
+                                <label key={status} className="inline-flex items-center gap-1.5 text-xs">
+                                  <input type="checkbox" disabled={editor.disabled} className="size-3.5 accent-primary"
+                                    checked={checked}
+                                    onChange={(event) => {
+                                      const next = event.currentTarget.checked
+                                        ? [...new Set([...current, status])]
+                                        : current.filter((item) => item !== status);
+                                      editor.edit("genericIntakeStatuses", next);
+                                    }} />
+                                  <span>{status}</span>
+                                </label>
+                              );
+                            })}
+                          </div>
+                        ) : key === "genericIntakeLabel" ? (
+                          <input id={inputId} disabled={editor.disabled} type="text" className={inputClass}
+                            value={String(value ?? "")} aria-invalid={error ? true : undefined} aria-describedby={description}
+                            onChange={(event) => editor.edit("genericIntakeLabel", event.currentTarget.value)} />
+                        ) : key === "genericIntakeCutoffAt" ? (
+                          <input id={inputId} disabled={editor.disabled} type="text" className={inputClass}
+                            placeholder="2026-12-18T00:00:00Z"
+                            value={value === null ? "" : String(value)} aria-invalid={error ? true : undefined} aria-describedby={description}
+                            onChange={(event) => {
+                              const raw = event.currentTarget.value.trim();
+                              editor.edit("genericIntakeCutoffAt", raw === "" ? null : raw);
+                            }} />
+                        ) : key === "genericIntakeAllowedRoots" ? (
+                          <textarea id={inputId} disabled={editor.disabled} rows={3} className={inputClass}
+                            value={Array.isArray(value) ? value.join("\n") : ""}
+                            aria-invalid={error ? true : undefined} aria-describedby={description}
+                            onChange={(event) => {
+                              const lines = event.currentTarget.value.split(/\r?\n/).map((line) => line.trim()).filter(Boolean);
+                              editor.edit("genericIntakeAllowedRoots", lines);
+                            }} />
                         ) : (
                           <input id={inputId} disabled={editor.disabled} type="number" className={inputClass} required
-                            value={Number.isNaN(value) ? "" : value}
+                            value={typeof value === "number" && !Number.isNaN(value) ? value : ""}
                             step={key === "intakeConfidenceMin" ? "any" : 1}
                             min={"minValue" in field ? field.minValue ?? undefined : undefined}
                             max={"maxValue" in field ? field.maxValue ?? undefined : undefined}
                             aria-invalid={error ? true : undefined} aria-describedby={description}
-                            onChange={(event) => editor.edit(key, event.currentTarget.valueAsNumber)} />
+                            onChange={(event) => editor.edit(key, event.currentTarget.valueAsNumber as never)} />
                         )}
                         {error ? <p id={`${inputId}-error`} role="alert" className="mt-1 text-xs text-destructive">{error}</p> : null}
                       </div>

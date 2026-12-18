@@ -360,6 +360,7 @@ const teamSelectionSchema = z.object({
 });
 const persistedTeamSchema = teamSelectionSchema.extend({
   executionPolicy: executionPolicySchema,
+  executionPolicyStoredKeys: z.array(executionPolicyFields.keyof()).optional(),
   cascades: cascadesSchema.optional(),
   // Raw stored value that failed validation; written back untouched so other saves never launder it.
   cascadesInvalid: z.unknown().optional(),
@@ -377,19 +378,28 @@ function hydrateDiscoveryProjects(raw: unknown): DiscoveryProjectsConfig {
   return result;
 }
 
-function hydrateExecutionPolicy(raw: unknown, legacyDualReview: boolean | undefined, storedTeam: boolean) {
+function hydrateExecutionPolicy(
+  raw: unknown,
+  legacyDualReview: boolean | undefined,
+  storedTeam: boolean,
+  explicitStoredKeys?: unknown,
+): { policy: typeof DEFAULT_EXECUTION_POLICY; storedKeys: Array<keyof typeof DEFAULT_EXECUTION_POLICY> } {
   const values = z.record(z.string(), z.unknown()).safeParse(raw).data ?? {};
   const policy = { ...DEFAULT_EXECUTION_POLICY, dualReview: legacyDualReview ?? DEFAULT_EXECUTION_POLICY.dualReview };
   const missing: string[] = [];
   const invalid: string[] = [];
+  const validStoredFromRaw: Array<keyof typeof DEFAULT_EXECUTION_POLICY> = [];
   for (const key of executionPolicyFields.keyof().options) {
     if (!Object.hasOwn(values, key)) {
       if (key !== "dualReview" || legacyDualReview === undefined) missing.push(key);
+      else validStoredFromRaw.push(key);
       continue;
     }
     const parsed = executionPolicyFields.shape[key].safeParse(values[key]);
-    if (parsed.success) Object.assign(policy, { [key]: parsed.data });
-    else {
+    if (parsed.success) {
+      Object.assign(policy, { [key]: parsed.data });
+      validStoredFromRaw.push(key);
+    } else {
       invalid.push(key);
       Object.assign(policy, { [key]: DEFAULT_EXECUTION_POLICY[key] });
     }
@@ -407,23 +417,31 @@ function hydrateExecutionPolicy(raw: unknown, legacyDualReview: boolean | undefi
     ].filter(Boolean).join("; ");
     console.warn(`[harness] Stored execution policy uses defaults (${details}).`);
   }
-  return policy;
+  const explicitParsed = z.array(executionPolicyFields.keyof()).safeParse(explicitStoredKeys);
+  const validSet = new Set(validStoredFromRaw);
+  const storedKeys = explicitParsed.success
+    ? [...new Set(explicitParsed.data.filter((k) => validSet.has(k)))]
+    : validStoredFromRaw;
+  return { policy, storedKeys };
 }
 
 export const teamSchema = teamSelectionSchema.extend({
   dualReview: z.boolean().optional().catch(undefined),
   executionPolicy: z.unknown().optional(),
+  executionPolicyStoredKeys: z.unknown().optional(),
   cascades: z.unknown().optional(),
   discoveryProjects: z.unknown().optional(),
   cascadeRevision: z.int().min(0).catch(0).default(0),
 }).optional().catch(undefined).transform((stored) => {
-  const { dualReview, executionPolicy, cascades, cascadeRevision, discoveryProjects, ...team } = stored ?? {
+  const { dualReview, executionPolicy, executionPolicyStoredKeys, cascades, cascadeRevision, discoveryProjects, ...team } = stored ?? {
     activeTemplateId: "balanced", roleOverrides: {}, cascadeRevision: 0,
-    dualReview: undefined, executionPolicy: undefined, cascades: undefined,
+    dualReview: undefined, executionPolicy: undefined, executionPolicyStoredKeys: undefined, cascades: undefined,
   };
+  const hydrated = hydrateExecutionPolicy(executionPolicy, dualReview, stored !== undefined, executionPolicyStoredKeys);
   return {
     ...team,
-    executionPolicy: hydrateExecutionPolicy(executionPolicy, dualReview, stored !== undefined),
+    executionPolicy: hydrated.policy,
+    executionPolicyStoredKeys: hydrated.storedKeys,
     ...cascadesState(cascades),
     cascadeRevision,
     discoveryProjects: hydrateDiscoveryProjects(discoveryProjects),

@@ -869,6 +869,16 @@ export function useExecutionPolicyEditor() {
       errors[key] = key === "intakeConfidenceMin"
         ? t(`Enter a number in the range ${range}.`, `Introduza um número no intervalo ${range}.`)
         : t(`Enter an integer in the range ${range}.`, `Introduza um número inteiro no intervalo ${range}.`);
+    } else if (key === "genericIntakeCutoffAt") {
+      errors[key] = t("Enter a valid ISO-8601 date/time or leave blank.", "Introduza uma data/hora ISO-8601 válida ou deixe vazio.");
+    } else if (key === "genericIntakeAllowedRoots") {
+      errors[key] = t("Each folder must be an absolute path without '..'.", "Cada pasta tem de ser um caminho absoluto sem '..'.");
+    } else if (key === "genericIntakeStatuses") {
+      errors[key] = t("Select at least one valid status.", "Escolha pelo menos um estado válido.");
+    } else if (key === "genericIntakeLabel") {
+      errors[key] = t("Enter a non-empty valid label.", "Introduza uma etiqueta válida e não vazia.");
+    } else if (key === "genericIntakeOrder") {
+      errors[key] = t("Choose a valid ordering option.", "Escolha uma ordem válida da lista.");
     }
   }
   if (!errors.batchMinTasks && !errors.batchMaxTasks && policy.batchMaxTasks < policy.batchMinTasks) {
