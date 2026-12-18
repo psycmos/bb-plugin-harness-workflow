@@ -16,5 +16,6 @@ export {
 export * from "./bisect";
 export * from "./executors";
 export * from "./pr-source";
+export * from "./integrator-resolver";
 export * from "./push-actor";
 export * from "./queue";

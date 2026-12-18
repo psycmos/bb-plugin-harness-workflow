@@ -257,6 +257,11 @@ export interface ExecuteTrainDeliveryParams {
   logsDir?: string;
   deps?: ExecutorDeps;
   assertLockHeld?: () => void;
+  onBeforePromote?: (intent: {
+    trainId: string;
+    compositeSha: string;
+    includedLots: readonly TrainLotInput[];
+  }) => void | Promise<void>;
 }
 
 export type TrainDeliveryStatus =
@@ -302,6 +307,7 @@ export interface TrainDeliveryResult {
   guardResults?: ReleaseTrainGuardExecutionResult[];
   lastCommandExecution?: CommandExecutionRecord | null;
   reuseStatusFallbackReason?: string | null;
+  staleTrainRefs?: string[];
   rollbackAttempted?: boolean;
   rollbackSucceeded?: boolean;
   error?: string;
@@ -1808,7 +1814,81 @@ async function runVerifyOnComposite(params: {
   }
 }
 
-async function defaultEnsurePullRequest(
+function sanitizePrTextSegment(raw: string, maxLen = 200): string {
+  const cleaned = raw
+    .replace(/\$\(/g, " ")
+    .replace(/[\x00-\x1f\x7f;|&`$><]+/g, " ")
+    .replace(/\s+/g, " ")
+    .trim();
+  return cleaned.length > maxLen ? cleaned.slice(0, maxLen) : cleaned;
+}
+
+export function buildTrainPrTitle(trainId: string, lotCount: number): string {
+  return `Release train ${sanitizePrTextSegment(trainId, 80)} (${lotCount} lots)`.slice(0, 256);
+}
+
+export function buildTrainPrBody(
+  trainId: string,
+  targetBranch: string,
+  includedLots: readonly Pick<IncludedTrainLot, "id" | "taskKey">[],
+): string {
+  const safeTrainId = sanitizePrTextSegment(trainId, 80);
+  const safeBranch = sanitizePrTextSegment(targetBranch, 120);
+  const lotsSummary = includedLots
+    .map((lot) => `${sanitizePrTextSegment(lot.taskKey, 80)} (${sanitizePrTextSegment(lot.id, 80)})`)
+    .join(", ");
+  const full = `Automated release train PR for ${safeTrainId} targeting ${safeBranch} (merge-commit required, do not squash). Lots: ${lotsSummary}`;
+  return full.length > 1000 ? `${full.slice(0, 997)}...` : full;
+}
+
+export function buildBurstLotPrTitle(
+  trainId: string,
+  lot: Pick<IncludedTrainLot, "id" | "taskKey">,
+): string {
+  const safeTrainId = sanitizePrTextSegment(trainId, 80);
+  const safeTaskKey = sanitizePrTextSegment(lot.taskKey, 80);
+  const safeId = sanitizePrTextSegment(lot.id, 80);
+  return `Release train ${safeTrainId}: ${safeTaskKey} (${safeId})`.slice(0, 256);
+}
+
+export function buildBurstLotPrBody(
+  targetBranch: string,
+  lot: Pick<IncludedTrainLot, "id" | "taskKey">,
+): string {
+  const safeBranch = sanitizePrTextSegment(targetBranch, 120);
+  const safeTaskKey = sanitizePrTextSegment(lot.taskKey, 80);
+  const safeId = sanitizePrTextSegment(lot.id, 80);
+  const full = `Automated release train PR for lot ${safeId} (${safeTaskKey}) targeting ${safeBranch}.`;
+  return full.length > 1000 ? `${full.slice(0, 997)}...` : full;
+}
+
+async function withOptionalBodyFile<T>(
+  body: string,
+  run: (bodyArgs: string[]) => T | Promise<T>,
+): Promise<T> {
+  const needsBodyFile = /[\r\n]/.test(body) || !isSafeCommandArg(body);
+  if (!needsBodyFile) {
+    return await run(["--body", body]);
+  }
+  const tmpBodyPath = join(tmpdir(), `bb-rt-pr-body-${randomUUID().replace(/[^a-zA-Z0-9-]/g, "")}.txt`);
+  writeFileSync(tmpBodyPath, body, { encoding: "utf8", mode: 0o600 });
+  try {
+    chmodSync(tmpBodyPath, 0o600);
+  } catch {
+    // best-effort on non-POSIX filesystems
+  }
+  try {
+    return await run(["--body-file", tmpBodyPath]);
+  } finally {
+    try {
+      rmSync(tmpBodyPath, { force: true });
+    } catch {
+      // best-effort cleanup
+    }
+  }
+}
+
+export async function defaultEnsurePullRequest(
   input: EnsurePullRequestInput,
   execFile: NonNullable<ExecutorDeps["execFile"]>,
 ): Promise<EnsurePullRequestResult> {
@@ -1841,18 +1921,19 @@ async function defaultEnsurePullRequest(
       }>;
       const openPr = items.find((item) => item.state === "OPEN" && typeof item.number === "number");
       if (openPr && typeof openPr.number === "number") {
-        const editRes = await execFile(
-          "gh",
-          [
-            "pr",
-            "edit",
-            String(openPr.number),
-            "--title",
-            input.title,
-            "--body",
-            input.body,
-          ],
-          { cwd: input.repo, timeoutMs: 30_000 },
+        const editRes = await withOptionalBodyFile(input.body, (bodyArgs) =>
+          execFile(
+            "gh",
+            [
+              "pr",
+              "edit",
+              String(openPr.number),
+              "--title",
+              input.title,
+              ...bodyArgs,
+            ],
+            { cwd: input.repo, timeoutMs: 30_000 },
+          ),
         );
         if (editRes.status !== 0) {
           return {
@@ -1884,21 +1965,22 @@ async function defaultEnsurePullRequest(
     }
   }
 
-  const createRes = await execFile(
-    "gh",
-    [
-      "pr",
-      "create",
-      "--base",
-      input.baseBranch,
-      "--head",
-      input.headBranch,
-      "--title",
-      input.title,
-      "--body",
-      input.body,
-    ],
-    { cwd: input.repo, timeoutMs: 30_000 },
+  const createRes = await withOptionalBodyFile(input.body, (bodyArgs) =>
+    execFile(
+      "gh",
+      [
+        "pr",
+        "create",
+        "--base",
+        input.baseBranch,
+        "--head",
+        input.headBranch,
+        "--title",
+        input.title,
+        ...bodyArgs,
+      ],
+      { cwd: input.repo, timeoutMs: 30_000 },
+    ),
   );
 
   if (createRes.status !== 0) {
@@ -1918,6 +2000,101 @@ async function defaultEnsurePullRequest(
   };
 }
 
+function pushEphemeralTrainRef(params: {
+  repo: string;
+  remote: string;
+  targetBranch: string;
+  sourceRef: string;
+  trainRef: string;
+  gitRunner: GitRunner;
+}): {
+  ok: boolean;
+  pushedRef: string;
+  pushedSha: string | null;
+  createdNewRef: boolean;
+  staleRemoteRefs: string[];
+  error?: string;
+} {
+  const { repo, remote, targetBranch, sourceRef, trainRef, gitRunner } = params;
+  if (!trainRef.startsWith("refs/heads/train/") || trainRef === `refs/heads/${targetBranch}`) {
+    return {
+      ok: false,
+      pushedRef: trainRef,
+      pushedSha: null,
+      createdNewRef: false,
+      staleRemoteRefs: [],
+      error: `Refusing to push non-train ref ${trainRef}`,
+    };
+  }
+  const localSha = resolveRefSha(repo, sourceRef, gitRunner);
+  const staleRemoteRefs: string[] = [];
+  const maxAttempts = 20;
+
+  for (let attempt = 1; attempt <= maxAttempts; attempt += 1) {
+    const candidateRef = attempt === 1 ? trainRef : `${trainRef}-r${attempt}`;
+    const pushRes = gitRunner(repo, ["push", remote, `${sourceRef}:${candidateRef}`]);
+    if (pushRes.status === 0) {
+      return {
+        ok: true,
+        pushedRef: candidateRef,
+        pushedSha: localSha,
+        createdNewRef: true,
+        staleRemoteRefs,
+      };
+    }
+    const detail = pushRes.stderr.trim() || pushRes.stdout.trim();
+    if (!NON_FAST_FORWARD_RE.test(detail)) {
+      return {
+        ok: false,
+        pushedRef: candidateRef,
+        pushedSha: null,
+        createdNewRef: false,
+        staleRemoteRefs,
+        error: `git push ${candidateRef} failed: ${detail}`,
+      };
+    }
+
+    // Never force-push or rewrite an existing remote branch: reuse if same SHA, else pick -rN suffix.
+    const lsRes = gitRunner(repo, ["ls-remote", "--heads", remote, candidateRef]);
+    const firstLine = lsRes.stdout.trim().split(/\r?\n/)[0] ?? "";
+    const remoteOid = firstLine.split(/\s+/)[0]?.toLowerCase() ?? "";
+    if (lsRes.status === 0 && HEX40_RE.test(remoteOid) && localSha && remoteOid === localSha.toLowerCase()) {
+      return {
+        ok: true,
+        pushedRef: candidateRef,
+        pushedSha: localSha,
+        createdNewRef: false,
+        staleRemoteRefs,
+      };
+    }
+    staleRemoteRefs.push(candidateRef);
+  }
+
+  return {
+    ok: false,
+    pushedRef: trainRef,
+    pushedSha: null,
+    createdNewRef: false,
+    staleRemoteRefs,
+    error: `git push ${trainRef} failed: all ${maxAttempts} train ref attempts collided with existing remote refs (${staleRemoteRefs.join(", ")})`,
+  };
+}
+
+function cleanupEphemeralTrainRef(params: {
+  repo: string;
+  remote: string;
+  targetBranch: string;
+  trainRef: string;
+  gitRunner: GitRunner;
+}): void {
+  const { repo, remote, targetBranch, trainRef, gitRunner } = params;
+  if (!trainRef.startsWith("refs/heads/train/") || trainRef === `refs/heads/${targetBranch}`) {
+    return;
+  }
+  // Best-effort deletion of the ephemeral train/* branch created by THIS attempt when PR creation failed.
+  gitRunner(repo, ["push", remote, "--delete", trainRef]);
+}
+
 async function promoteComposite(params: {
   repo: string;
   baseSha: string;
@@ -1932,6 +2109,8 @@ async function promoteComposite(params: {
   ok: boolean;
   deliveryStatus?: "delivered" | "pending-pr";
   pullRequests?: PullRequestDeliveryRef[];
+  pushedTrainRef?: string;
+  staleTrainRefs?: string[];
   nonFastForward?: boolean;
   error?: string;
 }> {
@@ -1998,16 +2177,26 @@ async function promoteComposite(params: {
 
   if (strategy === "streaming-train-burst-prs") {
     const pullRequests: PullRequestDeliveryRef[] = [];
+    const staleTrainRefs: string[] = [];
     for (const lot of includedLots) {
-      const headBranch = `train/${trainId}/${lot.id}`;
-      const lotRef = `refs/heads/${headBranch}`;
-      const pushLotRes = gitRunner(repo, ["push", config.remote, `${lot.headSha}:${lotRef}`]);
-      if (pushLotRes.status !== 0) {
+      const baseLotRef = `refs/heads/train/${trainId}/${lot.id}`;
+      const pushLotRes = pushEphemeralTrainRef({
+        repo,
+        remote: config.remote,
+        targetBranch: config.targetBranch,
+        sourceRef: lot.headSha,
+        trainRef: baseLotRef,
+        gitRunner,
+      });
+      staleTrainRefs.push(...pushLotRes.staleRemoteRefs);
+      if (!pushLotRes.ok) {
         return {
           ok: false,
-          error: `git push ${lotRef} failed: ${pushLotRes.stderr.trim() || pushLotRes.stdout.trim()}`,
+          ...(staleTrainRefs.length > 0 ? { staleTrainRefs } : {}),
+          error: pushLotRes.error ?? `git push ${baseLotRef} failed`,
         };
       }
+      const headBranch = pushLotRes.pushedRef.replace(/^refs\/heads\//, "");
       const prRes = await ensurePullRequest({
         repo,
         remote: config.remote,
@@ -2016,12 +2205,22 @@ async function promoteComposite(params: {
         trainId,
         strategy,
         lotIds: [lot.id],
-        title: `Release train ${trainId}: ${lot.taskKey} (${lot.id})`,
-        body: `Automated release train PR for lot ${lot.id} (${lot.taskKey}) targeting ${config.targetBranch}.`,
+        title: buildBurstLotPrTitle(trainId, lot),
+        body: buildBurstLotPrBody(config.targetBranch, lot),
       });
       if (!prRes.ok) {
+        if (!prRes.prNumber && pushLotRes.createdNewRef) {
+          cleanupEphemeralTrainRef({
+            repo,
+            remote: config.remote,
+            targetBranch: config.targetBranch,
+            trainRef: pushLotRes.pushedRef,
+            gitRunner,
+          });
+        }
         return {
           ok: false,
+          ...(staleTrainRefs.length > 0 ? { staleTrainRefs } : {}),
           error: prRes.error ?? `Failed to ensure PR for ${headBranch}`,
         };
       }
@@ -2039,19 +2238,28 @@ async function promoteComposite(params: {
       ok: true,
       deliveryStatus: allMerged ? "delivered" : "pending-pr",
       pullRequests,
+      ...(staleTrainRefs.length > 0 ? { staleTrainRefs } : {}),
     };
   }
 
   // streaming-train-pr: push the composite train ref and idempotently create/update a single PR.
   // Always requires merge-commit semantics (never --squash) so constituent PR headShas are preserved.
-  const pushTrainRes = gitRunner(repo, ["push", config.remote, `${trainRef}:${trainRef}`]);
-  if (pushTrainRes.status !== 0) {
+  const pushTrainRes = pushEphemeralTrainRef({
+    repo,
+    remote: config.remote,
+    targetBranch: config.targetBranch,
+    sourceRef: trainRef,
+    trainRef,
+    gitRunner,
+  });
+  if (!pushTrainRes.ok) {
     return {
       ok: false,
-      error: `git push ${trainRef} failed: ${pushTrainRes.stderr.trim() || pushTrainRes.stdout.trim()}`,
+      ...(pushTrainRes.staleRemoteRefs.length > 0 ? { staleTrainRefs: pushTrainRes.staleRemoteRefs } : {}),
+      error: pushTrainRes.error ?? `git push ${trainRef} failed`,
     };
   }
-  const headBranch = trainRef.replace(/^refs\/heads\//, "");
+  const headBranch = pushTrainRes.pushedRef.replace(/^refs\/heads\//, "");
   const lotIds = includedLots.map((lot) => lot.id);
   const prRes = await ensurePullRequest({
     repo,
@@ -2061,13 +2269,23 @@ async function promoteComposite(params: {
     trainId,
     strategy: "streaming-train-pr",
     lotIds,
-    title: `Release train ${trainId} (${lotIds.length} lots)`,
-    body: `Automated release train PR for ${trainId} targeting ${config.targetBranch} (merge-commit required; do not squash).\n\nLots: ${includedLots.map((lot) => `${lot.taskKey} (${lot.id})`).join(", ")}`,
+    title: buildTrainPrTitle(trainId, lotIds.length),
+    body: buildTrainPrBody(trainId, config.targetBranch, includedLots),
     mergeMethod: "merge",
   });
   if (!prRes.ok) {
+    if (!prRes.prNumber && pushTrainRes.createdNewRef) {
+      cleanupEphemeralTrainRef({
+        repo,
+        remote: config.remote,
+        targetBranch: config.targetBranch,
+        trainRef: pushTrainRes.pushedRef,
+        gitRunner,
+      });
+    }
     return {
       ok: false,
+      ...(pushTrainRes.staleRemoteRefs.length > 0 ? { staleTrainRefs: pushTrainRes.staleRemoteRefs } : {}),
       error: prRes.error ?? `Failed to ensure PR for ${headBranch}`,
     };
   }
@@ -2083,6 +2301,8 @@ async function promoteComposite(params: {
     ok: true,
     deliveryStatus: prRef.merged ? "delivered" : "pending-pr",
     pullRequests: [prRef],
+    pushedTrainRef: pushTrainRes.pushedRef,
+    ...(pushTrainRes.staleRemoteRefs.length > 0 ? { staleTrainRefs: pushTrainRes.staleRemoteRefs } : {}),
   };
 }
 
@@ -2835,6 +3055,9 @@ async function executeDeterministicGit(
   }
 
   let currentBaseSha = baseSha;
+  if (pushesDirectlyToTarget && params.onBeforePromote) {
+    await params.onBeforePromote({ trainId, compositeSha, includedLots: activeLots });
+  }
   let promoted = await promoteComposite({
     repo,
     baseSha: currentBaseSha,
@@ -3002,6 +3225,90 @@ async function executeDeterministicGit(
     });
 
     params.assertLockHeld?.();
+    // BBP-193 (A): nenhum git push para o ramo alvo sem as 3 guardas pré-fusão corridas DEPOIS da última composição.
+    if (
+      pushesDirectlyToTarget &&
+      (unitGate ||
+        reusedSingleLotStatus ||
+        config.requirePreMergeGuards ||
+        config.preMergeCommand !== null ||
+        config.autoIntegrationSwitchPath !== null ||
+        config.excludeMigrationPaths.length > 0 ||
+        Boolean(deps.revalidatePr))
+    ) {
+      const retryPrePushGuard = await runLocalMergePushGuards({
+        repo,
+        trainId,
+        baseSha: currentBaseSha,
+        activeLots,
+        config,
+        unitGate,
+        reusedSingleLotStatus: false,
+        logsDir,
+        gitRunner: deps.gitRunner,
+        execFile: deps.execFile,
+        nowMs: deps.nowMs,
+        revalidatePr: deps.revalidatePr,
+      });
+      guardResults = retryPrePushGuard.guardResults;
+      if (!retryPrePushGuard.ok) {
+        for (const lotId of retryPrePushGuard.evictLotIds) {
+          if (!evictedLotIds.includes(lotId)) evictedLotIds.push(lotId);
+        }
+        return {
+          status: "failed",
+          executorKind: "deterministic-git",
+          trainId,
+          includedLotIds: [],
+          evictedLotIds,
+          deferredLotIds,
+          mainConflictLotIds,
+          compositeSha,
+          compositeTree,
+          trainRef,
+          localSync: null,
+          verifyAttempts,
+          bisectionSteps,
+          durationMs: Math.max(0, deps.nowMs() - startedAt),
+          guardResults,
+          ...(retryPrePushGuard.lastCommandExecution
+            ? { lastCommandExecution: retryPrePushGuard.lastCommandExecution }
+            : {}),
+          error: retryPrePushGuard.reason,
+        };
+      }
+    } else if (reusedSingleLotStatus && deps.revalidatePr && activeLots.length === 1) {
+      const retryRev = await revalidatePrLive({
+        repo,
+        lot: activeLots[0]!,
+        config,
+        revalidatePr: deps.revalidatePr,
+      });
+      if (!retryRev.ok) {
+        if (!evictedLotIds.includes(activeLots[0]!.id)) evictedLotIds.push(activeLots[0]!.id);
+        return {
+          status: "failed",
+          executorKind: "deterministic-git",
+          trainId,
+          includedLotIds: [],
+          evictedLotIds,
+          deferredLotIds,
+          mainConflictLotIds,
+          compositeSha,
+          compositeTree,
+          trainRef,
+          localSync: null,
+          verifyAttempts,
+          bisectionSteps,
+          durationMs: Math.max(0, deps.nowMs() - startedAt),
+          error: retryRev.reason,
+        };
+      }
+    }
+
+    if (pushesDirectlyToTarget && params.onBeforePromote) {
+      await params.onBeforePromote({ trainId, compositeSha, includedLots: activeLots });
+    }
     promoted = await promoteComposite({
       repo,
       baseSha: currentBaseSha,
@@ -3026,11 +3333,12 @@ async function executeDeterministicGit(
       mainConflictLotIds,
       compositeSha,
       compositeTree,
-      trainRef,
+      trainRef: promoted.pushedTrainRef ?? trainRef,
       localSync: null,
       verifyAttempts,
       bisectionSteps,
       durationMs: Math.max(0, deps.nowMs() - startedAt),
+      ...(promoted.staleTrainRefs?.length ? { staleTrainRefs: promoted.staleTrainRefs } : {}),
       error: promoted.error,
     };
   }
@@ -3057,13 +3365,14 @@ async function executeDeterministicGit(
     mainConflictLotIds,
     compositeSha,
     compositeTree,
-    trainRef,
+    trainRef: promoted.pushedTrainRef ?? trainRef,
     localSync,
     verifyAttempts,
     bisectionSteps,
     durationMs: Math.max(0, deps.nowMs() - startedAt),
     pullRequests: promoted.pullRequests,
     externalRef: promoted.pullRequests?.[0]?.prUrl,
+    ...(promoted.staleTrainRefs?.length ? { staleTrainRefs: promoted.staleTrainRefs } : {}),
     ...(guardResults ? { guardResults } : {}),
     ...(reuseStatusFallbackReason ? { reuseStatusFallbackReason } : {}),
   };

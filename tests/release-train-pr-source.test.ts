@@ -1131,13 +1131,25 @@ describe("collectPrLots deterministic admission, git fetch, renames, risk guards
       expect(res.evictions[0].reason).toBe("status-not-success");
     }
 
-    // Direct classifier precedence: green > pending > failed.
+    // Direct classifier fail-closed semantics (BBP-193 C1): with >1 checks of the same name,
+    // any in-progress/queued check keeps status pending; only a unique latest timestamped SUCCESS is green.
     expect(
       classifyRequiredStatusOnHead(
         makePr({
           statusChecks: [
             { name: "ci-green", state: "IN_PROGRESS", conclusion: null },
             { name: "ci-green", state: "COMPLETED", conclusion: "SUCCESS" },
+          ],
+        }),
+        "ci-green",
+      ),
+    ).toBe("pending");
+    expect(
+      classifyRequiredStatusOnHead(
+        makePr({
+          statusChecks: [
+            { name: "ci-green", state: "COMPLETED", conclusion: "FAILURE", completedAt: "2026-12-18T09:00:00Z" },
+            { name: "ci-green", state: "COMPLETED", conclusion: "SUCCESS", completedAt: "2026-12-18T10:00:00Z" },
           ],
         }),
         "ci-green",

@@ -202,6 +202,40 @@ export interface LastRejectionRecord {
   effectivePath?: string | null;
 }
 
+export interface PendingPostMergeNotice {
+  eventKey: string;
+  projectId: string;
+  repo: string;
+  targetBranch: string;
+  domain: string | null;
+  trainId: string;
+  compositeSha: string | null;
+  deliveredLotIds: string[];
+  deliveredLots?: QueuedLot[];
+  manifestPath: string;
+  target: { crew: string; memberAddress: string; projectId?: string | null } | null;
+  attempts: number;
+  firstFailedAtMs: number | null;
+  lastAttemptAtMs: number | null;
+  lastError: string | null;
+  attentionRaised: boolean;
+}
+
+export interface PendingMergeIntent {
+  eventKey: string;
+  projectId: string;
+  repo: string;
+  targetBranch: string;
+  domain: string | null;
+  trainId: string;
+  compositeSha: string;
+  deliveredLotIds: string[];
+  deliveredLots?: QueuedLot[];
+  manifestPath: string;
+  target: { crew: string; memberAddress: string; projectId?: string | null } | null;
+  recordedAtMs: number;
+}
+
 export interface RepoQueueState {
   version: 1;
   projectId: string;
@@ -220,6 +254,9 @@ export interface RepoQueueState {
   lastRejection?: LastRejectionRecord | null;
   lastGuardResults?: Record<string, ReleaseTrainGuardExecutionResult>;
   lastNoticeError?: string | null;
+  pendingPostMergeNotices?: PendingPostMergeNotice[];
+  pendingMergeIntent?: PendingMergeIntent | null;
+  staleTrainRefs?: string[];
   waitingOutdatedPrs?: WaitingOutdatedPr[];
   prUpdateStates?: PrUpdateState[];
   emittedAttentionKeys?: string[];
@@ -423,6 +460,7 @@ export interface ReleaseTrainStatusEntry {
   pendingProposal: PendingTrainProposal | null;
   lastRejection?: LastRejectionRecord | null;
   lastNoticeError?: string | null;
+  pendingPostMergeNoticesCount?: number;
   guardWarning?: string | null;
   statusSummary?: string;
   waitingOutdatedPrs?: WaitingOutdatedPr[];
@@ -1407,6 +1445,11 @@ export function createReleaseTrainEngine(options: ReleaseTrainEngineOptions) {
           (lot) => !evictedSet.has(lot.id) && !mainConflictSet.has(lot.id),
         );
       }
+      if (delivery.staleTrainRefs && delivery.staleTrainRefs.length > 0) {
+        const merged = new Set<string>(state.staleTrainRefs ?? []);
+        for (const ref of delivery.staleTrainRefs) merged.add(ref);
+        state.staleTrainRefs = [...merged].slice(-20);
+      }
       state.pendingProposal = null;
       state.pendingDelivery = {
         trainId: delivery.trainId,
@@ -1434,6 +1477,11 @@ export function createReleaseTrainEngine(options: ReleaseTrainEngineOptions) {
       state.pendingLots = state.pendingLots.filter(
         (lot) => !evictedSet.has(lot.id) && !mainConflictSet.has(lot.id),
       );
+    }
+    if (delivery.staleTrainRefs && delivery.staleTrainRefs.length > 0) {
+      const merged = new Set<string>(state.staleTrainRefs ?? []);
+      for (const ref of delivery.staleTrainRefs) merged.add(ref);
+      state.staleTrainRefs = [...merged].slice(-20);
     }
     if (
       (delivery.status === "failed" ||
@@ -1576,6 +1624,233 @@ export function createReleaseTrainEngine(options: ReleaseTrainEngineOptions) {
     return null;
   }
 
+  function reconcilePendingMergeIntentLocked(
+    state: RepoQueueState,
+    config: ReleaseTrainRepoConfig,
+    lock: AtomicFileLockHandle,
+  ): void {
+    const intent = state.pendingMergeIntent;
+    if (!intent) return;
+    lock.assertHeld();
+
+    // Best-effort fetch do ramo alvo para confirmar se o push antes do crash chegou ao remoto.
+    gitRunner(intent.repo, ["fetch", "--no-tags", config.remote, intent.targetBranch]);
+    const remoteRef = `refs/remotes/${config.remote}/${intent.targetBranch}`;
+    const localRef = `refs/heads/${intent.targetBranch}`;
+    const isAncestorRemote = gitRunner(intent.repo, [
+      "merge-base",
+      "--is-ancestor",
+      intent.compositeSha,
+      remoteRef,
+    ]);
+    const isAncestorLocal =
+      isAncestorRemote.status === 0
+        ? isAncestorRemote
+        : gitRunner(intent.repo, [
+            "merge-base",
+            "--is-ancestor",
+            intent.compositeSha,
+            localRef,
+          ]);
+
+    if (isAncestorLocal.status === 0) {
+      const notified = state.notifiedMergeKeys ?? [];
+      const pending = state.pendingPostMergeNotices ?? [];
+      if (
+        !notified.includes(intent.eventKey) &&
+        !pending.some((n) => n.eventKey === intent.eventKey)
+      ) {
+        state.pendingPostMergeNotices = [
+          ...pending,
+          {
+            eventKey: intent.eventKey,
+            projectId: intent.projectId,
+            repo: intent.repo,
+            targetBranch: intent.targetBranch,
+            domain: intent.domain,
+            trainId: intent.trainId,
+            compositeSha: intent.compositeSha,
+            deliveredLotIds: [...intent.deliveredLotIds],
+            ...(intent.deliveredLots ? { deliveredLots: intent.deliveredLots } : {}),
+            manifestPath: intent.manifestPath,
+            target: intent.target,
+            attempts: 0,
+            firstFailedAtMs: null,
+            lastAttemptAtMs: null,
+            lastError: null,
+            attentionRaised: false,
+          },
+        ].slice(-20);
+      }
+      if (state.runtimeState === "verifying") {
+        state.runtimeState = "idle";
+      }
+    }
+
+    state.pendingMergeIntent = null;
+    saveState(state, lock);
+  }
+
+  async function flushPendingPostMergeNoticesUnlocked(params: {
+    projectId: string;
+    projectName: string;
+    repo: string;
+    targetBranch: string;
+    config: ReleaseTrainRepoConfig;
+    maxPerTick?: number;
+  }): Promise<void> {
+    const maxPerTick = Math.max(1, params.maxPerTick ?? 3);
+
+    // Passo 1 (sob bloqueio, rápido): recolher snapshot de até maxPerTick avisos pendentes.
+    const toSend = await withRepoLock(params.repo, params.targetBranch, (lock) => {
+      lock.assertHeld();
+      const state = loadOrInitState(
+        params.projectId,
+        params.projectName,
+        params.repo,
+        params.targetBranch,
+      );
+      const queue = state.pendingPostMergeNotices ?? [];
+      if (queue.length === 0) return [] as PendingPostMergeNotice[];
+      const notified = new Set<string>(state.notifiedMergeKeys ?? []);
+      return queue.filter((n) => !notified.has(n.eventKey)).slice(0, maxPerTick);
+    });
+
+    if (toSend.length === 0) return;
+
+    // Passo 2 (FORA do bloqueio do repositório): enviar cada aviso sem segurar o lock.
+    const outcomes: Array<{
+      eventKey: string;
+      ok: boolean;
+      error: string | null;
+      attemptAtMs: number;
+    }> = [];
+
+    for (const notice of toSend) {
+      const attemptAtMs = nowMs();
+      const target = notice.target ?? params.config.postMergeIntegratorNotice ?? null;
+      const deliveredLots = notice.deliveredLots ?? [];
+      try {
+        if (options.onPostMergeNotify) {
+          await options.onPostMergeNotify({
+            eventKey: notice.eventKey,
+            projectId: notice.projectId,
+            repo: notice.repo,
+            targetBranch: notice.targetBranch,
+            domain: notice.domain,
+            trainId: notice.trainId,
+            compositeSha: notice.compositeSha,
+            deliveredLots,
+            deliveredAtMs: attemptAtMs,
+            target,
+          });
+        } else if (target && options.deps?.sendCrew) {
+          const res = await options.deps.sendCrew({
+            crew: target.crew,
+            memberAddress: target.memberAddress,
+            projectId: target.projectId ?? notice.projectId,
+            manifestPath: notice.manifestPath,
+            trainId: notice.trainId,
+          });
+          if (res && res.ok === false) {
+            throw new Error(res.error?.trim() || "sendCrew devolveu ok: false");
+          }
+        } else {
+          throw new Error(
+            "aviso pós-fusão não enviado: nenhum canal (onPostMergeNotify/sendCrew) ligado ao motor",
+          );
+        }
+        outcomes.push({ eventKey: notice.eventKey, ok: true, error: null, attemptAtMs });
+      } catch (err) {
+        const errMsg =
+          (err instanceof Error ? err.message : String(err)).trim() ||
+          "erro ao enviar aviso pós-fusão";
+        outcomes.push({
+          eventKey: notice.eventKey,
+          ok: false,
+          error: errMsg.length > 400 ? errMsg.slice(0, 400) : errMsg,
+          attemptAtMs,
+        });
+      }
+    }
+
+    // Passo 3 (sob bloqueio, rápido): persistir resultados e gerir Atenção.
+    await withRepoLock(params.repo, params.targetBranch, async (lock) => {
+      lock.assertHeld();
+      const state = loadOrInitState(
+        params.projectId,
+        params.projectName,
+        params.repo,
+        params.targetBranch,
+      );
+      const queue = state.pendingPostMergeNotices ?? [];
+      const notified = new Set<string>(state.notifiedMergeKeys ?? []);
+      const outcomeByKey = new Map(outcomes.map((o) => [o.eventKey, o]));
+      const alertThreshold = Math.max(1, params.config.postMergeNoticeAlertAfterAttempts ?? 3);
+      const remaining: PendingPostMergeNotice[] = [];
+      let mutated = false;
+
+      for (const notice of queue) {
+        if (notified.has(notice.eventKey)) {
+          mutated = true;
+          continue;
+        }
+        const outcome = outcomeByKey.get(notice.eventKey);
+        if (!outcome) {
+          remaining.push(notice);
+          continue;
+        }
+        mutated = true;
+        if (outcome.ok) {
+          notified.add(notice.eventKey);
+          state.notifiedMergeKeys = [...notified].slice(-100);
+          await dismissAttentionKey(
+            state,
+            lock,
+            `release-train-post-merge-notice:${state.projectId}:${notice.eventKey}`,
+          );
+        } else {
+          const target = notice.target ?? params.config.postMergeIntegratorNotice ?? null;
+          const updated: PendingPostMergeNotice = {
+            ...notice,
+            attempts: notice.attempts + 1,
+            firstFailedAtMs: notice.firstFailedAtMs ?? outcome.attemptAtMs,
+            lastAttemptAtMs: outcome.attemptAtMs,
+            lastError: outcome.error,
+          };
+          state.lastNoticeError = updated.lastError;
+          if (updated.attempts >= alertThreshold && !updated.attentionRaised) {
+            const targetLabel = target ? target.memberAddress : "integrador do domínio";
+            const published = await publishAttentionOnce(state, lock, {
+              dedupeKey: `release-train-post-merge-notice:${state.projectId}:${updated.eventKey}`,
+              projectId: state.projectId,
+              repo: state.repo,
+              trainId: updated.trainId,
+              title: `Fundido, aviso por entregar a ${targetLabel}`,
+              summary: `A fusão ${updated.eventKey} entrou em ${updated.targetBranch}, mas o aviso a ${targetLabel} falhou ${updated.attempts}x: ${updated.lastError}`,
+              lotIds: [...updated.deliveredLotIds],
+              options: [],
+              kind: "blocker",
+              severity: "high",
+            });
+            if (published) {
+              updated.attentionRaised = true;
+            }
+          }
+          remaining.push(updated);
+        }
+      }
+
+      state.pendingPostMergeNotices = remaining;
+      if (remaining.length === 0 && mutated) {
+        state.lastNoticeError = null;
+      }
+      if (mutated) {
+        saveState(state, lock);
+      }
+    });
+  }
+
   async function handlePostDeliveryHooks(params: {
     state: RepoQueueState;
     lock: AtomicFileLockHandle;
@@ -1633,39 +1908,35 @@ export function createReleaseTrainEngine(options: ReleaseTrainEngineOptions) {
       const deliveredLots = batchLots.filter((lot) => includedSet.has(lot.id));
       const eventKey = `${trainId}:${delivery.compositeSha ?? ""}`;
       const notified = state.notifiedMergeKeys ?? [];
-      if (!notified.includes(eventKey)) {
-        state.notifiedMergeKeys = [...notified, eventKey].slice(-100);
-        saveState(state, lock);
-        const target = config.postMergeIntegratorNotice ?? null;
-        try {
-          if (options.onPostMergeNotify) {
-            await options.onPostMergeNotify({
-              eventKey,
-              projectId,
-              repo,
-              targetBranch,
-              domain: batchDomain,
-              trainId,
-              compositeSha: delivery.compositeSha,
-              deliveredLots,
-              deliveredAtMs: completedAtMs,
-              target,
-            });
-          } else if (target && options.deps?.sendCrew) {
-            await options.deps.sendCrew({
-              crew: target.crew,
-              memberAddress: target.memberAddress,
-              projectId: target.projectId ?? projectId,
-              manifestPath,
-              trainId,
-            });
-          }
-          state.lastNoticeError = null;
-        } catch (err) {
-          state.lastNoticeError = err instanceof Error ? err.message : String(err);
-          saveState(state, lock);
-        }
+      const pendingNotices = state.pendingPostMergeNotices ?? [];
+      if (!notified.includes(eventKey) && !pendingNotices.some((n) => n.eventKey === eventKey)) {
+        state.pendingPostMergeNotices = [
+          ...pendingNotices,
+          {
+            eventKey,
+            projectId,
+            repo,
+            targetBranch,
+            domain: batchDomain,
+            trainId,
+            compositeSha: delivery.compositeSha,
+            deliveredLotIds: deliveredLots.map((l) => l.id),
+            deliveredLots,
+            manifestPath,
+            target: config.postMergeIntegratorNotice ?? null,
+            attempts: 0,
+            firstFailedAtMs: null,
+            lastAttemptAtMs: null,
+            lastError: null,
+            attentionRaised: false,
+          },
+        ].slice(-20);
       }
+      state.pendingMergeIntent = null;
+      saveState(state, lock);
+    } else if (state.pendingMergeIntent) {
+      state.pendingMergeIntent = null;
+      saveState(state, lock);
     }
 
     if (
@@ -1902,10 +2173,13 @@ export function createReleaseTrainEngine(options: ReleaseTrainEngineOptions) {
     );
     const targetBranch = config.targetBranch;
     const repoKey = computeRepoTargetHash(input.repo, targetBranch);
+    let resolvedProjectName = input.projectId;
+    let shouldFlushNotices = false;
 
-    return withRepoLock(input.repo, targetBranch, async (lock) => {
+    const result: EvaluateRepoResult = await withRepoLock(input.repo, targetBranch, async (lock): Promise<EvaluateRepoResult> => {
       const registry = readRegistry();
       const projectName = registry.entries[input.projectId]?.projectName ?? input.projectId;
+      resolvedProjectName = projectName;
       registerRepo({
         projectId: input.projectId,
         projectName,
@@ -1915,6 +2189,10 @@ export function createReleaseTrainEngine(options: ReleaseTrainEngineOptions) {
       });
 
       const state = loadOrInitState(input.projectId, projectName, input.repo, targetBranch);
+      reconcilePendingMergeIntentLocked(state, config, lock);
+      if ((state.pendingPostMergeNotices?.length ?? 0) > 0) {
+        shouldFlushNotices = true;
+      }
       if (config.mode === "off") {
         lock.assertHeld();
         await options.timerScheduler?.cancelOneShot(repoKey);
@@ -2159,6 +2437,27 @@ export function createReleaseTrainEngine(options: ReleaseTrainEngineOptions) {
         logsDir,
         deps: { ...options.deps, nowMs },
         assertLockHeld: () => lock.assertHeld(),
+        onBeforePromote: (intent) => {
+          if (!effectiveConfig.postMergeIntegratorNotice && !options.onPostMergeNotify) return;
+          lock.assertHeld();
+          const includedIds = new Set(intent.includedLots.map((l) => l.id));
+          const includedQueued = batchLots.filter((l) => includedIds.has(l.id));
+          state.pendingMergeIntent = {
+            eventKey: `${intent.trainId}:${intent.compositeSha}`,
+            projectId: input.projectId,
+            repo: input.repo,
+            targetBranch,
+            domain: batchDomain,
+            trainId: intent.trainId,
+            compositeSha: intent.compositeSha,
+            deliveredLotIds: includedQueued.map((l) => l.id),
+            deliveredLots: includedQueued,
+            manifestPath,
+            target: effectiveConfig.postMergeIntegratorNotice ?? null,
+            recordedAtMs: nowMs(),
+          };
+          saveState(state, lock);
+        },
       });
 
       lock.assertHeld();
@@ -2181,6 +2480,10 @@ export function createReleaseTrainEngine(options: ReleaseTrainEngineOptions) {
         completedAtMs,
       });
 
+      if ((state.pendingPostMergeNotices?.length ?? 0) > 0) {
+        shouldFlushNotices = true;
+      }
+
       return {
         action: "executed",
         reason: decision.reason,
@@ -2192,6 +2495,18 @@ export function createReleaseTrainEngine(options: ReleaseTrainEngineOptions) {
         refusedOverrides,
       };
     });
+
+    if (shouldFlushNotices) {
+      await flushPendingPostMergeNoticesUnlocked({
+        projectId: input.projectId,
+        projectName: resolvedProjectName,
+        repo: input.repo,
+        targetBranch,
+        config,
+      });
+    }
+
+    return result;
   }
 
   async function composeDryRun(input: ComposeDryRunInput): Promise<ComposeTrainResult> {
@@ -2403,7 +2718,8 @@ export function createReleaseTrainEngine(options: ReleaseTrainEngineOptions) {
     const targetBranch = config.targetBranch;
     const repoKey = computeRepoTargetHash(entry.repo, targetBranch);
 
-    return withRepoLock(entry.repo, targetBranch, async (lock) => {
+    let shouldFlushNotices = false;
+    const deliveryResult: TrainDeliveryResult = await withRepoLock(entry.repo, targetBranch, async (lock): Promise<TrainDeliveryResult> => {
       lock.assertHeld();
       await options.timerScheduler?.cancelOneShot(repoKey);
       const state = loadOrInitState(
@@ -2412,6 +2728,10 @@ export function createReleaseTrainEngine(options: ReleaseTrainEngineOptions) {
         entry.repo,
         targetBranch,
       );
+      reconcilePendingMergeIntentLocked(state, config, lock);
+      if ((state.pendingPostMergeNotices?.length ?? 0) > 0) {
+        shouldFlushNotices = true;
+      }
 
       let batchLots = [...state.pendingLots];
       if (input.forceApproveProposal && state.pendingProposal) {
@@ -2538,6 +2858,27 @@ export function createReleaseTrainEngine(options: ReleaseTrainEngineOptions) {
         logsDir,
         deps: { ...options.deps, nowMs },
         assertLockHeld: () => lock.assertHeld(),
+        onBeforePromote: (intent) => {
+          if (!effectiveConfig.postMergeIntegratorNotice && !options.onPostMergeNotify) return;
+          lock.assertHeld();
+          const includedIds = new Set(intent.includedLots.map((l) => l.id));
+          const includedQueued = batchLots.filter((l) => includedIds.has(l.id));
+          state.pendingMergeIntent = {
+            eventKey: `${intent.trainId}:${intent.compositeSha}`,
+            projectId: input.projectId,
+            repo: entry.repo,
+            targetBranch,
+            domain: batchDomain,
+            trainId: intent.trainId,
+            compositeSha: intent.compositeSha,
+            deliveredLotIds: includedQueued.map((l) => l.id),
+            deliveredLots: includedQueued,
+            manifestPath,
+            target: effectiveConfig.postMergeIntegratorNotice ?? null,
+            recordedAtMs: nowMs(),
+          };
+          saveState(state, lock);
+        },
       });
 
       lock.assertHeld();
@@ -2560,8 +2901,24 @@ export function createReleaseTrainEngine(options: ReleaseTrainEngineOptions) {
         completedAtMs,
       });
 
+      if ((state.pendingPostMergeNotices?.length ?? 0) > 0) {
+        shouldFlushNotices = true;
+      }
+
       return delivery;
     });
+
+    if (shouldFlushNotices) {
+      await flushPendingPostMergeNoticesUnlocked({
+        projectId: input.projectId,
+        projectName: entry.projectName,
+        repo: entry.repo,
+        targetBranch,
+        config,
+      });
+    }
+
+    return deliveryResult;
   }
 
   async function pauseRepo(projectId: string, repo?: string): Promise<void> {
@@ -2870,10 +3227,22 @@ export function createReleaseTrainEngine(options: ReleaseTrainEngineOptions) {
         const overrideWarning = `campos recusados/ignorados do repositório: ${refusedOverrides.join("; ")}`;
         guardWarning = guardWarning ? `${guardWarning} | ${overrideWarning}` : overrideWarning;
       }
+      const staleTrainRefs = ("staleTrainRefs" in state ? state.staleTrainRefs : undefined) ?? [];
+      if (staleTrainRefs.length > 0) {
+        const staleWarning = `ramos train/* antigos no remoto para limpeza: ${staleTrainRefs.join(", ")}`;
+        guardWarning = guardWarning ? `${guardWarning} | ${staleWarning}` : staleWarning;
+      }
 
       const waitingOutdatedPrs = ("waitingOutdatedPrs" in state ? state.waitingOutdatedPrs : undefined) ?? [];
       const prUpdateStates = ("prUpdateStates" in state ? state.prUpdateStates : undefined) ?? [];
       const lastNoticeError = ("lastNoticeError" in state ? state.lastNoticeError : undefined) ?? null;
+      const pendingPostMergeNoticesCount = (
+        ("pendingPostMergeNotices" in state ? state.pendingPostMergeNotices : undefined) ?? []
+      ).length;
+      if (pendingPostMergeNoticesCount > 0) {
+        const noticeWarn = `fundido, aviso por entregar (${pendingPostMergeNoticesCount})${lastNoticeError ? `: ${lastNoticeError}` : ""}`;
+        guardWarning = guardWarning ? `${guardWarning} | ${noticeWarn}` : noticeWarn;
+      }
 
       let statusSummary: string;
       if (configSourceInfo?.error) {
@@ -2882,6 +3251,8 @@ export function createReleaseTrainEngine(options: ReleaseTrainEngineOptions) {
         statusSummary = "Porta desligada";
       } else if (effectivePaused) {
         statusSummary = "Porta em pausa";
+      } else if (pendingPostMergeNoticesCount > 0) {
+        statusSummary = `Fundido, aviso por entregar (${pendingPostMergeNoticesCount})${lastNoticeError ? `: ${lastNoticeError}` : ""}`;
       } else if (guardWarning && cfg.requirePreMergeGuards) {
         statusSummary = guardWarning;
       } else if (effectiveState === "guard-blocked" && state.lastRejection?.reason) {
@@ -2929,6 +3300,7 @@ export function createReleaseTrainEngine(options: ReleaseTrainEngineOptions) {
         pendingProposal: state.pendingProposal,
         lastRejection: state.lastRejection ?? null,
         lastNoticeError,
+        pendingPostMergeNoticesCount,
         guardWarning,
         statusSummary,
         waitingOutdatedPrs,
