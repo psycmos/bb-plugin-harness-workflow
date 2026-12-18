@@ -41,6 +41,15 @@ export interface TrainView {
   guards: readonly TrainGuard[];
   localTruthMinutes: number | null;
   guardWarning?: string | null;
+  statusSummary?: string;
+  lastRejection?: {
+    lotId: string;
+    taskKey: string;
+    prNumber: number | null;
+    reason: string;
+    atMs: number;
+  } | null;
+  lastNoticeError?: string | null;
   lots: readonly TrainLot[];
 }
 
@@ -160,9 +169,24 @@ export function ReleaseTrainCard({
                     {labels.localOnly(train.localTruthMinutes)}
                   </div>
                 )}
+                {!train.statusSummary ? null : (
+                  <div className="mt-2 rounded-md bg-muted/40 px-2 py-1 text-xs text-muted-foreground">
+                    {train.statusSummary}
+                  </div>
+                )}
                 {!train.guardWarning ? null : (
                   <div role="status" className="mt-2 rounded-md bg-amber-500/10 px-2 py-1 text-xs text-amber-700 dark:text-amber-300">
                     {train.guardWarning}
+                  </div>
+                )}
+                {!train.lastRejection || (train.statusSummary && train.statusSummary.includes(train.lastRejection.reason)) ? null : (
+                  <div role="alert" className="mt-2 rounded-md bg-destructive/10 px-2 py-1 text-xs text-destructive">
+                    {train.lastRejection.reason}
+                  </div>
+                )}
+                {!train.lastNoticeError ? null : (
+                  <div role="status" className="mt-2 rounded-md bg-amber-500/10 px-2 py-1 text-xs text-amber-700 dark:text-amber-300">
+                    Aviso: {train.lastNoticeError}
                   </div>
                 )}
                 <div className="mt-2 flex flex-wrap gap-2">

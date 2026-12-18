@@ -102,6 +102,61 @@ function hasEmbeddedRemoteIdentity(remoteUrl: string): boolean {
   return false;
 }
 
+function stripRemoteCredentials(remoteUrl: string): string {
+  const trimmed = remoteUrl.trim();
+  if (!trimmed) return "";
+  if (/^https?:\/\//i.test(trimmed)) {
+    try {
+      const parsed = new URL(trimmed);
+      parsed.username = "";
+      parsed.password = "";
+      return parsed.toString();
+    } catch {
+      return trimmed.replace(/^(https?:\/\/)[^/@\s]+@/i, "$1");
+    }
+  }
+  return trimmed;
+}
+
+function credentialUrlPatternMatches(pattern: string, cleanRemoteUrl: string): boolean {
+  const p = pattern.trim().replace(/\/+$/, "").toLowerCase();
+  const u = cleanRemoteUrl.trim().replace(/\/+$/, "").toLowerCase();
+  if (!p || !u) return false;
+  if (u === p || u.startsWith(`${p}/`)) return true;
+  try {
+    const parsed = new URL(cleanRemoteUrl);
+    const origin = `${parsed.protocol}//${parsed.host}`.toLowerCase();
+    if (p === origin || p === parsed.host.toLowerCase()) return true;
+  } catch {
+    // Non-HTTP remote (e.g. scp-style ssh)
+  }
+  return false;
+}
+
+function resolvePerUrlCredentialHelper(rawRegexpStdout: string, cleanRemoteUrl: string): string | null {
+  if (!cleanRemoteUrl) return null;
+  let bestSpecificity = -1;
+  let bestValue: string | null = null;
+  for (const rawLine of rawRegexpStdout.split(/\r?\n/)) {
+    const line = rawLine.trim();
+    if (!line) continue;
+    const spaceIdx = line.search(/\s/);
+    const key = spaceIdx >= 0 ? line.slice(0, spaceIdx) : line;
+    const value = spaceIdx >= 0 ? line.slice(spaceIdx + 1).trim() : "";
+    const match = /^credential\.(.+)\.helper$/i.exec(key);
+    if (!match || !match[1]) continue;
+    const pattern = match[1];
+    if (!credentialUrlPatternMatches(pattern, cleanRemoteUrl)) continue;
+    const specificity = pattern.length;
+    if (specificity >= bestSpecificity) {
+      bestSpecificity = specificity;
+      bestValue = value;
+    }
+  }
+  if (!bestValue) return null;
+  return sanitizeCredentialHelperName(bestValue);
+}
+
 function sanitizeCredentialHelperName(rawConfigStdout: string): string | null {
   const lines = rawConfigStdout
     .split(/\r?\n/)
@@ -167,9 +222,15 @@ export async function diagnosePushActor(params: DiagnosePushActorParams): Promis
   const remoteHasEmbeddedIdentity = hasEmbeddedRemoteIdentity(remoteUrl);
   const slug = parseGitHubOwnerRepo(remoteUrl);
 
-  // 2. Credential helper name only (sanitized basename, never raw args or output)
-  const helperRes = gitRunner(repo, ["config", "--get-all", "credential.helper"]);
-  const credentialHelper = helperRes.status === 0 ? sanitizeCredentialHelperName(helperRes.stdout) : null;
+  // 2. Credential helper name only (per-URL match first, then generic credential.helper; sanitized basename only)
+  const cleanRemoteUrl = stripRemoteCredentials(remoteUrl);
+  const perUrlRes = cleanRemoteUrl
+    ? gitRunner(repo, ["config", "--get-regexp", "^credential\\..+\\.helper$"])
+    : { status: 1, stdout: "", stderr: "" };
+  const perUrlHelper =
+    perUrlRes.status === 0 ? resolvePerUrlCredentialHelper(perUrlRes.stdout, cleanRemoteUrl) : null;
+  const helperRes = perUrlHelper ? { status: 1, stdout: "", stderr: "" } : gitRunner(repo, ["config", "--get-all", "credential.helper"]);
+  const credentialHelper = perUrlHelper ?? (helperRes.status === 0 ? sanitizeCredentialHelperName(helperRes.stdout) : null);
 
   // 3. Overrides detection (boolean only: url.*.insteadOf/pushInsteadOf, http.extraHeader, auth env vars)
   const extraHeaderRes = gitRunner(repo, ["config", "--get-all", "http.extraHeader"]);
