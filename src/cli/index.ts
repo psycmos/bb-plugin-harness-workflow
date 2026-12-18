@@ -1089,10 +1089,23 @@ export async function runHarnessCli(
         const result = await service.release_train_status(values.project ? { projectId: values.project } : null);
         return reply(result, [
           `Release trains: ${result.trains.length}`,
-          ...result.trains.map(
-            (t) =>
+          ...result.trains.flatMap((t) => {
+            const lines = [
               `  ${t.projectId}: ${t.mode} [${t.state}] ${t.collected}/${t.maxLots}${t.paused ? " (paused)" : ""}${t.configSourceInfo?.summary ? ` | ${t.configSourceInfo.summary}` : ""}`,
-          ),
+            ];
+            if (t.lastRejection) {
+              const r = t.lastRejection;
+              const meta = [
+                r.command ? `cmd="${r.command}"` : null,
+                r.rc !== undefined && r.rc !== null ? `rc=${r.rc}` : null,
+                r.durationMs !== undefined && r.durationMs !== null ? `dur=${r.durationMs}ms` : null,
+                r.failureKind ? `kind=${r.failureKind}` : null,
+                r.logPath ? `log=${r.logPath}` : null,
+              ].filter(Boolean).join(" | ");
+              lines.push(`    lastRejection (${r.taskKey}): ${r.reason}${meta ? ` [${meta}]` : ""}`);
+            }
+            return lines;
+          }),
         ].join("\n"));
       }
       case "release-train metrics": {

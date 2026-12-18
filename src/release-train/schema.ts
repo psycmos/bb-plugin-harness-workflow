@@ -463,6 +463,63 @@ const SafeAbsoluteFilePathSchema = z
     },
   );
 
+const SafeAbsoluteDirPathSchema = z
+  .string()
+  .trim()
+  .min(1)
+  .max(512)
+  .refine(
+    (value) =>
+      value.startsWith("/") &&
+      !value.includes(":") &&
+      !PATH_TRAVERSAL_RE.test(value) &&
+      !SHELL_METACHAR_RE.test(value) &&
+      !CONTROL_CHAR_RE.test(value),
+    {
+      message: "Directory path must be a clean absolute path without ':', traversal, shell metacharacters, or control characters",
+    },
+  );
+
+const FORBIDDEN_ENV_KEYS = new Set([
+  "LD_PRELOAD",
+  "LD_LIBRARY_PATH",
+  "DYLD_INSERT_LIBRARIES",
+  "DYLD_LIBRARY_PATH",
+  "NODE_OPTIONS",
+  "BASH_ENV",
+  "ENV",
+  "IFS",
+  "PROMPT_COMMAND",
+]);
+
+const SafeEnvKeySchema = nonBlank
+  .max(128)
+  .regex(/^[A-Z_][A-Z0-9_]*$/, "Environment variable name must match ^[A-Z_][A-Z0-9_]*$")
+  .refine((key) => !FORBIDDEN_ENV_KEYS.has(key), {
+    message: "Environment variable key is forbidden for safety",
+  });
+
+const SafeEnvValueSchema = z
+  .string()
+  .max(2048)
+  .refine((value) => !/[\0\r\n]/.test(value), {
+    message: "Environment variable value must not contain NUL or newline characters",
+  });
+
+export const CommandEnvMapSchema = z.record(SafeEnvKeySchema, SafeEnvValueSchema);
+
+export const DEFAULT_OUTPUT_TAIL_LINES = 40;
+export const DEFAULT_LOG_MAX_BYTES = 1_048_576;
+export const DEFAULT_LOG_MAX_FILES = 30;
+export const DEFAULT_KILL_GRACE_MS = 2_000;
+export const DEFAULT_SECRET_ENV_NAME_PATTERNS = [
+  "TOKEN",
+  "SECRET",
+  "PASSWORD",
+  "KEY",
+  "CREDENTIAL",
+] as const;
+
 const SafeMigrationGlobSchema = nonBlank
   .max(256)
   .regex(/^[a-zA-Z0-9._/*-]+$/, "Migration path glob contains unsupported characters")
@@ -502,6 +559,7 @@ export const ReleaseTrainPrSourceRepoFileSchema = z.strictObject({
   idleScanIntervalSec: z.int().min(30).max(3600).optional(),
   requireUpToDateBranch: z.boolean().optional(),
   skipVerifyIfUpToDate: z.boolean().optional(),
+  reuseRequiredStatusOnSingleLot: z.boolean().optional(),
   onOutdated: PrOnOutdatedPolicySchema.optional(),
   maxConcurrentUpdates: z.int().min(1).max(6).optional(),
   maxUpdateAttemptsPerPr: z.int().min(1).max(20).optional(),
@@ -521,6 +579,7 @@ export const ReleaseTrainPrSourceSchema = z.strictObject({
   idleScanIntervalSec: z.int().min(30).max(3600).default(DEFAULT_PR_SOURCE_CONFIG.idleScanIntervalSec),
   requireUpToDateBranch: z.boolean().default(DEFAULT_PR_SOURCE_CONFIG.requireUpToDateBranch),
   skipVerifyIfUpToDate: z.boolean().default(DEFAULT_PR_SOURCE_CONFIG.skipVerifyIfUpToDate),
+  reuseRequiredStatusOnSingleLot: z.boolean().optional(),
   onOutdated: PrOnOutdatedPolicySchema.optional(),
   maxConcurrentUpdates: z.int().min(1).max(6).optional(),
   maxUpdateAttemptsPerPr: z.int().min(1).max(20).optional(),
@@ -590,6 +649,17 @@ export const ReleaseTrainRepoConfigSchema = z.strictObject({
   requirePreMergeGuards: z.boolean().default(false),
   blackoutWindows: z.array(BlackoutWindowSchema).default(() => []),
   verifyCommand: CommandSpecSchema.nullable().default(null),
+  verifyTimeoutMs: z.int().min(1_000).max(7_200_000).nullable().default(null),
+  killGraceMs: z.int().min(100).max(30_000).default(DEFAULT_KILL_GRACE_MS),
+  pathPrepend: z.array(SafeAbsoluteDirPathSchema).max(16).default(() => []),
+  commandEnv: CommandEnvMapSchema.default(() => ({})),
+  secretEnvNamePatterns: z
+    .array(SafeRegexPatternSchema)
+    .max(32)
+    .default(() => [...DEFAULT_SECRET_ENV_NAME_PATTERNS]),
+  outputTailLines: z.int().min(1).max(200).default(DEFAULT_OUTPUT_TAIL_LINES),
+  logMaxBytes: z.int().min(4096).max(50_000_000).default(DEFAULT_LOG_MAX_BYTES),
+  logMaxFiles: z.int().min(1).max(200).default(DEFAULT_LOG_MAX_FILES),
   publishCommand: CommandSpecSchema.nullable().default(null),
   deployProd: PackageInstallDeployStageSchema.nullable().default(null),
   smokeConfig: SmokeConfigSchema.nullable().default(null),
@@ -621,6 +691,14 @@ export const ReleaseTrainRepoFileConfigSchema = z.strictObject({
   requirePreMergeGuards: z.boolean().optional(),
   blackoutWindows: z.array(BlackoutWindowSchema).optional(),
   verifyCommand: CommandSpecSchema.nullable().optional(),
+  verifyTimeoutMs: z.int().min(1_000).max(7_200_000).nullable().optional(),
+  killGraceMs: z.int().min(100).max(30_000).optional(),
+  pathPrepend: z.array(SafeAbsoluteDirPathSchema).max(16).optional(),
+  commandEnv: CommandEnvMapSchema.optional(),
+  secretEnvNamePatterns: z.array(SafeRegexPatternSchema).max(32).optional(),
+  outputTailLines: z.int().min(1).max(200).optional(),
+  logMaxBytes: z.int().min(4096).max(50_000_000).optional(),
+  logMaxFiles: z.int().min(1).max(200).optional(),
   publishCommand: CommandSpecSchema.nullable().optional(),
   deployProd: PackageInstallDeployStageSchema.nullable().optional(),
   smokeConfig: SmokeConfigSchema.nullable().optional(),
@@ -954,6 +1032,18 @@ export function resolveEffectiveRepoConfig(
       }
     }
 
+    if (repo.prSource.reuseRequiredStatusOnSingleLot !== undefined) {
+      const ownerAllows = owner.prSource.reuseRequiredStatusOnSingleLot === true;
+      if (!ownerAllows && repo.prSource.reuseRequiredStatusOnSingleLot) {
+        refusedOverrides.push(
+          "prSource.reuseRequiredStatusOnSingleLot: repo attempted to enable reuseRequiredStatusOnSingleLot while owner has it disabled",
+        );
+      } else {
+        effectivePrSource.reuseRequiredStatusOnSingleLot =
+          ownerAllows && repo.prSource.reuseRequiredStatusOnSingleLot;
+      }
+    }
+
     if (repo.prSource.requireUpToDateBranch !== undefined) {
       if (owner.prSource.requireUpToDateBranch && !repo.prSource.requireUpToDateBranch) {
         refusedOverrides.push(
@@ -1083,6 +1173,28 @@ export function resolveEffectiveRepoConfig(
     }
   }
 
+  // HAR-642: ambiente e tempos de execução são estritamente SÓ do dono; se vierem no repo, são ignorados com aviso.
+  if (repo.pathPrepend !== undefined) {
+    refusedOverrides.push("pathPrepend: owner-only setting ignored from repo config");
+  }
+  if (repo.commandEnv !== undefined) {
+    refusedOverrides.push("commandEnv: owner-only setting ignored from repo config");
+  }
+  if (repo.verifyTimeoutMs !== undefined) {
+    refusedOverrides.push("verifyTimeoutMs: owner-only setting ignored from repo config");
+  }
+  if (repo.killGraceMs !== undefined) {
+    refusedOverrides.push("killGraceMs: owner-only setting ignored from repo config");
+  }
+
+  const rawOwner = (ownerConfig ?? {}) as Record<string, unknown>;
+  const effectiveOutputTailLines =
+    rawOwner.outputTailLines !== undefined ? owner.outputTailLines : (repo.outputTailLines ?? owner.outputTailLines);
+  const effectiveLogMaxBytes =
+    rawOwner.logMaxBytes !== undefined ? owner.logMaxBytes : (repo.logMaxBytes ?? owner.logMaxBytes);
+  const effectiveLogMaxFiles =
+    rawOwner.logMaxFiles !== undefined ? owner.logMaxFiles : (repo.logMaxFiles ?? owner.logMaxFiles);
+
   const config = ReleaseTrainRepoConfigSchema.parse({
     ...owner,
     mode: effectiveMode,
@@ -1104,6 +1216,14 @@ export function resolveEffectiveRepoConfig(
     requirePreMergeGuards: owner.requirePreMergeGuards || (repo.requirePreMergeGuards ?? false),
     blackoutWindows: mergeByIdOwnerWins(owner.blackoutWindows, repo.blackoutWindows),
     verifyCommand: owner.verifyCommand ?? repo.verifyCommand ?? null,
+    verifyTimeoutMs: owner.verifyTimeoutMs,
+    killGraceMs: owner.killGraceMs,
+    pathPrepend: [...owner.pathPrepend],
+    commandEnv: { ...owner.commandEnv },
+    secretEnvNamePatterns: mergeUniqueStrings(owner.secretEnvNamePatterns, repo.secretEnvNamePatterns),
+    outputTailLines: effectiveOutputTailLines,
+    logMaxBytes: effectiveLogMaxBytes,
+    logMaxFiles: effectiveLogMaxFiles,
     publishCommand: owner.publishCommand ?? repo.publishCommand ?? null,
     deployProd: owner.deployProd ?? repo.deployProd ?? null,
     smokeConfig: owner.smokeConfig ?? repo.smokeConfig ?? null,

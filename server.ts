@@ -242,6 +242,16 @@ const trainLastRejectionSchema = z.object({
   prNumber: z.number().nullable(),
   reason: z.string(),
   atMs: z.number(),
+  command: z.string().nullable().optional(),
+  cwd: z.string().nullable().optional(),
+  rc: z.number().nullable().optional(),
+  durationMs: z.number().nullable().optional(),
+  failureKind: z.enum(["timeout", "rc-nonzero", "error"]).nullable().optional(),
+  stdoutTail: z.array(z.string()).optional(),
+  stderrTail: z.array(z.string()).optional(),
+  logPath: z.string().nullable().optional(),
+  nodeVersion: z.string().nullable().optional(),
+  effectivePath: z.string().nullable().optional(),
 });
 const trainWaitingOutdatedPrSchema = z.object({
   prNumber: z.number(),
@@ -3933,6 +3943,17 @@ export function createHarnessService({
           comment: eviction.comment,
           signal: scanController.signal,
         });
+        await releaseTrainEngine.recordExternalRejection(
+          projectId,
+          {
+            lotId: eviction.lotId,
+            taskKey: `PR-${eviction.prNumber}`,
+            prNumber: eviction.prNumber,
+            reason: `${eviction.reason}: ${eviction.detail}`,
+            atMs: now(),
+          },
+          repo,
+        ).catch(() => undefined);
       }
 
       const statusBeforeEval = await releaseTrainEngine.getStatus(projectId).catch(() => null);
