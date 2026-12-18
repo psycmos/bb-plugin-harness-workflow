@@ -100,6 +100,7 @@ import {
   createDefaultRepoConfig,
   createReleaseTrainEngine,
   defaultGitRunner,
+  diagnosePushActor,
   DeliveryExecutorSchema,
   IntegrationStrategySchema,
   loadRepoReleaseTrainFile,
@@ -219,6 +220,30 @@ const trainGuardSchema = z.object({
   id: z.string(),
   label: z.string(),
   ok: z.boolean(),
+  status: z.enum(["pending", "ok", "failed"]).optional(),
+  detail: z.string().nullable().optional(),
+  lastRunAtMs: z.number().nullable().optional(),
+});
+const trainPushActorSchema = z.object({
+  login: z.string().nullable(),
+  canPush: z.boolean(),
+  canAdmin: z.boolean(),
+  credentialHelper: z.string().nullable(),
+  remoteHasEmbeddedIdentity: z.boolean(),
+  overrides: z.boolean(),
+});
+const trainLastRejectionSchema = z.object({
+  lotId: z.string(),
+  taskKey: z.string(),
+  prNumber: z.number().nullable(),
+  reason: z.string(),
+  atMs: z.number(),
+});
+const trainWaitingOutdatedPrSchema = z.object({
+  prNumber: z.number(),
+  lotId: z.string(),
+  headSha: z.string(),
+  detail: z.string(),
 });
 const trainViewSchema = z.object({
   projectId: z.string(),
@@ -231,6 +256,10 @@ const trainViewSchema = z.object({
   guards: z.array(trainGuardSchema),
   localTruthMinutes: z.number().nullable(),
   lots: z.array(trainLotSchema),
+  lastRejection: trainLastRejectionSchema.nullable().optional(),
+  guardWarning: z.string().nullable().optional(),
+  waitingOutdatedPrs: z.array(trainWaitingOutdatedPrSchema).optional(),
+  pushActor: trainPushActorSchema.nullable().optional(),
   lastScanError: z.string().nullable().optional(),
   lastScanAtMs: z.number().nullable().optional(),
 });
@@ -3463,11 +3492,31 @@ export function createHarnessService({
     return true;
   }
 
+  const releaseTrainEngineDeps: ExecutorDeps = {
+    ...releaseTrainDeps,
+    revalidatePr:
+      releaseTrainDeps?.revalidatePr ??
+      (async ({ repo, prNumber, targetBranch, label }) => {
+        const fetchFn =
+          prSourceDeps?.fetchOpenPrs ??
+          ((p: { repo: string; targetBranch: string; label: string; signal?: AbortSignal }) =>
+            defaultFetchOpenPrsGraphQl({ ...p, timeoutMs: prScanTimeoutMs, gitRunner: rtGitRunner }));
+        const res = await fetchFn({
+          repo,
+          targetBranch,
+          label,
+          signal: prScanAbortController.signal,
+        });
+        const list = "prs" in res ? res.prs : res;
+        return list.find((item) => item.number === prNumber) ?? null;
+      }),
+  };
+
   const releaseTrainEngine = createReleaseTrainEngine({
     storageDir: releaseTrainStorageDir,
     getConfig: () => store.getReleaseTrainConfig(),
     nowMs: now,
-    deps: releaseTrainDeps,
+    deps: releaseTrainEngineDeps,
     timerScheduler: releaseTrainTimerScheduler,
     onLotsEvictedByBisect: async ({ projectId, repo, trainId, evictedLots, reason }) => {
       const rtStore = await store.getReleaseTrainConfig();
@@ -3500,8 +3549,8 @@ export function createHarnessService({
     attentionSink: {
       async publish(event) {
         await handlers.attention_add({
-          kind: "decision",
-          severity: "high",
+          kind: event.kind ?? "decision",
+          severity: event.severity ?? "high",
           title: event.title,
           detail: event.summary,
           options: event.options,
@@ -3682,6 +3731,13 @@ export function createHarnessService({
       if (collected.stalePendingLotIds.length > 0) {
         const staleRes = await releaseTrainEngine.evictStalePrLots(projectId, collected.stalePendingLotIds, repo);
         staleEvictedCount = staleRes.evictedIds.length;
+      }
+
+      if (
+        collected.waitingOutdated.length > 0 ||
+        (statusBefore?.trains[0]?.waitingOutdatedPrs?.length ?? 0) > 0
+      ) {
+        await releaseTrainEngine.setWaitingOutdatedPrs(projectId, collected.waitingOutdated, repo);
       }
 
       for (const eviction of collected.evictions) {
@@ -4007,6 +4063,10 @@ export function createHarnessService({
       guards: entry.guards,
       localTruthMinutes: entry.localTruthMinutes,
       lots: entry.lots,
+      ...(entry.lastRejection !== undefined ? { lastRejection: entry.lastRejection } : {}),
+      ...(entry.guardWarning !== undefined ? { guardWarning: entry.guardWarning } : {}),
+      ...(entry.waitingOutdatedPrs !== undefined ? { waitingOutdatedPrs: entry.waitingOutdatedPrs } : {}),
+      ...(entry.pushActor !== undefined ? { pushActor: entry.pushActor } : {}),
       ...(scanState
         ? {
             lastScanError: scanState.lastScanError,
@@ -6965,8 +7025,28 @@ export function createHarnessService({
     async release_train_status(input: RpcInput<"release_train_status">) {
       const parsed = rpcContract.release_train_status.input.parse(input);
       const summary = await releaseTrainEngine.getStatus(parsed?.projectId);
+      const cfgStore = await store.getReleaseTrainConfig();
+      const trains = await Promise.all(
+        summary.trains.map(async (entry) => {
+          const view = toTrainView(entry);
+          if (entry.repo && view.pushActor === undefined) {
+            const remote = cfgStore.projects[entry.projectId]?.remote ?? "origin";
+            try {
+              const actor = await diagnosePushActor({
+                repo: entry.repo,
+                remote,
+                deps: { gitRunner: rtGitRunner },
+              });
+              return { ...view, pushActor: actor };
+            } catch {
+              return { ...view, pushActor: null };
+            }
+          }
+          return view;
+        }),
+      );
       return {
-        trains: summary.trains.map(toTrainView),
+        trains,
         metrics: summary.metrics,
         nextWakeAtMs: summary.nextWakeAtMs,
       };

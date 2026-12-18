@@ -26,6 +26,9 @@ export interface TrainGuard {
   id: string;
   label: string;
   ok: boolean;
+  status?: "pending" | "ok" | "failed";
+  detail?: string | null;
+  lastRunAtMs?: number | null;
 }
 export interface TrainView {
   projectId: string;
@@ -37,6 +40,7 @@ export interface TrainView {
   paused: boolean;
   guards: readonly TrainGuard[];
   localTruthMinutes: number | null;
+  guardWarning?: string | null;
   lots: readonly TrainLot[];
 }
 
@@ -136,19 +140,29 @@ export function ReleaseTrainCard({
                   <Badge tone={train.state === "guard-blocked" ? "high" : "medium"}>{stateText}</Badge>
                   {train.guards.length === 0 ? null : (
                     <span className="flex items-center gap-1" role="list">
-                      {train.guards.map((guard) => (
-                        <Badge key={guard.id} tone={guard.ok ? "info" : "high"} className="gap-1">
-                          <span role="listitem" aria-label={`${guard.label}: ${guard.ok ? "ok" : "fail"}`}>
-                            {guard.ok ? "●" : "○"} {guard.label}
-                          </span>
-                        </Badge>
-                      ))}
+                      {train.guards.map((guard) => {
+                        const guardState = guard.status ?? (guard.ok ? "ok" : "failed");
+                        const tone = guardState === "ok" ? "info" : guardState === "pending" ? "medium" : "high";
+                        const stateLabel = guardState === "pending" ? "por correr" : guardState === "ok" ? "ok" : "fail";
+                        return (
+                          <Badge key={guard.id} tone={tone} className="gap-1">
+                            <span role="listitem" aria-label={`${guard.label}: ${stateLabel}`}>
+                              {guardState === "ok" ? "●" : "○"} {guard.label}
+                            </span>
+                          </Badge>
+                        );
+                      })}
                     </span>
                   )}
                 </div>
                 {train.localTruthMinutes === null ? null : (
                   <div role="alert" className="mt-2 rounded-md bg-destructive/10 px-2 py-1 text-xs text-destructive">
                     {labels.localOnly(train.localTruthMinutes)}
+                  </div>
+                )}
+                {!train.guardWarning ? null : (
+                  <div role="status" className="mt-2 rounded-md bg-amber-500/10 px-2 py-1 text-xs text-amber-700 dark:text-amber-300">
+                    {train.guardWarning}
                   </div>
                 )}
                 <div className="mt-2 flex flex-wrap gap-2">
