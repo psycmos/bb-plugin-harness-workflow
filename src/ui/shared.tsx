@@ -467,6 +467,7 @@ export interface CapacityStatusResponse {
   queue: CapacityQueueSummary;
   decision: CapacityDecisionView | null;
   drain?: CapacityDrainProgress;
+  sensorReasons?: Record<string, string>;
 }
 
 export type CapacityPolicyPatch = Partial<Omit<CapacityPolicyView, "version" | "revision" | "mode">>;

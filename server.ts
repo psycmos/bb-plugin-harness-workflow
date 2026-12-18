@@ -106,6 +106,7 @@ import {
   IntegrationStrategySchema,
   isUpdateBranchConflictError,
   loadRepoReleaseTrainFile,
+  ReleaseTrainRepoConfigError,
   LotRiskClassSchema,
   planNextBisectionStep,
   PreMergeGuardSchema,
@@ -250,6 +251,17 @@ const trainWaitingOutdatedPrSchema = z.object({
   firstWaitingAtMs: z.number().optional(),
   detail: z.string(),
 });
+const trainConfigSourceInfoSchema = z.object({
+  source: z.enum(["target-ref", "worktree"]),
+  ref: z.string().nullable(),
+  sha: z.string().nullable(),
+  shortSha: z.string().nullable(),
+  fileFound: z.boolean(),
+  localHeadSha: z.string().nullable(),
+  localBehindBy: z.number().nullable(),
+  error: z.string().nullable(),
+  summary: z.string(),
+});
 const trainViewSchema = z.object({
   projectId: z.string(),
   projectName: z.string(),
@@ -267,6 +279,7 @@ const trainViewSchema = z.object({
   statusSummary: z.string().optional(),
   waitingOutdatedPrs: z.array(trainWaitingOutdatedPrSchema).optional(),
   pushActor: trainPushActorSchema.nullable().optional(),
+  configSourceInfo: trainConfigSourceInfoSchema.nullable().optional(),
   lastScanError: z.string().nullable().optional(),
   lastScanAtMs: z.number().nullable().optional(),
 });
@@ -688,6 +701,7 @@ const capacityStatusResponseSchema = z.object({
   queue: capacityQueueSummarySchema,
   decision: capacityDecisionViewSchema.nullable(),
   drain: capacityDrainProgressSchema.optional(),
+  sensorReasons: z.record(z.string(), z.string()).optional(),
 });
 const capacityDecideResultSchema = z.object({
   version: z.literal(1),
@@ -3391,7 +3405,16 @@ export function createHarnessService({
     : capacityDeps?.sensorsDeps
       ? async (hostId: string) => {
           const roots = await resolveCapacityAuthorizedRoots();
-          return readCapacitySample({ hostId, roots, now }, capacityDeps.sensorsDeps!);
+          let bbHostId: string | null | undefined;
+          let policyReadFailed = false;
+          try {
+            const legacy = await store.getStoredLegacyExecutionPolicy().catch(() => null);
+            const { record } = await store.getCapacityConfig(hostId, legacy);
+            bbHostId = record.policy.bbHostId;
+          } catch {
+            policyReadFailed = true;
+          }
+          return readCapacitySample({ hostId, bbHostId, policyReadFailed, roots, now }, capacityDeps.sensorsDeps!);
         }
       : undefined;
 
@@ -3576,8 +3599,19 @@ export function createHarnessService({
       const ownerCfg = rtStore.projects[projectId] ?? createDefaultRepoConfig();
       let effectiveCfg = ownerCfg;
       try {
-        effectiveCfg = resolveEffectiveRepoConfig(ownerCfg, loadRepoReleaseTrainFile(repo)).config;
-      } catch {
+        effectiveCfg = resolveEffectiveRepoConfig(
+          ownerCfg,
+          loadRepoReleaseTrainFile(repo, {
+            configSource: ownerCfg.configSource,
+            remote: ownerCfg.remote,
+            targetBranch: ownerCfg.targetBranch,
+            gitRunner: rtGitRunner,
+          }),
+        ).config;
+      } catch (err) {
+        if (err instanceof ReleaseTrainRepoConfigError) {
+          return;
+        }
         // Keep owner config if repo file cannot be read
       }
       for (const lot of evictedLots) {
@@ -3647,7 +3681,15 @@ export function createHarnessService({
     const force = typeof optsOrForce === "boolean" ? optsOrForce : Boolean(optsOrForce.force);
     const evaluateAfterScan = typeof optsOrForce === "boolean" ? true : (optsOrForce.evaluateAfterScan ?? true);
     const currentNow = now();
-    const effective = resolveEffectiveRepoConfig(ownerCfg, loadRepoReleaseTrainFile(repo)).config;
+    const effective = resolveEffectiveRepoConfig(
+      ownerCfg,
+      loadRepoReleaseTrainFile(repo, {
+        configSource: ownerCfg.configSource,
+        remote: ownerCfg.remote,
+        targetBranch: ownerCfg.targetBranch,
+        gitRunner: rtGitRunner,
+      }),
+    ).config;
     const statusBefore = await releaseTrainEngine.getStatus(projectId).catch(() => null);
     const existingPendingLots = (statusBefore?.trains[0]?.lots ?? []).map((lot) => ({
       id: lot.id,
@@ -4210,6 +4252,7 @@ export function createHarnessService({
       ...(entry.statusSummary !== undefined ? { statusSummary: entry.statusSummary } : {}),
       ...(entry.waitingOutdatedPrs !== undefined ? { waitingOutdatedPrs: entry.waitingOutdatedPrs } : {}),
       ...(entry.pushActor !== undefined ? { pushActor: entry.pushActor } : {}),
+      ...(entry.configSourceInfo !== undefined ? { configSourceInfo: entry.configSourceInfo } : {}),
       ...(scanState
         ? {
             lastScanError: scanState.lastScanError,
@@ -7464,9 +7507,20 @@ export function createHarnessService({
         if (ownerCfg) {
           let prSourceEnabled = ownerCfg.prSource.enabled;
           try {
-            prSourceEnabled = resolveEffectiveRepoConfig(ownerCfg, loadRepoReleaseTrainFile(target.repo)).config.prSource.enabled;
-          } catch {
-            // Keep owner config if repo file cannot be read
+            prSourceEnabled = resolveEffectiveRepoConfig(
+              ownerCfg,
+              loadRepoReleaseTrainFile(target.repo, {
+                configSource: ownerCfg.configSource,
+                remote: ownerCfg.remote,
+                targetBranch: ownerCfg.targetBranch,
+                gitRunner: rtGitRunner,
+              }),
+            ).config.prSource.enabled;
+          } catch (err) {
+            if (err instanceof ReleaseTrainRepoConfigError) {
+              prSourceEnabled = false;
+            }
+            // Keep owner config for non-config errors
           }
           if (prSourceEnabled) {
             await scanSingleProjectPrSource(target.projectId, target.repo, ownerCfg, {
@@ -7981,13 +8035,37 @@ function parseBbThreadsPage(raw: unknown): BbThreadsPage | null {
   return { threads, nextCursor, hasMore };
 }
 
+function hasRecognizedPoolEntryShape(entry: Record<string, unknown>): boolean {
+  return (
+    typeof entry.state === "string" ||
+    typeof entry.readyCount === "number" ||
+    typeof entry.readyAccounts === "number" ||
+    typeof entry.exhausted === "boolean"
+  );
+}
+
 function parseBbPoolsSummary(raw: unknown): PoolsReadResult {
+  const unknownShape: PoolsReadResult = {
+    status: "unknown",
+    reason: "pools_unknown",
+    detail: "Formato desconhecido no resumo da pool de contas.",
+  };
   if (Array.isArray(raw)) {
+    for (const item of raw) {
+      if (!item || typeof item !== "object" || Array.isArray(item) || !hasRecognizedPoolEntryShape(item as Record<string, unknown>)) {
+        return unknownShape;
+      }
+    }
     return { status: "ok", pools: raw as RawPoolEntry[] };
   }
-  if (!raw || typeof raw !== "object") return { status: "unknown" };
+  if (!raw || typeof raw !== "object") return unknownShape;
   const obj = raw as Record<string, unknown>;
   if (Array.isArray(obj.pools)) {
+    for (const item of obj.pools) {
+      if (!item || typeof item !== "object" || Array.isArray(item) || !hasRecognizedPoolEntryShape(item as Record<string, unknown>)) {
+        return unknownShape;
+      }
+    }
     return { status: "ok", pools: obj.pools as RawPoolEntry[] };
   }
   const mapSource = obj.pools && typeof obj.pools === "object"
@@ -7995,11 +8073,38 @@ function parseBbPoolsSummary(raw: unknown): PoolsReadResult {
     : obj.providers && typeof obj.providers === "object"
       ? (obj.providers as Record<string, unknown>)
       : null;
-  if (!mapSource) return { status: "unknown" };
+  if (!mapSource) return unknownShape;
   const pools: RawPoolEntry[] = [];
   for (const [poolKey, value] of Object.entries(mapSource)) {
-    if (!value || typeof value !== "object" || Array.isArray(value)) continue;
-    pools.push({ poolKey, ...(value as Record<string, unknown>) });
+    if (!value || typeof value !== "object" || Array.isArray(value)) {
+      return unknownShape;
+    }
+    const entry = value as Record<string, unknown>;
+    if (!hasRecognizedPoolEntryShape(entry)) {
+      return unknownShape;
+    }
+    const readyCount =
+      typeof entry.readyCount === "number"
+        ? entry.readyCount
+        : typeof entry.readyAccounts === "number"
+          ? entry.readyAccounts
+          : 0;
+    const exhausted = typeof entry.exhausted === "boolean" ? entry.exhausted : readyCount === 0;
+    const usedPercent =
+      typeof entry.usedPercent === "number"
+        ? entry.usedPercent
+        : typeof entry.minUsedPercent === "number"
+          ? entry.minUsedPercent
+          : null;
+    const derivedState =
+      typeof entry.state === "string"
+        ? entry.state
+        : exhausted || readyCount === 0
+          ? "red"
+          : usedPercent !== null && usedPercent >= 80
+            ? "yellow"
+            : "green";
+    pools.push({ poolKey, ...entry, usedPercent, state: derivedState });
   }
   return { status: "ok", pools };
 }
@@ -8051,10 +8156,22 @@ export function createProductionCapacityDeps(options: {
     readPools: async (signal) => {
       if (!probeBb) return null;
       try {
-        const stdout = await runCli(["pool", "status", "--summary", "--json"], signal);
+        const stdout = await runCli(["pool", "status", "--summary"], signal);
         return parseBbPoolsSummary(JSON.parse(stdout));
-      } catch {
-        return { status: "unknown" };
+      } catch (err) {
+        const msg = err instanceof Error ? err.message : String(err);
+        if (/locked|bloquead/i.test(msg)) {
+          return {
+            status: "unknown",
+            reason: "pools_locked",
+            detail: "Pool de contas bloqueada.",
+          };
+        }
+        return {
+          status: "unknown",
+          reason: "pools_unknown",
+          detail: "Não foi possível ler o estado da pool de contas.",
+        };
       }
     },
   };

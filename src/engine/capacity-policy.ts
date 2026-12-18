@@ -111,6 +111,13 @@ export const CAPACITY_PRESETS: Readonly<Record<CapacityPresetProfile, CapacityPr
   },
 };
 
+export const SafeBbHostIdSchema = z
+  .string()
+  .trim()
+  .min(1)
+  .max(128)
+  .regex(/^[a-zA-Z0-9._:-]+$/, "BB host identifier must contain only [a-zA-Z0-9._:-]");
+
 export const CapacityPolicyV1FieldsSchema = z.strictObject({
   version: z.literal(1),
   revision: z.number().int().min(0),
@@ -131,6 +138,7 @@ export const CapacityPolicyV1FieldsSchema = z.strictObject({
   autoPlanEnabled: z.boolean(),
   mode: CapacityModeSchema,
   declaredRoots: DeclaredRootsSchema.default([]),
+  bbHostId: SafeBbHostIdSchema.nullable().optional(),
 });
 
 export const CapacityPolicyV1Schema = CapacityPolicyV1FieldsSchema.superRefine((policy, ctx) => {
@@ -192,6 +200,7 @@ export const CapacityPolicyPatchSchema = z.strictObject({
   autoPlanEnabled: z.boolean().optional(),
   mode: CapacityModeSchema.optional(),
   declaredRoots: DeclaredRootsSchema.optional(),
+  bbHostId: SafeBbHostIdSchema.nullable().optional(),
 });
 
 export type CapacityPolicyPatch = z.infer<typeof CapacityPolicyPatchSchema>;
@@ -325,6 +334,7 @@ export function applyCapacityPolicyPatch(
   if (patch.autoPlanEnabled !== undefined) next.autoPlanEnabled = patch.autoPlanEnabled;
   if (patch.mode !== undefined) next.mode = patch.mode;
   if (patch.declaredRoots !== undefined) next.declaredRoots = [...patch.declaredRoots];
+  if (patch.bbHostId !== undefined) next.bbHostId = patch.bbHostId;
 
   next.revision = validCurrent.revision + 1;
   return CapacityPolicyV1Schema.parse(next);
