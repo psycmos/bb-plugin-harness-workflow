@@ -4,8 +4,14 @@ import { homedir } from "node:os";
 import { join } from "node:path";
 import type { SendCrewInput, SendCrewResult } from "./executors";
 
-export function defaultHarnessRuntimeConfigPath(): string {
-  return join(homedir(), ".agents", "locais", "fluxo", "harness-runtime-config.json");
+export function defaultHarnessRuntimeConfigPath(
+  env: NodeJS.ProcessEnv = process.env,
+  home: string = homedir(),
+): string {
+  const releasesRoot = env.HARNESS_RELEASES_ROOT ?? join(home, ".bb-main", "harness-releases");
+  const current = join(releasesRoot, "current", "locais", "fluxo", "harness-runtime-config.json");
+  if (existsSync(current)) return current;
+  return join(home, ".agents", "locais", "fluxo", "harness-runtime-config.json");
 }
 
 export interface BbCliRunnerResult {
