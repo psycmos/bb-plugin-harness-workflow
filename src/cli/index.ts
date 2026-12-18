@@ -22,6 +22,7 @@ import {
   applyReleaseTrainPreset,
   createDefaultRepoConfig,
   IntegrationStrategySchema,
+  ReleaseTrainConfigSourceSchema,
   ReleaseTrainModeSchema,
   ReleaseTrainPresetIdSchema,
   type DeliveryExecutor,
@@ -210,6 +211,7 @@ const optionDefinitions = {
   quiescence: { type: "string" },
   "sync-ff-only": { type: "string" },
   "pr-source-enabled": { type: "string" },
+  "config-source": { type: "string" },
   project: { type: "string" },
   manifest: { type: "string" },
   "wave-root": { type: "string" },
@@ -1060,6 +1062,9 @@ export async function runHarnessCli(
           const enabled = z.enum(["true", "false"]).parse(values["pr-source-enabled"]) === "true";
           next = { ...next, prSource: { ...next.prSource, enabled } };
         }
+        if (values["config-source"] !== undefined) {
+          next = { ...next, configSource: ReleaseTrainConfigSourceSchema.parse(values["config-source"]) };
+        }
         const result = await service.release_train_config_upsert({
           projectId: targetProject,
           config: next,
@@ -1081,7 +1086,10 @@ export async function runHarnessCli(
         const result = await service.release_train_status(values.project ? { projectId: values.project } : null);
         return reply(result, [
           `Release trains: ${result.trains.length}`,
-          ...result.trains.map((t) => `  ${t.projectId}: ${t.mode} [${t.state}] ${t.collected}/${t.maxLots}${t.paused ? " (paused)" : ""}`),
+          ...result.trains.map(
+            (t) =>
+              `  ${t.projectId}: ${t.mode} [${t.state}] ${t.collected}/${t.maxLots}${t.paused ? " (paused)" : ""}${t.configSourceInfo?.summary ? ` | ${t.configSourceInfo.summary}` : ""}`,
+          ),
         ].join("\n"));
       }
       case "release-train metrics": {

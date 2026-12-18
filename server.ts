@@ -106,6 +106,7 @@ import {
   IntegrationStrategySchema,
   isUpdateBranchConflictError,
   loadRepoReleaseTrainFile,
+  ReleaseTrainRepoConfigError,
   LotRiskClassSchema,
   planNextBisectionStep,
   PreMergeGuardSchema,
@@ -250,6 +251,17 @@ const trainWaitingOutdatedPrSchema = z.object({
   firstWaitingAtMs: z.number().optional(),
   detail: z.string(),
 });
+const trainConfigSourceInfoSchema = z.object({
+  source: z.enum(["target-ref", "worktree"]),
+  ref: z.string().nullable(),
+  sha: z.string().nullable(),
+  shortSha: z.string().nullable(),
+  fileFound: z.boolean(),
+  localHeadSha: z.string().nullable(),
+  localBehindBy: z.number().nullable(),
+  error: z.string().nullable(),
+  summary: z.string(),
+});
 const trainViewSchema = z.object({
   projectId: z.string(),
   projectName: z.string(),
@@ -267,6 +279,7 @@ const trainViewSchema = z.object({
   statusSummary: z.string().optional(),
   waitingOutdatedPrs: z.array(trainWaitingOutdatedPrSchema).optional(),
   pushActor: trainPushActorSchema.nullable().optional(),
+  configSourceInfo: trainConfigSourceInfoSchema.nullable().optional(),
   lastScanError: z.string().nullable().optional(),
   lastScanAtMs: z.number().nullable().optional(),
 });
@@ -3544,8 +3557,19 @@ export function createHarnessService({
       const ownerCfg = rtStore.projects[projectId] ?? createDefaultRepoConfig();
       let effectiveCfg = ownerCfg;
       try {
-        effectiveCfg = resolveEffectiveRepoConfig(ownerCfg, loadRepoReleaseTrainFile(repo)).config;
-      } catch {
+        effectiveCfg = resolveEffectiveRepoConfig(
+          ownerCfg,
+          loadRepoReleaseTrainFile(repo, {
+            configSource: ownerCfg.configSource,
+            remote: ownerCfg.remote,
+            targetBranch: ownerCfg.targetBranch,
+            gitRunner: rtGitRunner,
+          }),
+        ).config;
+      } catch (err) {
+        if (err instanceof ReleaseTrainRepoConfigError) {
+          return;
+        }
         // Keep owner config if repo file cannot be read
       }
       for (const lot of evictedLots) {
@@ -3615,7 +3639,15 @@ export function createHarnessService({
     const force = typeof optsOrForce === "boolean" ? optsOrForce : Boolean(optsOrForce.force);
     const evaluateAfterScan = typeof optsOrForce === "boolean" ? true : (optsOrForce.evaluateAfterScan ?? true);
     const currentNow = now();
-    const effective = resolveEffectiveRepoConfig(ownerCfg, loadRepoReleaseTrainFile(repo)).config;
+    const effective = resolveEffectiveRepoConfig(
+      ownerCfg,
+      loadRepoReleaseTrainFile(repo, {
+        configSource: ownerCfg.configSource,
+        remote: ownerCfg.remote,
+        targetBranch: ownerCfg.targetBranch,
+        gitRunner: rtGitRunner,
+      }),
+    ).config;
     const statusBefore = await releaseTrainEngine.getStatus(projectId).catch(() => null);
     const existingPendingLots = (statusBefore?.trains[0]?.lots ?? []).map((lot) => ({
       id: lot.id,
@@ -4178,6 +4210,7 @@ export function createHarnessService({
       ...(entry.statusSummary !== undefined ? { statusSummary: entry.statusSummary } : {}),
       ...(entry.waitingOutdatedPrs !== undefined ? { waitingOutdatedPrs: entry.waitingOutdatedPrs } : {}),
       ...(entry.pushActor !== undefined ? { pushActor: entry.pushActor } : {}),
+      ...(entry.configSourceInfo !== undefined ? { configSourceInfo: entry.configSourceInfo } : {}),
       ...(scanState
         ? {
             lastScanError: scanState.lastScanError,
@@ -7423,9 +7456,20 @@ export function createHarnessService({
         if (ownerCfg) {
           let prSourceEnabled = ownerCfg.prSource.enabled;
           try {
-            prSourceEnabled = resolveEffectiveRepoConfig(ownerCfg, loadRepoReleaseTrainFile(target.repo)).config.prSource.enabled;
-          } catch {
-            // Keep owner config if repo file cannot be read
+            prSourceEnabled = resolveEffectiveRepoConfig(
+              ownerCfg,
+              loadRepoReleaseTrainFile(target.repo, {
+                configSource: ownerCfg.configSource,
+                remote: ownerCfg.remote,
+                targetBranch: ownerCfg.targetBranch,
+                gitRunner: rtGitRunner,
+              }),
+            ).config.prSource.enabled;
+          } catch (err) {
+            if (err instanceof ReleaseTrainRepoConfigError) {
+              prSourceEnabled = false;
+            }
+            // Keep owner config for non-config errors
           }
           if (prSourceEnabled) {
             await scanSingleProjectPrSource(target.projectId, target.repo, ownerCfg, {
