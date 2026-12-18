@@ -13,6 +13,8 @@ import {
   CapacityFloorSchema,
   CapacityHysteresisConfigSchema,
   CapacityProfileSchema,
+  DeclaredRootsSchema,
+  SafeBbHostIdSchema,
   applyCapacityPolicyPatch,
   decideCapacity,
   type CapacityPolicyV1,
@@ -100,6 +102,8 @@ export const CapacityUpdatePatchStrictSchema = z.strictObject({
     .max(CAPACITY_LIMIT_BOUNDS.slotsPerReadyAccount.max)
     .optional(),
   hysteresis: CapacityHysteresisConfigSchema.optional(),
+  declaredRoots: DeclaredRootsSchema.optional(),
+  bbHostId: SafeBbHostIdSchema.nullable().optional(),
   pumpEnabled: z.boolean().optional(),
   autoPlanEnabled: z.boolean().optional(),
 });
@@ -664,6 +668,7 @@ export function createCapacityService(deps: CapacityServiceDeps): CapacityServic
         queue,
         decision,
         ...(drain ? { drain } : {}),
+        sensorReasons: { host: "Sem amostra de capacidade disponível." },
       };
     }
 
@@ -728,6 +733,11 @@ export function createCapacityService(deps: CapacityServiceDeps): CapacityServic
             expiresAtMs: isStale || isUnknown ? null : sensorSample.observedAtMs + maxSampleAgeMs,
           };
 
+    const sensorReasons =
+      sensorSample.sensorReasons && Object.keys(sensorSample.sensorReasons).length > 0
+        ? { ...sensorSample.sensorReasons }
+        : undefined;
+
     return {
       version: 1,
       hostId,
@@ -742,6 +752,7 @@ export function createCapacityService(deps: CapacityServiceDeps): CapacityServic
       queue,
       decision,
       ...(drain ? { drain } : {}),
+      ...(sensorReasons ? { sensorReasons } : {}),
     };
   }
 

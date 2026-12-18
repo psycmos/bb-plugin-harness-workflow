@@ -1176,11 +1176,15 @@ export async function runHarnessCli(
       case "capacity status": {
         if (!service.capacity_status) return fail("Capacity service is not enabled on this host.", "capacity_unavailable");
         const result = await service.capacity_status(values.host ? { hostId: values.host } : null);
+        const reasonLines = result.sensorReasons
+          ? Object.entries(result.sensorReasons).map(([sensor, reason]) => `Sensor ${sensor}: ${reason}`)
+          : [];
         return reply(result, [
           `Capacity ${result.hostId} (rev ${result.revision}, profile=${result.policy.profile}, mode=${result.policy.mode})`,
           `Limits: maxRuns=${result.limits.maxRuns}, maxWorkers=${result.limits.maxWorkers}`,
           `Queue: ready=${result.queue.ready}, running=${result.queue.running}, held=${result.queue.held}`,
           `Decision: ${result.decision?.reason ?? "none"}`,
+          ...reasonLines,
         ].join("\n"));
       }
       case "capacity update": {
