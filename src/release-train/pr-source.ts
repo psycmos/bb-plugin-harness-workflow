@@ -33,6 +33,9 @@ export interface OpenPullRequest {
   authorAssociation: string;
   authorLogin?: string | null;
   labels: readonly string[];
+  createdAt?: string | null;
+  isCrossRepository?: boolean;
+  headRepositoryNameWithOwner?: string | null;
   statusRollupHeadOid?: string | null;
   statusRollupState?: string | null;
   statusChecks?: readonly PrStatusCheck[];
@@ -99,6 +102,57 @@ export type FetchOpenPrsResult =
       readonly hasNextPage?: boolean;
     };
 
+export type PrBranchUpdateResult =
+  | { ok: true; newHeadSha?: string | null }
+  | { ok: false; conflict: boolean; error: string };
+
+export type PrUpdateStatus = "updating" | "waiting-ci" | "conflict" | "attempts-exhausted" | "error";
+
+export interface PrUpdateState {
+  prNumber: number;
+  attempts: number;
+  lastAttemptAtMs: number;
+  lastTargetSha: string;
+  baseHeadSha: string;
+  newHeadSha: string | null;
+  status: PrUpdateStatus;
+  detail: string;
+  firstWaitingAtMs: number;
+}
+
+export interface PrUpdateAlert {
+  kind: "conflict" | "attempts-exhausted" | "update-error";
+  prNumber: number;
+  headSha: string;
+  dedupeKey: string;
+  title: string;
+  summary: string;
+  commentDetail: string;
+  commentOnPr: boolean;
+  notifyIntegrator: boolean;
+}
+
+/**
+ * Builds the argv for updating a PR branch by merging the base branch (no --force, no --rebase).
+ */
+export function buildUpdatePrBranchArgs(prNumber: number): string[] {
+  return ["pr", "update-branch", String(prNumber)];
+}
+
+export function isUpdateBranchConflictError(stderrOrMsg: string): boolean {
+  return /merge conflict|\bconflicts?\b|not mergeable|cannot be cleanly created/i.test(stderrOrMsg);
+}
+
+function sanitizeShortUpdateError(raw: string, maxLen = 200): string {
+  const cleaned = raw
+    .replace(/[\x00-\x1f\x7f]+/g, " ")
+    .replace(/https?:\/\/[^/\s@]+@/gi, "https://***@")
+    .replace(/\b(?:gh[pousr]_|github_pat_|sk-)[A-Za-z0-9_-]{8,}/g, "***")
+    .trim();
+  if (!cleaned) return "erro ao actualizar ramo";
+  return cleaned.length > maxLen ? `${cleaned.slice(0, maxLen - 1)}…` : cleaned;
+}
+
 export interface CollectPrLotsDeps {
   fetchOpenPrs: (params: {
     repo: string;
@@ -112,6 +166,13 @@ export interface CollectPrLotsDeps {
     headSha: string;
     signal?: AbortSignal;
   }) => Promise<readonly PrChangedFile[]> | readonly PrChangedFile[];
+  updatePrBranch?: (params: {
+    repo: string;
+    prNumber: number;
+    headSha: string;
+    targetBranch: string;
+    signal?: AbortSignal;
+  }) => Promise<PrBranchUpdateResult> | PrBranchUpdateResult;
   gitRunner: GitRunner;
   nowMs?: () => number;
   randomId?: () => string;
@@ -124,6 +185,7 @@ export interface CollectPrLotsParams {
   repo: string;
   config: ReleaseTrainRepoConfig;
   existingPendingLots?: readonly ExistingPendingPrLot[];
+  existingUpdateStates?: readonly PrUpdateState[];
   deps: CollectPrLotsDeps;
 }
 
@@ -131,6 +193,8 @@ export interface WaitingOutdatedPr {
   prNumber: number;
   lotId: string;
   headSha: string;
+  phase?: "outdated" | "waiting-ci" | "conflict" | "attempts-exhausted";
+  firstWaitingAtMs?: number;
   detail: string;
 }
 
@@ -138,6 +202,8 @@ export interface CollectPrLotsResult {
   lots: CollectedPrLotInput[];
   evictions: PrEvictionAction[];
   waitingOutdated: WaitingOutdatedPr[];
+  prUpdateStates: PrUpdateState[];
+  updateAlerts: PrUpdateAlert[];
   supersedesLotIds: string[];
   stalePendingLotIds: string[];
   scannedPrCount: number;
@@ -182,6 +248,10 @@ export function buildOpenPrsGraphQlQuery(): string {
         baseRefOid
         baseRefName
         headRefName
+        isCrossRepository
+        headRepository {
+          nameWithOwner
+        }
         authorAssociation
         author {
           login
@@ -286,6 +356,31 @@ const PENDING_CHECK_STATES = new Set([
   "REQUESTED",
 ]);
 
+const TERMINAL_FAILURE_STATES = new Set([
+  "FAILURE",
+  "ERROR",
+  "TIMED_OUT",
+  "CANCELLED",
+  "ACTION_REQUIRED",
+  "STARTUP_FAILURE",
+]);
+
+function hasExplicitTerminalFailureOnHead(pr: OpenPullRequest, requiredStatus: string): boolean {
+  if (!HEX40_RE.test(pr.headRefOid)) return false;
+  if (!pr.statusRollupHeadOid || !HEX40_RE.test(pr.statusRollupHeadOid)) return false;
+  if (pr.statusRollupHeadOid.toLowerCase() !== pr.headRefOid.toLowerCase()) return false;
+  const checks = pr.statusChecks ?? [];
+  for (const check of checks) {
+    if (check.name !== requiredStatus) continue;
+    const state = check.state.trim().toUpperCase();
+    const conclusion = typeof check.conclusion === "string" ? check.conclusion.trim().toUpperCase() : "";
+    if (TERMINAL_FAILURE_STATES.has(state) || TERMINAL_FAILURE_STATES.has(conclusion)) {
+      return true;
+    }
+  }
+  return false;
+}
+
 export type RequiredStatusClassification = "green" | "pending" | "failed";
 
 export function classifyRequiredStatusOnHead(
@@ -386,6 +481,8 @@ export async function collectPrLots(params: CollectPrLotsParams): Promise<Collec
       lots: [],
       evictions: [],
       waitingOutdated: [],
+      prUpdateStates: [],
+      updateAlerts: [],
       supersedesLotIds: [],
       stalePendingLotIds: [...pendingByPrNumber.values()].map((pending) => pending.id),
       scannedPrCount: 0,
@@ -412,6 +509,13 @@ export async function collectPrLots(params: CollectPrLotsParams): Promise<Collec
   const lots: CollectedPrLotInput[] = [];
   const evictions: PrEvictionAction[] = [];
   const waitingOutdated: WaitingOutdatedPr[] = [];
+  const updateAlerts: PrUpdateAlert[] = [];
+  const prevUpdateByPr = new Map<number, PrUpdateState>();
+  for (const existing of params.existingUpdateStates ?? []) {
+    prevUpdateByPr.set(existing.prNumber, existing);
+  }
+  const nextUpdateByPr = new Map<number, PrUpdateState>();
+  const outdatedCandidates: Array<{ pr: OpenPullRequest; headSha: string; targetSha: string }> = [];
   const supersedesLotIds: string[] = [];
   const stalePendingLotIds = new Set<string>();
   const seenPendingPrNumbers = new Set<number>();
@@ -457,6 +561,40 @@ export async function collectPrLots(params: CollectPrLotsParams): Promise<Collec
     if (pending) {
       stalePendingLotIds.add(pending.id);
     }
+  };
+
+  const recordPrWaitState = (entry: {
+    prNumber: number;
+    headSha: string;
+    targetSha: string;
+    baseHeadSha: string;
+    newHeadSha: string | null;
+    attempts: number;
+    lastAttemptAtMs: number;
+    firstWaitingAtMs: number;
+    status: PrUpdateStatus;
+    phase: NonNullable<WaitingOutdatedPr["phase"]>;
+    detail: string;
+  }) => {
+    nextUpdateByPr.set(entry.prNumber, {
+      prNumber: entry.prNumber,
+      attempts: entry.attempts,
+      lastAttemptAtMs: entry.lastAttemptAtMs,
+      lastTargetSha: entry.targetSha,
+      baseHeadSha: entry.baseHeadSha,
+      newHeadSha: entry.newHeadSha,
+      status: entry.status,
+      detail: entry.detail,
+      firstWaitingAtMs: entry.firstWaitingAtMs,
+    });
+    waitingOutdated.push({
+      prNumber: entry.prNumber,
+      lotId: `pr-${entry.prNumber}`,
+      headSha: entry.headSha,
+      phase: entry.phase,
+      firstWaitingAtMs: entry.firstWaitingAtMs,
+      detail: entry.detail,
+    });
   };
 
   for (const pr of openPrs) {
@@ -517,14 +655,70 @@ export async function collectPrLots(params: CollectPrLotsParams): Promise<Collec
     // 3. Merge conflict
     if (pr.mergeable.toUpperCase() === "CONFLICTING") {
       markStaleIfPending(pr.number);
+      if (prSource.onOutdated === "update") {
+        const prev = prevUpdateByPr.get(pr.number);
+        const firstWaitingAtMs = prev?.firstWaitingAtMs ?? nowMs;
+        const detail = `PR #${pr.number} em conflito com a ${config.targetBranch} — precisa de mão`;
+        recordPrWaitState({
+          prNumber: pr.number,
+          headSha: pr.headRefOid,
+          targetSha: pr.baseRefOid,
+          baseHeadSha: pr.headRefOid,
+          newHeadSha: null,
+          attempts: prev?.attempts ?? 0,
+          lastAttemptAtMs: nowMs,
+          firstWaitingAtMs,
+          status: "conflict",
+          phase: "conflict",
+          detail,
+        });
+        updateAlerts.push({
+          kind: "conflict",
+          prNumber: pr.number,
+          headSha: pr.headRefOid,
+          dedupeKey: `release-train-pr-conflict:${projectId}:pr-${pr.number}:${pr.headRefOid}`,
+          title: `PR #${pr.number} em conflito com a ${config.targetBranch}`,
+          summary: detail,
+          commentDetail: detail,
+          commentOnPr: true,
+          notifyIntegrator: true,
+        });
+        continue;
+      }
       evictions.push(makeEviction(pr, "merge-conflict", `PR #${pr.number} has merge conflicts`, prSource));
       continue;
     }
 
     // 4. Exact-head required status check
     const requiredStatusState = classifyRequiredStatusOnHead(pr, prSource.requiredStatus);
-    if (requiredStatusState === "pending") {
+    const prevUpdate = prevUpdateByPr.get(pr.number);
+    const isRecentlyUpdatedWaitingCi =
+      prSource.onOutdated === "update" &&
+      prevUpdate !== undefined &&
+      (prevUpdate.status === "waiting-ci" || prevUpdate.status === "updating");
+    if (
+      requiredStatusState === "pending" ||
+      (requiredStatusState !== "green" &&
+        isRecentlyUpdatedWaitingCi &&
+        !hasExplicitTerminalFailureOnHead(pr, prSource.requiredStatus))
+    ) {
       markStaleIfPending(pr.number);
+      if (isRecentlyUpdatedWaitingCi && prevUpdate) {
+        const detail = `à espera do ${prSource.requiredStatus} no PR #${pr.number} depois de actualizar o ramo`;
+        recordPrWaitState({
+          prNumber: pr.number,
+          headSha: pr.headRefOid,
+          targetSha: prevUpdate.lastTargetSha,
+          baseHeadSha: prevUpdate.baseHeadSha,
+          newHeadSha: pr.headRefOid,
+          attempts: prevUpdate.attempts,
+          lastAttemptAtMs: prevUpdate.lastAttemptAtMs,
+          firstWaitingAtMs: prevUpdate.firstWaitingAtMs,
+          status: "waiting-ci",
+          phase: "waiting-ci",
+          detail,
+        });
+      }
       continue;
     }
     if (requiredStatusState !== "green") {
@@ -693,12 +887,19 @@ export async function collectPrLots(params: CollectPrLotsParams): Promise<Collec
       if (ancestorRes.status !== 0) {
         markStaleIfPending(pr.number);
         if (prSource.onOutdated === "wait") {
+          const prev = prevUpdateByPr.get(pr.number);
           waitingOutdated.push({
             prNumber: pr.number,
             lotId: `pr-${pr.number}`,
             headSha,
+            phase: "outdated",
+            firstWaitingAtMs: prev?.firstWaitingAtMs ?? nowMs,
             detail: `PR #${pr.number} à espera de actualização com ${config.targetBranch} (${targetSha.slice(0, 12)})`,
           });
+          continue;
+        }
+        if (prSource.onOutdated === "update") {
+          outdatedCandidates.push({ pr, headSha, targetSha });
           continue;
         }
         evictions.push(
@@ -773,6 +974,254 @@ export async function collectPrLots(params: CollectPrLotsParams): Promise<Collec
     });
   }
 
+  // HAR-632: onOutdated === "update" — actualiza apenas os PRs atrasados mais antigos,
+  // respeitando maxConcurrentUpdates (omissão 1) e maxUpdateAttemptsPerPr (omissão 3),
+  // sem desperdiçar CI quando já há um lote actualizado pronto a fundir.
+  if (prSource.onOutdated === "update" && outdatedCandidates.length > 0) {
+    outdatedCandidates.sort((a, b) => {
+      const ca = a.pr.createdAt ?? "";
+      const cb = b.pr.createdAt ?? "";
+      if (ca && cb && ca !== cb) return ca.localeCompare(cb);
+      return a.pr.number - b.pr.number;
+    });
+
+    const maxConcurrent = prSource.maxConcurrentUpdates ?? 1;
+    const maxAttempts = prSource.maxUpdateAttemptsPerPr ?? 3;
+    const cooldownMs = (prSource.updateCooldownSec ?? 120) * 1000;
+    let activeUpdates = 0;
+    for (const st of nextUpdateByPr.values()) {
+      if (st.status === "waiting-ci" || st.status === "updating") {
+        activeUpdates += 1;
+      }
+    }
+
+    for (const { pr, headSha, targetSha } of outdatedCandidates) {
+      const prev = prevUpdateByPr.get(pr.number);
+      const firstWaitingAtMs = prev?.firstWaitingAtMs ?? nowMs;
+
+      // C2: forks nunca são actualizados automaticamente
+      if (pr.isCrossRepository === true) {
+        const detail = `PR #${pr.number} de fork — actualização automática desactivada; precisa de actualização manual`;
+        waitingOutdated.push({
+          prNumber: pr.number,
+          lotId: `pr-${pr.number}`,
+          headSha,
+          phase: "outdated",
+          firstWaitingAtMs,
+          detail,
+        });
+        continue;
+      }
+
+      if (prev?.status === "conflict" && prev.baseHeadSha === headSha) {
+        const detail = `PR #${pr.number} em conflito com a ${config.targetBranch} — precisa de mão`;
+        recordPrWaitState({
+          prNumber: pr.number,
+          headSha,
+          targetSha,
+          baseHeadSha: headSha,
+          newHeadSha: null,
+          attempts: prev.attempts,
+          lastAttemptAtMs: prev.lastAttemptAtMs,
+          firstWaitingAtMs,
+          status: "conflict",
+          phase: "conflict",
+          detail,
+        });
+        continue;
+      }
+
+      // C2: cooldown em waiting-ci enquanto a ponta/target não mudou → não reactualiza nem gasta tentativas
+      if (
+        prev &&
+        (prev.status === "waiting-ci" || prev.status === "updating") &&
+        (prev.baseHeadSha === headSha || prev.lastTargetSha === targetSha) &&
+        nowMs - prev.lastAttemptAtMs < cooldownMs
+      ) {
+        activeUpdates += 1;
+        const detail = `à espera do ${prSource.requiredStatus} no PR #${pr.number} depois de actualizar o ramo`;
+        recordPrWaitState({
+          prNumber: pr.number,
+          headSha,
+          targetSha,
+          baseHeadSha: prev.baseHeadSha,
+          newHeadSha: prev.newHeadSha,
+          attempts: prev.attempts,
+          lastAttemptAtMs: prev.lastAttemptAtMs,
+          firstWaitingAtMs,
+          status: "waiting-ci",
+          phase: "waiting-ci",
+          detail,
+        });
+        continue;
+      }
+
+      if ((prev?.attempts ?? 0) >= maxAttempts) {
+        const attempts = prev?.attempts ?? maxAttempts;
+        const detail = `PR #${pr.number} atingiu o limite de tentativas de actualização (${attempts}/${maxAttempts}) — precisa de mão`;
+        recordPrWaitState({
+          prNumber: pr.number,
+          headSha,
+          targetSha,
+          baseHeadSha: headSha,
+          newHeadSha: null,
+          attempts,
+          lastAttemptAtMs: prev?.lastAttemptAtMs ?? nowMs,
+          firstWaitingAtMs,
+          status: "attempts-exhausted",
+          phase: "attempts-exhausted",
+          detail,
+        });
+        updateAlerts.push({
+          kind: "attempts-exhausted",
+          prNumber: pr.number,
+          headSha,
+          dedupeKey: `release-train-pr-attempts:${projectId}:pr-${pr.number}:${headSha}`,
+          title: `PR #${pr.number} atingiu o limite de tentativas de actualização`,
+          summary: detail,
+          commentDetail: detail,
+          commentOnPr: true,
+          notifyIntegrator: true,
+        });
+        continue;
+      }
+
+      if (lots.length > 0) {
+        const detail = `PR #${pr.number} atrasado — aguarda fusão do PR em curso`;
+        if (prev) nextUpdateByPr.set(pr.number, prev);
+        waitingOutdated.push({
+          prNumber: pr.number,
+          lotId: `pr-${pr.number}`,
+          headSha,
+          phase: "outdated",
+          firstWaitingAtMs,
+          detail,
+        });
+        continue;
+      }
+
+      if (activeUpdates < maxConcurrent && deps.updatePrBranch) {
+        let updateRes: PrBranchUpdateResult;
+        try {
+          updateRes = await deps.updatePrBranch({
+            repo,
+            prNumber: pr.number,
+            headSha,
+            targetBranch: config.targetBranch,
+            signal: deps.signal,
+          });
+        } catch (err) {
+          const msg = err instanceof Error ? err.message : String(err);
+          updateRes = {
+            ok: false,
+            conflict: isUpdateBranchConflictError(msg),
+            error: msg,
+          };
+        }
+        const attempts = (prev?.attempts ?? 0) + 1;
+        if (updateRes.ok) {
+          activeUpdates += 1;
+          const detail = `à espera do ${prSource.requiredStatus} no PR #${pr.number} depois de actualizar o ramo`;
+          recordPrWaitState({
+            prNumber: pr.number,
+            headSha: updateRes.newHeadSha ?? headSha,
+            targetSha,
+            baseHeadSha: headSha,
+            newHeadSha: updateRes.newHeadSha ?? null,
+            attempts,
+            lastAttemptAtMs: nowMs,
+            firstWaitingAtMs,
+            status: "waiting-ci",
+            phase: "waiting-ci",
+            detail,
+          });
+        } else if (updateRes.conflict) {
+          const detail = `PR #${pr.number} em conflito com a ${config.targetBranch} — precisa de mão`;
+          const safeErr = sanitizeShortUpdateError(updateRes.error);
+          recordPrWaitState({
+            prNumber: pr.number,
+            headSha,
+            targetSha,
+            baseHeadSha: headSha,
+            newHeadSha: null,
+            attempts,
+            lastAttemptAtMs: nowMs,
+            firstWaitingAtMs,
+            status: "conflict",
+            phase: "conflict",
+            detail,
+          });
+          updateAlerts.push({
+            kind: "conflict",
+            prNumber: pr.number,
+            headSha,
+            dedupeKey: `release-train-pr-conflict:${projectId}:pr-${pr.number}:${headSha}`,
+            title: `PR #${pr.number} em conflito com a ${config.targetBranch}`,
+            summary: `${detail} (${safeErr})`,
+            commentDetail: detail,
+            commentOnPr: true,
+            notifyIntegrator: true,
+          });
+        } else if (attempts >= maxAttempts) {
+          const detail = `PR #${pr.number} atingiu o limite de tentativas de actualização (${attempts}/${maxAttempts}) — precisa de mão`;
+          const safeErr = sanitizeShortUpdateError(updateRes.error);
+          recordPrWaitState({
+            prNumber: pr.number,
+            headSha,
+            targetSha,
+            baseHeadSha: headSha,
+            newHeadSha: null,
+            attempts,
+            lastAttemptAtMs: nowMs,
+            firstWaitingAtMs,
+            status: "attempts-exhausted",
+            phase: "attempts-exhausted",
+            detail,
+          });
+          updateAlerts.push({
+            kind: "attempts-exhausted",
+            prNumber: pr.number,
+            headSha,
+            dedupeKey: `release-train-pr-attempts:${projectId}:pr-${pr.number}:${headSha}`,
+            title: `PR #${pr.number} atingiu o limite de tentativas de actualização`,
+            summary: `${detail} (${safeErr})`,
+            commentDetail: detail,
+            commentOnPr: true,
+            notifyIntegrator: true,
+          });
+        } else {
+          const safeErr = sanitizeShortUpdateError(updateRes.error);
+          const detail = `PR #${pr.number} à espera de nova tentativa de actualização (${attempts}/${maxAttempts}): ${safeErr}`;
+          recordPrWaitState({
+            prNumber: pr.number,
+            headSha,
+            targetSha,
+            baseHeadSha: headSha,
+            newHeadSha: null,
+            attempts,
+            lastAttemptAtMs: nowMs,
+            firstWaitingAtMs,
+            status: "error",
+            phase: "outdated",
+            detail,
+          });
+        }
+        continue;
+      }
+
+      const detail = `PR #${pr.number} atrasado — aguarda vez de actualização`;
+      if (prev) nextUpdateByPr.set(pr.number, prev);
+      waitingOutdated.push({
+        prNumber: pr.number,
+        lotId: `pr-${pr.number}`,
+        headSha,
+        phase: "outdated",
+        firstWaitingAtMs,
+        detail,
+      });
+    }
+  }
+
   // Any pending PR lot that disappeared from the open+labeled set is stale,
   // but only when the scan covered all pages (scanComplete === true).
   if (scanComplete) {
@@ -787,6 +1236,8 @@ export async function collectPrLots(params: CollectPrLotsParams): Promise<Collec
     lots,
     evictions,
     waitingOutdated,
+    prUpdateStates: [...nextUpdateByPr.values()],
+    updateAlerts,
     supersedesLotIds,
     stalePendingLotIds: [...stalePendingLotIds],
     scannedPrCount: openPrs.length,

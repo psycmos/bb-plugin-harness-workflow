@@ -92,6 +92,7 @@ import {
 import {
   BlackoutWindowSchema,
   buildOpenPrsGraphQlQuery,
+  buildUpdatePrBranchArgs,
   collectPrLots,
   CommandSpecSchema,
   composeTrainInObjectStore,
@@ -103,6 +104,7 @@ import {
   diagnosePushActor,
   DeliveryExecutorSchema,
   IntegrationStrategySchema,
+  isUpdateBranchConflictError,
   loadRepoReleaseTrainFile,
   LotRiskClassSchema,
   planNextBisectionStep,
@@ -113,6 +115,7 @@ import {
   resolveEffectiveRepoConfig,
   type BisectLot,
   type DeliveryExecutor,
+  type PrBranchUpdateResult,
   type ExecutorDeps,
   type FetchOpenPrsResult,
   type OpenPullRequest,
@@ -243,6 +246,8 @@ const trainWaitingOutdatedPrSchema = z.object({
   prNumber: z.number(),
   lotId: z.string(),
   headSha: z.string(),
+  phase: z.enum(["outdated", "waiting-ci", "conflict", "attempts-exhausted"]).optional(),
+  firstWaitingAtMs: z.number().optional(),
   detail: z.string(),
 });
 const trainViewSchema = z.object({
@@ -257,7 +262,9 @@ const trainViewSchema = z.object({
   localTruthMinutes: z.number().nullable(),
   lots: z.array(trainLotSchema),
   lastRejection: trainLastRejectionSchema.nullable().optional(),
+  lastNoticeError: z.string().nullable().optional(),
   guardWarning: z.string().nullable().optional(),
+  statusSummary: z.string().optional(),
   waitingOutdatedPrs: z.array(trainWaitingOutdatedPrSchema).optional(),
   pushActor: trainPushActorSchema.nullable().optional(),
   lastScanError: z.string().nullable().optional(),
@@ -2869,6 +2876,13 @@ export interface PrSourceRuntimeDeps {
     headSha: string;
     signal?: AbortSignal;
   }) => Promise<readonly PrChangedFile[]> | readonly PrChangedFile[];
+  updatePrBranch?: (params: {
+    repo: string;
+    prNumber: number;
+    headSha: string;
+    targetBranch: string;
+    signal?: AbortSignal;
+  }) => Promise<PrBranchUpdateResult> | PrBranchUpdateResult;
   removePrLabel?: (params: {
     repo: string;
     prNumber: number;
@@ -3008,6 +3022,11 @@ async function defaultFetchOpenPrsGraphQl(params: {
         baseRefOid: String(node.baseRefOid ?? ""),
         baseRefName: String(node.baseRefName ?? ""),
         headRefName: String(node.headRefName ?? ""),
+        isCrossRepository: Boolean(node.isCrossRepository),
+        headRepositoryNameWithOwner:
+          typeof (node.headRepository as { nameWithOwner?: unknown } | null)?.nameWithOwner === "string"
+            ? String((node.headRepository as { nameWithOwner?: string }).nameWithOwner)
+            : null,
         authorAssociation: String(node.authorAssociation ?? "NONE"),
         authorLogin: (node.author as { login?: string } | null)?.login ?? null,
         labels: labelNodes.map((l) => String(l.name ?? "")).filter(Boolean),
@@ -3483,7 +3502,9 @@ export function createHarnessService({
       await removeLabelFn({ repo: params.repo, prNumber: params.prNumber, label: params.label, signal: params.signal });
     }
     if (params.comment) {
-      const body = `Release train evicted PR #${params.prNumber} at \`${params.headSha.slice(0, 12)}\` (${params.reason}): ${params.detail}`;
+      const body = params.removeLabel
+        ? `Release train evicted PR #${params.prNumber} at \`${params.headSha.slice(0, 12)}\` (${params.reason}): ${params.detail}`
+        : `Release train aviso para PR #${params.prNumber} em \`${params.headSha.slice(0, 12)}\` (${params.reason}): ${params.detail}`;
       await commentOnPrFn({ repo: params.repo, prNumber: params.prNumber, body, signal: params.signal });
     }
 
@@ -3558,6 +3579,18 @@ export function createHarnessService({
           source: "wave",
         });
       },
+      async dismiss(dedupeKey) {
+        const items = await store.getAttentionItems();
+        for (const item of items) {
+          if (item.dedupeKey === dedupeKey && item.status === "open") {
+            await handlers.attention_resolve({
+              id: item.id,
+              status: "dismissed",
+              resolutionNote: "Causa resolvida automaticamente pela porta de fusão",
+            });
+          }
+        }
+      },
     },
   });
 
@@ -3589,7 +3622,8 @@ export function createHarnessService({
       headSha: lot.headSha,
       taskKey: lot.taskKey,
     }));
-    const activeQueueCount = existingPendingLots.length;
+    const existingWaitingCount = statusBefore?.trains[0]?.waitingOutdatedPrs?.length ?? 0;
+    const activeQueueCount = existingPendingLots.length + existingWaitingCount;
 
     if (!effective.prSource.enabled || effective.mode === "off" || effective.paused) {
       return {
@@ -3706,15 +3740,31 @@ export function createHarnessService({
         }));
       });
 
+      const updatePrBranch = prSourceDeps?.updatePrBranch ?? (async ({ repo: r, prNumber, signal }) => {
+        try {
+          await runGhCommand(buildUpdatePrBranchArgs(prNumber), r, prScanTimeoutMs, signal);
+          return { ok: true as const };
+        } catch (err) {
+          const msg = err instanceof Error ? err.message : String(err);
+          return {
+            ok: false as const,
+            conflict: isUpdateBranchConflictError(msg),
+            error: msg,
+          };
+        }
+      });
+
       const collected = await collectPrLots({
         projectId,
         projectName: releaseTrainRepos.get(projectId)?.projectName ?? projectId,
         repo,
         config: effective,
         existingPendingLots,
+        existingUpdateStates: statusBefore?.trains[0]?.prUpdateStates ?? [],
         deps: {
           fetchOpenPrs,
           getPrChangedFiles,
+          updatePrBranch,
           gitRunner: rtGitRunner,
           nowMs: now,
           signal: scanController.signal,
@@ -3735,9 +3785,65 @@ export function createHarnessService({
 
       if (
         collected.waitingOutdated.length > 0 ||
-        (statusBefore?.trains[0]?.waitingOutdatedPrs?.length ?? 0) > 0
+        collected.prUpdateStates.length > 0 ||
+        (statusBefore?.trains[0]?.waitingOutdatedPrs?.length ?? 0) > 0 ||
+        (statusBefore?.trains[0]?.prUpdateStates?.length ?? 0) > 0
       ) {
-        await releaseTrainEngine.setWaitingOutdatedPrs(projectId, collected.waitingOutdated, repo);
+        await releaseTrainEngine.setWaitingOutdatedPrs(
+          projectId,
+          collected.waitingOutdated,
+          repo,
+          collected.prUpdateStates,
+        );
+      }
+
+      for (const alert of collected.updateAlerts) {
+        try {
+          await handlers.attention_add({
+            kind: alert.kind === "conflict" ? "blocker" : "finding",
+            severity: alert.kind === "conflict" ? "high" : "medium",
+            title: alert.title,
+            detail: alert.summary,
+            options: [],
+            dedupeKey: alert.dedupeKey,
+            source: "wave",
+          });
+        } catch {
+          // Best-effort attention alert
+        }
+        if (alert.commentOnPr) {
+          await applyPrFeedbackOnce({
+            projectId,
+            repo,
+            prNumber: alert.prNumber,
+            headSha: alert.headSha,
+            reason: alert.kind,
+            detail: alert.commentDetail,
+            label: effective.prSource.label,
+            removeLabel: false,
+            comment: true,
+            signal: scanController.signal,
+          }).catch(() => undefined);
+        }
+        if (alert.notifyIntegrator && effective.postMergeIntegratorNotice && releaseTrainEngineDeps.sendCrew) {
+          const crewDedupeKey = `crew-notice:${alert.dedupeKey}`;
+          try {
+            const ledger = await readPrFeedbackLedger();
+            if (!ledger.has(crewDedupeKey)) {
+              await releaseTrainEngineDeps.sendCrew({
+                crew: effective.postMergeIntegratorNotice.crew,
+                memberAddress: effective.postMergeIntegratorNotice.memberAddress,
+                projectId: effective.postMergeIntegratorNotice.projectId ?? projectId,
+                manifestPath: alert.dedupeKey,
+                trainId: `pr-${alert.prNumber}`,
+              });
+              ledger.add(crewDedupeKey);
+              await writePrFeedbackLedger(ledger);
+            }
+          } catch {
+            // Best-effort integrator notice (retries on next scan if sendCrew failed)
+          }
+        }
       }
 
       for (const eviction of collected.evictions) {
@@ -3757,7 +3863,10 @@ export function createHarnessService({
 
       const statusBeforeEval = await releaseTrainEngine.getStatus(projectId).catch(() => null);
       let nextPendingCount = statusBeforeEval?.trains[0]?.collected ?? activeQueueCount;
-      if (evaluateAfterScan && (ingestedCount > 0 || staleEvictedCount > 0 || nextPendingCount > 0)) {
+      if (
+        evaluateAfterScan &&
+        (ingestedCount > 0 || staleEvictedCount > 0 || nextPendingCount > 0 || collected.waitingOutdated.length > 0)
+      ) {
         try {
           await releaseTrainEngine.evaluateRepo({ projectId, repo, activeRepoRuns: 0 });
         } catch {
@@ -4064,7 +4173,9 @@ export function createHarnessService({
       localTruthMinutes: entry.localTruthMinutes,
       lots: entry.lots,
       ...(entry.lastRejection !== undefined ? { lastRejection: entry.lastRejection } : {}),
+      ...(entry.lastNoticeError !== undefined ? { lastNoticeError: entry.lastNoticeError } : {}),
       ...(entry.guardWarning !== undefined ? { guardWarning: entry.guardWarning } : {}),
+      ...(entry.statusSummary !== undefined ? { statusSummary: entry.statusSummary } : {}),
       ...(entry.waitingOutdatedPrs !== undefined ? { waitingOutdatedPrs: entry.waitingOutdatedPrs } : {}),
       ...(entry.pushActor !== undefined ? { pushActor: entry.pushActor } : {}),
       ...(scanState

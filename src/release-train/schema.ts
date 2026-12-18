@@ -424,7 +424,7 @@ export const BlackoutWindowSchema = z.strictObject({
 });
 
 export const PrAuthorAssociationSchema = z.enum(["OWNER", "MEMBER", "COLLABORATOR"]);
-export const PrOnOutdatedPolicySchema = z.enum(["evict", "wait"]);
+export const PrOnOutdatedPolicySchema = z.enum(["evict", "wait", "update"]);
 
 const SafePrLabelSchema = nonBlank.max(64).refine((value) => !CONTROL_CHAR_RE.test(value), {
   message: "PR label must not contain control characters",
@@ -502,6 +502,10 @@ export const ReleaseTrainPrSourceRepoFileSchema = z.strictObject({
   requireUpToDateBranch: z.boolean().optional(),
   skipVerifyIfUpToDate: z.boolean().optional(),
   onOutdated: PrOnOutdatedPolicySchema.optional(),
+  maxConcurrentUpdates: z.int().min(1).max(6).optional(),
+  maxUpdateAttemptsPerPr: z.int().min(1).max(20).optional(),
+  updateCooldownSec: z.int().min(10).max(3600).optional(),
+  waitAlertAfterMinutes: z.int().min(1).max(1440).optional(),
   removeLabelOnEviction: z.boolean().optional(),
   commentOnEviction: z.boolean().optional(),
   allowedAuthorAssociations: z.array(PrAuthorAssociationSchema).min(1).optional(),
@@ -517,6 +521,10 @@ export const ReleaseTrainPrSourceSchema = z.strictObject({
   requireUpToDateBranch: z.boolean().default(DEFAULT_PR_SOURCE_CONFIG.requireUpToDateBranch),
   skipVerifyIfUpToDate: z.boolean().default(DEFAULT_PR_SOURCE_CONFIG.skipVerifyIfUpToDate),
   onOutdated: PrOnOutdatedPolicySchema.optional(),
+  maxConcurrentUpdates: z.int().min(1).max(6).optional(),
+  maxUpdateAttemptsPerPr: z.int().min(1).max(20).optional(),
+  updateCooldownSec: z.int().min(10).max(3600).optional(),
+  waitAlertAfterMinutes: z.int().min(1).max(1440).optional(),
   removeLabelOnEviction: z.boolean().default(DEFAULT_PR_SOURCE_CONFIG.removeLabelOnEviction),
   commentOnEviction: z.boolean().default(DEFAULT_PR_SOURCE_CONFIG.commentOnEviction),
   allowedAuthorAssociations: z
@@ -1014,6 +1022,46 @@ export function resolveEffectiveRepoConfig(
     }
     if (repo.prSource.postMergeNoticeDir !== undefined) {
       effectivePrSource.postMergeNoticeDir = repo.prSource.postMergeNoticeDir;
+    }
+    if (repo.prSource.maxConcurrentUpdates !== undefined) {
+      const ownerMax = owner.prSource.maxConcurrentUpdates;
+      if (ownerMax !== undefined && repo.prSource.maxConcurrentUpdates > ownerMax) {
+        refusedOverrides.push(
+          `prSource.maxConcurrentUpdates: repo attempted ${repo.prSource.maxConcurrentUpdates} above owner ceiling ${ownerMax}`,
+        );
+      } else {
+        effectivePrSource.maxConcurrentUpdates = repo.prSource.maxConcurrentUpdates;
+      }
+    }
+    if (repo.prSource.maxUpdateAttemptsPerPr !== undefined) {
+      const ownerMax = owner.prSource.maxUpdateAttemptsPerPr;
+      if (ownerMax !== undefined && repo.prSource.maxUpdateAttemptsPerPr > ownerMax) {
+        refusedOverrides.push(
+          `prSource.maxUpdateAttemptsPerPr: repo attempted ${repo.prSource.maxUpdateAttemptsPerPr} above owner ceiling ${ownerMax}`,
+        );
+      } else {
+        effectivePrSource.maxUpdateAttemptsPerPr = repo.prSource.maxUpdateAttemptsPerPr;
+      }
+    }
+    if (repo.prSource.waitAlertAfterMinutes !== undefined) {
+      const ownerMin = owner.prSource.waitAlertAfterMinutes;
+      if (ownerMin !== undefined && repo.prSource.waitAlertAfterMinutes > ownerMin) {
+        refusedOverrides.push(
+          `prSource.waitAlertAfterMinutes: repo attempted ${repo.prSource.waitAlertAfterMinutes} above owner ceiling ${ownerMin}`,
+        );
+      } else {
+        effectivePrSource.waitAlertAfterMinutes = repo.prSource.waitAlertAfterMinutes;
+      }
+    }
+    if (repo.prSource.updateCooldownSec !== undefined) {
+      const ownerFloor = owner.prSource.updateCooldownSec;
+      if (ownerFloor !== undefined && repo.prSource.updateCooldownSec < ownerFloor) {
+        refusedOverrides.push(
+          `prSource.updateCooldownSec: repo attempted ${repo.prSource.updateCooldownSec} below owner floor ${ownerFloor}`,
+        );
+      } else {
+        effectivePrSource.updateCooldownSec = repo.prSource.updateCooldownSec;
+      }
     }
     if (repo.prSource.onOutdated !== undefined) {
       effectivePrSource.onOutdated = repo.prSource.onOutdated;

@@ -25,7 +25,7 @@ import {
   type TrainLotInput,
   type VerifyLotAttestationResult,
 } from "./git-ops";
-import type { PrLotSourceMetadata, WaitingOutdatedPr } from "./pr-source";
+import type { PrLotSourceMetadata, PrUpdateState, WaitingOutdatedPr } from "./pr-source";
 import {
   createDefaultRepoConfig,
   parseRepoReleaseTrainFile,
@@ -205,6 +205,8 @@ export interface RepoQueueState {
   lastGuardResults?: Record<string, ReleaseTrainGuardExecutionResult>;
   lastNoticeError?: string | null;
   waitingOutdatedPrs?: WaitingOutdatedPr[];
+  prUpdateStates?: PrUpdateState[];
+  emittedAttentionKeys?: string[];
   notifiedMergeKeys?: string[];
   metrics: ReleaseTrainMetrics;
   updatedAtMs: number;
@@ -257,6 +259,7 @@ export interface PostMergeIntegratorNoticeEvent {
 
 export interface ReleaseTrainAttentionSink {
   publish(event: AttentionProposalEvent): Promise<void> | void;
+  dismiss?(dedupeKey: string): Promise<void> | void;
 }
 
 export interface ReleaseTrainTimerScheduler {
@@ -403,8 +406,11 @@ export interface ReleaseTrainStatusEntry {
   nextWakeAtMs: number | null;
   pendingProposal: PendingTrainProposal | null;
   lastRejection?: LastRejectionRecord | null;
+  lastNoticeError?: string | null;
   guardWarning?: string | null;
+  statusSummary?: string;
   waitingOutdatedPrs?: WaitingOutdatedPr[];
+  prUpdateStates?: PrUpdateState[];
   pushActor?: PushActorDiagnostics | null;
 }
 
@@ -1048,6 +1054,12 @@ export function createReleaseTrainEngine(options: ReleaseTrainEngineOptions) {
         delivery.localSync,
         completedAtMs,
       );
+      state.lastRejection = null;
+      if (state.emittedAttentionKeys && state.emittedAttentionKeys.length > 0) {
+        state.emittedAttentionKeys = state.emittedAttentionKeys.filter(
+          (k) => !k.startsWith("release-train-guard-refusal:"),
+        );
+      }
       if (evictedSet.size > 0 || mainConflictSet.size > 0) {
         state.pendingLots = state.pendingLots.filter(
           (lot) => !evictedSet.has(lot.id) && !mainConflictSet.has(lot.id),
@@ -1092,9 +1104,9 @@ export function createReleaseTrainEngine(options: ReleaseTrainEngineOptions) {
         (lot) => !evictedSet.has(lot.id) && !mainConflictSet.has(lot.id),
       );
     }
-    if (delivery.status === "failed" && delivery.evictedLotIds.length > 0 && delivery.error) {
-      const firstId = delivery.evictedLotIds[0]!;
-      const firstLot = batchLots.find((lot) => lot.id === firstId);
+    if (delivery.status === "failed" && delivery.error) {
+      const firstId = delivery.evictedLotIds[0] ?? batchLots[0]?.id ?? delivery.trainId;
+      const firstLot = batchLots.find((lot) => lot.id === firstId) ?? batchLots[0];
       state.lastRejection = {
         lotId: firstId,
         taskKey: firstLot?.taskKey ?? firstId,
@@ -1103,10 +1115,105 @@ export function createReleaseTrainEngine(options: ReleaseTrainEngineOptions) {
         atMs: completedAtMs,
       };
     }
-    if (delivery.status === "parked-external" || delivery.status === "parked-flaky-or-budget") {
+    if (
+      delivery.status === "parked-external" ||
+      delivery.status === "parked-flaky-or-budget" ||
+      (delivery.status === "failed" && delivery.evictedLotIds.length === 0 && Boolean(delivery.error))
+    ) {
       state.runtimeState = "guard-blocked";
     } else {
       state.runtimeState = state.pendingLots.length > 0 ? "collecting" : "idle";
+    }
+  }
+
+  function recordNoticeError(state: RepoQueueState, lock: AtomicFileLockHandle, err: unknown): void {
+    const msg = (err instanceof Error ? err.message : String(err)).trim();
+    const combined = state.lastNoticeError ? `${state.lastNoticeError}; ${msg}` : msg;
+    state.lastNoticeError = combined.length > 500 ? combined.slice(-500) : combined;
+    saveState(state, lock);
+  }
+
+  async function publishAttentionOnce(
+    state: RepoQueueState,
+    lock: AtomicFileLockHandle,
+    event: AttentionProposalEvent,
+  ): Promise<boolean> {
+    if (!options.attentionSink) return false;
+    const emitted = state.emittedAttentionKeys ?? [];
+    if (emitted.includes(event.dedupeKey)) return false;
+    try {
+      await options.attentionSink.publish(event);
+      state.emittedAttentionKeys = [...emitted, event.dedupeKey].slice(-200);
+      saveState(state, lock);
+      return true;
+    } catch (err) {
+      recordNoticeError(state, lock, err);
+      return false;
+    }
+  }
+
+  async function dismissAttentionKey(
+    state: RepoQueueState,
+    lock: AtomicFileLockHandle,
+    dedupeKey: string,
+  ): Promise<void> {
+    const emitted = state.emittedAttentionKeys ?? [];
+    if (emitted.includes(dedupeKey)) {
+      state.emittedAttentionKeys = emitted.filter((k) => k !== dedupeKey);
+      saveState(state, lock);
+    }
+    if (options.attentionSink?.dismiss) {
+      try {
+        await options.attentionSink.dismiss(dedupeKey);
+      } catch (err) {
+        recordNoticeError(state, lock, err);
+      }
+    }
+  }
+
+  async function checkWaitDurationAlerts(
+    state: RepoQueueState,
+    lock: AtomicFileLockHandle,
+    projectId: string,
+    repo: string,
+    config: ReleaseTrainRepoConfig,
+  ): Promise<void> {
+    const limitMinutes = config.prSource.waitAlertAfterMinutes ?? 30;
+    const thresholdMs = limitMinutes * 60_000;
+    const now = nowMs();
+    const activeWaitKeys = new Set<string>();
+
+    for (const w of state.waitingOutdatedPrs ?? []) {
+      const phase = w.phase ?? "outdated";
+      const key = `release-train-wait-timeout:${projectId}:pr-${w.prNumber}:${phase}`;
+      activeWaitKeys.add(key);
+      if (!options.attentionSink) continue;
+      const since = w.firstWaitingAtMs ?? now;
+      const elapsedMs = now - since;
+      if (elapsedMs >= thresholdMs) {
+        const elapsedMin = Math.floor(elapsedMs / 60_000);
+        await publishAttentionOnce(state, lock, {
+          dedupeKey: key,
+          projectId,
+          repo,
+          trainId: `wait-pr-${w.prNumber}`,
+          title: `PR #${w.prNumber} em espera há ${elapsedMin} min`,
+          summary: `${w.detail} (limite: ${limitMinutes} min)`,
+          lotIds: [w.lotId],
+          options: [],
+          kind: "finding",
+          severity: "medium",
+        });
+      }
+    }
+
+    // Dispensa Atenções de espera cuja causa já desapareceu
+    const waitPrefix = `release-train-wait-timeout:${projectId}:`;
+    const staleKeys = (state.emittedAttentionKeys ?? []).filter(
+      (k) => k.startsWith(waitPrefix) && !activeWaitKeys.has(k),
+    );
+    for (const staleKey of staleKeys) {
+      await dismissAttentionKey(state, lock, staleKey);
     }
   }
 
@@ -1146,6 +1253,14 @@ export function createReleaseTrainEngine(options: ReleaseTrainEngineOptions) {
       delivery,
       completedAtMs,
     } = params;
+
+    if (delivery.status === "delivered") {
+      const guardPrefix = `release-train-guard-refusal:${projectId}:`;
+      const staleGuardKeys = (state.emittedAttentionKeys ?? []).filter((k) => k.startsWith(guardPrefix));
+      for (const k of staleGuardKeys) {
+        await dismissAttentionKey(state, lock, k);
+      }
+    }
 
     if (delivery.status === "delivered" && config.prSource.postMergeNoticeDir) {
       const includedSet = new Set(delivery.includedLotIds);
@@ -1202,35 +1317,60 @@ export function createReleaseTrainEngine(options: ReleaseTrainEngineOptions) {
       }
     }
 
-    if (delivery.status === "failed" && delivery.evictedLotIds.length > 0 && delivery.error && options.attentionSink) {
-      const firstId = delivery.evictedLotIds[0]!;
-      const firstLot = batchLots.find((lot) => lot.id === firstId);
-      const prLabel = firstLot?.source?.kind === "github-pr" ? `PR #${firstLot.source.prNumber}` : (firstLot?.taskKey ?? firstId);
-      await options.attentionSink.publish({
-        dedupeKey: `release-train-reject:${trainId}:${firstId}`,
-        projectId,
-        repo,
-        trainId,
-        title: `${prLabel} recusado na porta de fusão`,
-        summary: delivery.error,
-        lotIds: [...delivery.evictedLotIds],
-        options: [],
-        kind: "finding",
-        severity: "medium",
-      });
+    if (delivery.status === "failed" && delivery.error && options.attentionSink) {
+      if (delivery.evictedLotIds.length > 0) {
+        const firstId = delivery.evictedLotIds[0]!;
+        const firstLot = batchLots.find((lot) => lot.id === firstId);
+        const prLabel = firstLot?.source?.kind === "github-pr" ? `PR #${firstLot.source.prNumber}` : (firstLot?.taskKey ?? firstId);
+        try {
+          await options.attentionSink.publish({
+            dedupeKey: `release-train-reject:${trainId}:${firstId}`,
+            projectId,
+            repo,
+            trainId,
+            title: `${prLabel} recusado na porta de fusão`,
+            summary: delivery.error,
+            lotIds: [...delivery.evictedLotIds],
+            options: [],
+            kind: "finding",
+            severity: "medium",
+          });
+        } catch (err) {
+          recordNoticeError(state, lock, err);
+        }
+      } else {
+        // HAR-631: recusa sem expulsão (ex. pre-merge-guard-not-applicable) gera 1 Atenção por causa, não por tick.
+        const causeCode = delivery.error.split(":")[0]?.trim() || "guard-refusal";
+        await publishAttentionOnce(state, lock, {
+          dedupeKey: `release-train-guard-refusal:${projectId}:${causeCode}`,
+          projectId,
+          repo,
+          trainId,
+          title: `Porta de fusão bloqueada (${causeCode})`,
+          summary: delivery.error,
+          lotIds: batchLots.map((lot) => lot.id),
+          options: [],
+          kind: "blocker",
+          severity: "high",
+        });
+      }
     }
 
     if (delivery.evictedLotIds.length > 0 && options.onLotsEvictedByBisect) {
       const evictedSet = new Set(delivery.evictedLotIds);
       const evictedLots = batchLots.filter((lot) => evictedSet.has(lot.id));
       if (evictedLots.length > 0) {
-        await options.onLotsEvictedByBisect({
-          projectId,
-          repo,
-          trainId,
-          evictedLots,
-          reason: "bisect-culprit",
-        });
+        try {
+          await options.onLotsEvictedByBisect({
+            projectId,
+            repo,
+            trainId,
+            evictedLots,
+            reason: "bisect-culprit",
+          });
+        } catch (err) {
+          recordNoticeError(state, lock, err);
+        }
       }
     }
   }
@@ -1428,6 +1568,8 @@ export function createReleaseTrainEngine(options: ReleaseTrainEngineOptions) {
           refusedOverrides,
         };
       }
+
+      await checkWaitDurationAlerts(state, lock, input.projectId, input.repo, config);
 
       if (state.pendingDelivery) {
         const reconciled = await tryConfirmPendingDeliveryLocked(
@@ -2048,12 +2190,27 @@ export function createReleaseTrainEngine(options: ReleaseTrainEngineOptions) {
     projectId: string,
     waiting: readonly WaitingOutdatedPr[],
     repo?: string,
+    prUpdateStates?: readonly PrUpdateState[],
   ): Promise<void> {
     const { config } = await resolveProjectConfig(projectId);
     const entry = resolveRepoEntry(projectId, repo, config.targetBranch);
     await withRepoLock(entry.repo, entry.targetBranch, (lock) => {
       const state = loadOrInitState(projectId, entry.projectName, entry.repo, entry.targetBranch);
-      state.waitingOutdatedPrs = waiting.map((w) => ({ ...w }));
+      const prevByKey = new Map<string, WaitingOutdatedPr>();
+      for (const prev of state.waitingOutdatedPrs ?? []) {
+        prevByKey.set(`${prev.prNumber}:${prev.phase ?? "outdated"}`, prev);
+      }
+      const now = nowMs();
+      state.waitingOutdatedPrs = waiting.map((w) => {
+        const prev = prevByKey.get(`${w.prNumber}:${w.phase ?? "outdated"}`);
+        return {
+          ...w,
+          firstWaitingAtMs: w.firstWaitingAtMs ?? prev?.firstWaitingAtMs ?? now,
+        };
+      });
+      if (prUpdateStates !== undefined) {
+        state.prUpdateStates = prUpdateStates.map((s) => ({ ...s }));
+      }
       saveState(state, lock);
     });
   }
@@ -2241,6 +2398,34 @@ export function createReleaseTrainEngine(options: ReleaseTrainEngineOptions) {
         }
       }
 
+      const waitingOutdatedPrs = ("waitingOutdatedPrs" in state ? state.waitingOutdatedPrs : undefined) ?? [];
+      const prUpdateStates = ("prUpdateStates" in state ? state.prUpdateStates : undefined) ?? [];
+      const lastNoticeError = ("lastNoticeError" in state ? state.lastNoticeError : undefined) ?? null;
+
+      let statusSummary: string;
+      if (effectiveMode === "off") {
+        statusSummary = "Porta desligada";
+      } else if (effectivePaused) {
+        statusSummary = "Porta em pausa";
+      } else if (guardWarning && cfg.requirePreMergeGuards) {
+        statusSummary = guardWarning;
+      } else if (effectiveState === "guard-blocked" && state.lastRejection?.reason) {
+        statusSummary = `Parada: ${state.lastRejection.reason}`;
+      } else if (waitingOutdatedPrs.length > 0) {
+        const primaryWait =
+          waitingOutdatedPrs.find((w) => w.phase === "conflict") ??
+          waitingOutdatedPrs.find((w) => w.phase === "attempts-exhausted") ??
+          waitingOutdatedPrs.find((w) => w.phase === "waiting-ci") ??
+          waitingOutdatedPrs[0]!;
+        statusSummary = primaryWait.detail;
+      } else if (effectiveState === "verifying") {
+        statusSummary = "A verificar e fundir lote em curso";
+      } else if (visibleLots.length > 0) {
+        statusSummary = `Em fila: ${visibleLots.length} lote(s) prontos a fundir`;
+      } else {
+        statusSummary = "Livre — sem PRs em fila";
+      }
+
       trains.push({
         projectId: pid,
         projectName: state.projectName,
@@ -2268,8 +2453,11 @@ export function createReleaseTrainEngine(options: ReleaseTrainEngineOptions) {
         nextWakeAtMs: state.nextWakeAtMs,
         pendingProposal: state.pendingProposal,
         lastRejection: state.lastRejection ?? null,
+        lastNoticeError,
         guardWarning,
-        waitingOutdatedPrs: ("waitingOutdatedPrs" in state ? state.waitingOutdatedPrs : undefined) ?? [],
+        statusSummary,
+        waitingOutdatedPrs,
+        prUpdateStates,
         ...(pushActor !== undefined ? { pushActor } : {}),
       });
     }
