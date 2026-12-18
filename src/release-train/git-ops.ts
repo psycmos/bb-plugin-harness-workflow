@@ -281,8 +281,22 @@ function assertRemoteName(remote: unknown): string {
   return remote;
 }
 
-function sanitizeCommitToken(value: string): string {
-  return value.replace(CONTROL_CHAR_RE, " ").trim();
+function sanitizeCommitToken(value: string, maxLen = 160): string {
+  const cleaned = value
+    .replace(CONTROL_CHAR_RE, " ")
+    .replace(/\$\(/g, " ")
+    .replace(/[;|&`$><\r\n\0]+/g, " ")
+    .replace(/\s+/g, " ")
+    .trim();
+  return cleaned.length > maxLen ? cleaned.slice(0, maxLen) : cleaned;
+}
+
+export function buildTrainMergeCommitMessage(
+  trainId: string,
+  taskKey: string,
+  bundleDigest?: string | null,
+): string {
+  return `release-train(${sanitizeCommitToken(trainId, 80)}): merge ${sanitizeCommitToken(taskKey, 120)} (${sanitizeCommitToken(bundleDigest || "no-digest", 120)})`;
 }
 
 function normalizeRelPath(raw: string): string | null {
@@ -481,7 +495,7 @@ export function composeTrainInObjectStore(params: ComposeTrainParams): ComposeTr
     }
 
     // 3. Create genuine --no-ff merge commit in object store (HEAD & main untouched)
-    const message = `release-train(${sanitizeCommitToken(trainId)}): merge ${sanitizeCommitToken(taskKey)} (${sanitizeCommitToken(lot.bundleDigest || "no-digest")})`;
+    const message = buildTrainMergeCommitMessage(trainId, taskKey, lot.bundleDigest);
     const commitRes = runGit(repo, [
       "commit-tree",
       treeSha,

@@ -17,6 +17,9 @@ export interface PrStatusCheck {
   name: string;
   state: string;
   conclusion?: string | null;
+  completedAt?: string | null;
+  startedAt?: string | null;
+  createdAt?: string | null;
 }
 
 export interface OpenPullRequest {
@@ -39,6 +42,7 @@ export interface OpenPullRequest {
   statusRollupHeadOid?: string | null;
   statusRollupState?: string | null;
   statusChecks?: readonly PrStatusCheck[];
+  statusChecksTruncated?: boolean;
 }
 
 export interface PrChangedFile {
@@ -151,6 +155,32 @@ function sanitizeShortUpdateError(raw: string, maxLen = 200): string {
     .trim();
   if (!cleaned) return "erro ao actualizar ramo";
   return cleaned.length > maxLen ? `${cleaned.slice(0, maxLen - 1)}…` : cleaned;
+}
+
+export function sanitizeGhTextArg(raw: string, maxLen = 900): string {
+  const cleaned = raw
+    .replace(/\$\(/g, " ")
+    .replace(/[\x00-\x1f\x7f;|&`$><]+/g, " ")
+    .replace(/\s+/g, " ")
+    .trim();
+  return cleaned.length > maxLen ? cleaned.slice(0, maxLen) : cleaned;
+}
+
+export function buildPrFeedbackCommentBody(params: {
+  prNumber: number;
+  headSha: string;
+  reason: string;
+  detail: string;
+  removeLabel: boolean;
+}): string {
+  const shortSha = sanitizeGhTextArg(params.headSha.slice(0, 12), 40);
+  const safeReason = sanitizeGhTextArg(params.reason, 80);
+  const safeDetail = sanitizeGhTextArg(params.detail, 700);
+  const prefix = params.removeLabel
+    ? `Release train evicted PR #${params.prNumber} at ${shortSha} (${safeReason}):`
+    : `Release train aviso para PR #${params.prNumber} em ${shortSha} (${safeReason}):`;
+  const combined = safeDetail ? `${prefix} ${safeDetail}` : prefix;
+  return combined.length > 1000 ? combined.slice(0, 1000) : combined;
 }
 
 export interface CollectPrLotsDeps {
@@ -268,16 +298,23 @@ export function buildOpenPrsGraphQlQuery(): string {
               statusCheckRollup {
                 state
                 contexts(first: 50) {
+                  pageInfo {
+                    hasNextPage
+                    endCursor
+                  }
                   nodes {
                     __typename
                     ... on CheckRun {
                       name
                       status
                       conclusion
+                      startedAt
+                      completedAt
                     }
                     ... on StatusContext {
                       context
                       state
+                      createdAt
                     }
                   }
                 }
@@ -289,6 +326,58 @@ export function buildOpenPrsGraphQlQuery(): string {
     }
   }
 }`;
+}
+
+export function buildCommitStatusContextsGraphQlQuery(): string {
+  return `query ReleaseTrainCommitStatusContexts($owner: String!, $name: String!, $oid: GitObjectID!, $after: String!) {
+  repository(owner: $owner, name: $name) {
+    object(oid: $oid) {
+      ... on Commit {
+        statusCheckRollup {
+          contexts(first: 50, after: $after) {
+            pageInfo {
+              hasNextPage
+              endCursor
+            }
+            nodes {
+              __typename
+              ... on CheckRun {
+                name
+                status
+                conclusion
+                startedAt
+                completedAt
+              }
+              ... on StatusContext {
+                context
+                state
+                createdAt
+              }
+            }
+          }
+        }
+      }
+    }
+  }
+}`;
+}
+
+export function parseStatusCheckContextNode(c: Record<string, unknown>): PrStatusCheck {
+  if (c.__typename === "StatusContext") {
+    return {
+      name: String(c.context ?? ""),
+      state: String(c.state ?? ""),
+      conclusion: null,
+      createdAt: typeof c.createdAt === "string" ? c.createdAt : null,
+    };
+  }
+  return {
+    name: String(c.name ?? ""),
+    state: String(c.status ?? ""),
+    conclusion: c.conclusion != null ? String(c.conclusion) : null,
+    startedAt: typeof c.startedAt === "string" ? c.startedAt : null,
+    completedAt: typeof c.completedAt === "string" ? c.completedAt : null,
+  };
 }
 
 /**
@@ -365,20 +454,101 @@ const TERMINAL_FAILURE_STATES = new Set([
   "STARTUP_FAILURE",
 ]);
 
+function parseCheckTimestampMs(check: PrStatusCheck): number | null {
+  const candidates = [check.completedAt, check.startedAt, check.createdAt];
+  let latest: number | null = null;
+  for (const raw of candidates) {
+    if (typeof raw !== "string" || !raw.trim()) continue;
+    const ms = Date.parse(raw);
+    if (Number.isFinite(ms) && (latest === null || ms > latest)) {
+      latest = ms;
+    }
+  }
+  return latest;
+}
+
+function isPendingCheck(check: PrStatusCheck): boolean {
+  const state = check.state.trim().toUpperCase();
+  const rawConclusion = typeof check.conclusion === "string" ? check.conclusion.trim() : "";
+  if (rawConclusion.length > 0) return false;
+  return PENDING_CHECK_STATES.has(state);
+}
+
+function isTerminalFailureCheck(check: PrStatusCheck): boolean {
+  const state = check.state.trim().toUpperCase();
+  const conclusion = typeof check.conclusion === "string" ? check.conclusion.trim().toUpperCase() : "";
+  return TERMINAL_FAILURE_STATES.has(state) || TERMINAL_FAILURE_STATES.has(conclusion);
+}
+
+function classifySingleCheck(check: PrStatusCheck): RequiredStatusClassification {
+  const state = check.state.trim().toUpperCase();
+  const rawConclusion = typeof check.conclusion === "string" ? check.conclusion.trim() : "";
+  const conclusion = rawConclusion.length > 0 ? rawConclusion.toUpperCase() : null;
+  if (conclusion !== null) {
+    if (state === "COMPLETED" && conclusion === "SUCCESS") {
+      return "green";
+    }
+    return "failed";
+  }
+  if (state === "SUCCESS") {
+    return "green";
+  }
+  if (PENDING_CHECK_STATES.has(state)) {
+    return "pending";
+  }
+  return "failed";
+}
+
+function selectUniqueLatestRequiredStatusCheck(
+  checks: readonly PrStatusCheck[],
+  requiredStatus: string,
+): {
+  kind: "none" | "single" | "unique-latest" | "pending" | "ambiguous";
+  check: PrStatusCheck | null;
+  matching: PrStatusCheck[];
+} {
+  const matching = checks.filter((check) => check.name === requiredStatus);
+  if (matching.length === 0) {
+    return { kind: "none", check: null, matching };
+  }
+  if (matching.length === 1) {
+    return { kind: "single", check: matching[0]!, matching };
+  }
+  // Com >1 checks do nome obrigatório na ponta: falha FECHADO.
+  // Se algum estiver em curso/pendente/queued → nunca é green.
+  if (matching.some((check) => isPendingCheck(check))) {
+    return { kind: "pending", check: null, matching };
+  }
+  // Todos têm de ter carimbo de tempo válido.
+  const timed = matching.map((check) => ({ check, ts: parseCheckTimestampMs(check) }));
+  if (timed.some((item) => item.ts === null)) {
+    return { kind: "ambiguous", check: null, matching };
+  }
+  let maxTs = -Infinity;
+  for (const item of timed) {
+    if ((item.ts as number) > maxTs) {
+      maxTs = item.ts as number;
+    }
+  }
+  const top = timed.filter((item) => item.ts === maxTs);
+  if (top.length !== 1) {
+    // Empate no carimbo máximo → ambíguo → falha fechado.
+    return { kind: "ambiguous", check: null, matching };
+  }
+  return { kind: "unique-latest", check: top[0]!.check, matching };
+}
+
 function hasExplicitTerminalFailureOnHead(pr: OpenPullRequest, requiredStatus: string): boolean {
   if (!HEX40_RE.test(pr.headRefOid)) return false;
   if (!pr.statusRollupHeadOid || !HEX40_RE.test(pr.statusRollupHeadOid)) return false;
   if (pr.statusRollupHeadOid.toLowerCase() !== pr.headRefOid.toLowerCase()) return false;
-  const checks = pr.statusChecks ?? [];
-  for (const check of checks) {
-    if (check.name !== requiredStatus) continue;
-    const state = check.state.trim().toUpperCase();
-    const conclusion = typeof check.conclusion === "string" ? check.conclusion.trim().toUpperCase() : "";
-    if (TERMINAL_FAILURE_STATES.has(state) || TERMINAL_FAILURE_STATES.has(conclusion)) {
-      return true;
-    }
+  const selection = selectUniqueLatestRequiredStatusCheck(pr.statusChecks ?? [], requiredStatus);
+  if (selection.kind === "none" || selection.kind === "pending") return false;
+  if (selection.check) {
+    return isTerminalFailureCheck(selection.check);
   }
-  return false;
+  // Ambíguo (empate ou falta de carimbo): se algum dos checks com o nome exigido falhou, reporta falha.
+  return selection.matching.some((check) => isTerminalFailureCheck(check));
 }
 
 export type RequiredStatusClassification = "green" | "pending" | "failed";
@@ -392,30 +562,13 @@ export function classifyRequiredStatusOnHead(
   if (pr.statusRollupHeadOid.toLowerCase() !== pr.headRefOid.toLowerCase()) {
     return "failed";
   }
-  const checks = pr.statusChecks ?? [];
-  if (checks.length === 0) return "failed";
-
-  let hasPending = false;
-  for (const check of checks) {
-    if (check.name !== requiredStatus) continue;
-    const state = check.state.trim().toUpperCase();
-    const rawConclusion = typeof check.conclusion === "string" ? check.conclusion.trim() : "";
-    const conclusion = rawConclusion.length > 0 ? rawConclusion.toUpperCase() : null;
-    if (conclusion !== null) {
-      if (state === "COMPLETED" && conclusion === "SUCCESS") {
-        return "green";
-      }
-      continue;
-    }
-    if (state === "SUCCESS") {
-      return "green";
-    }
-    if (PENDING_CHECK_STATES.has(state)) {
-      hasPending = true;
-    }
+  if (pr.statusChecksTruncated === true) {
+    return "failed";
   }
-
-  return hasPending ? "pending" : "failed";
+  const selection = selectUniqueLatestRequiredStatusCheck(pr.statusChecks ?? [], requiredStatus);
+  if (selection.kind === "none" || selection.kind === "ambiguous") return "failed";
+  if (selection.kind === "pending") return "pending";
+  return classifySingleCheck(selection.check!);
 }
 
 function computePrManifestDigest(payload: {

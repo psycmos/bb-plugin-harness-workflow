@@ -91,6 +91,7 @@ import {
 } from "./src/server/project-profiles";
 import {
   BlackoutWindowSchema,
+  buildCommitStatusContextsGraphQlQuery,
   buildOpenPrsGraphQlQuery,
   buildUpdatePrBranchArgs,
   collectPrLots,
@@ -98,17 +99,21 @@ import {
   composeTrainInObjectStore,
   computeAdaptiveScanDelayMs,
   computeRepoTargetHash,
+  createDefaultBbCliRunner,
   createDefaultRepoConfig,
   createReleaseTrainEngine,
+  createValidatedSendCrew,
   defaultGitRunner,
   diagnosePushActor,
   DeliveryExecutorSchema,
   IntegrationStrategySchema,
   isUpdateBranchConflictError,
   loadRepoReleaseTrainFile,
+  parseStatusCheckContextNode,
   ReleaseTrainRepoConfigError,
   LotRiskClassSchema,
   planNextBisectionStep,
+  buildPrFeedbackCommentBody,
   PreMergeGuardSchema,
   RATE_LIMIT_BACKOFF_MS,
   ReleaseTrainModeSchema,
@@ -2990,13 +2995,15 @@ function parseGitHubOwnerRepo(remoteUrl: string): { owner: string; name: string 
   return { owner: ssh[1], name: ssh[2] };
 }
 
-async function defaultFetchOpenPrsGraphQl(params: {
+export async function defaultFetchOpenPrsGraphQl(params: {
   repo: string;
   targetBranch: string;
   label: string;
   signal?: AbortSignal;
   timeoutMs: number;
   gitRunner: typeof defaultGitRunner;
+  runGh?: (args: string[], repo: string, timeoutMs: number, signal?: AbortSignal) => Promise<string>;
+  maxContextPages?: number;
 }): Promise<FetchOpenPrsResult> {
   const remoteRes = params.gitRunner(params.repo, ["remote", "get-url", "origin"]);
   if (remoteRes.status !== 0) {
@@ -3005,7 +3012,10 @@ async function defaultFetchOpenPrsGraphQl(params: {
   const slug = parseGitHubOwnerRepo(remoteRes.stdout.trim());
   if (!slug) return { prs: [], scanComplete: false };
 
+  const execGh = params.runGh ?? runGhCommand;
+  const maxContextPages = Math.max(1, params.maxContextPages ?? 10);
   const query = buildOpenPrsGraphQlQuery();
+  const contextsQuery = buildCommitStatusContextsGraphQlQuery();
   const prs: OpenPullRequest[] = [];
   let cursor: string | null = null;
   let hasNextPage = true;
@@ -3030,7 +3040,7 @@ async function defaultFetchOpenPrsGraphQl(params: {
       "first=50",
     ];
     if (cursor) args.push("-F", `after=${cursor}`);
-    const stdout = await runGhCommand(args, params.repo, params.timeoutMs, params.signal);
+    const stdout = await execGh(args, params.repo, params.timeoutMs, params.signal);
     const parsed = JSON.parse(stdout) as {
       data?: {
         repository?: {
@@ -3044,19 +3054,78 @@ async function defaultFetchOpenPrsGraphQl(params: {
     const conn = parsed.data?.repository?.pullRequests;
     const nodes = conn?.nodes ?? [];
     for (const node of nodes) {
-      const commits = ((node.commits as { nodes?: Array<{ commit?: { oid?: string; statusCheckRollup?: { state?: string; contexts?: { nodes?: Array<Record<string, unknown>> } } } }> })?.nodes ?? []);
+      const commits = ((node.commits as {
+        nodes?: Array<{
+          commit?: {
+            oid?: string;
+            statusCheckRollup?: {
+              state?: string;
+              contexts?: {
+                pageInfo?: { hasNextPage?: boolean; endCursor?: string | null };
+                nodes?: Array<Record<string, unknown>>;
+              };
+            };
+          };
+        }>;
+      })?.nodes ?? []);
       const lastCommit = commits[0]?.commit;
       const rollup = lastCommit?.statusCheckRollup;
-      const contexts = (rollup?.contexts?.nodes ?? []).map((c) => {
-        if (c.__typename === "StatusContext") {
-          return { name: String(c.context ?? ""), state: String(c.state ?? ""), conclusion: null };
+      const contexts = (rollup?.contexts?.nodes ?? []).map((c) => parseStatusCheckContextNode(c));
+      let ctxHasNextPage = Boolean(rollup?.contexts?.pageInfo?.hasNextPage);
+      let ctxCursor = rollup?.contexts?.pageInfo?.endCursor ?? null;
+      let ctxPages = 1;
+      let statusChecksTruncated = false;
+
+      while (ctxHasNextPage && ctxCursor && lastCommit?.oid && ctxPages < maxContextPages) {
+        ctxPages += 1;
+        try {
+          const ctxStdout = await execGh(
+            [
+              "api",
+              "graphql",
+              "-f",
+              `query=${contextsQuery}`,
+              "-F",
+              `owner=${slug.owner}`,
+              "-F",
+              `name=${slug.name}`,
+              "-F",
+              `oid=${lastCommit.oid}`,
+              "-F",
+              `after=${ctxCursor}`,
+            ],
+            params.repo,
+            params.timeoutMs,
+            params.signal,
+          );
+          const ctxParsed = JSON.parse(ctxStdout) as {
+            data?: {
+              repository?: {
+                object?: {
+                  statusCheckRollup?: {
+                    contexts?: {
+                      pageInfo?: { hasNextPage?: boolean; endCursor?: string | null };
+                      nodes?: Array<Record<string, unknown>>;
+                    };
+                  };
+                };
+              };
+            };
+          };
+          const ctxConn = ctxParsed.data?.repository?.object?.statusCheckRollup?.contexts;
+          for (const c of ctxConn?.nodes ?? []) {
+            contexts.push(parseStatusCheckContextNode(c));
+          }
+          ctxHasNextPage = Boolean(ctxConn?.pageInfo?.hasNextPage);
+          ctxCursor = ctxConn?.pageInfo?.endCursor ?? null;
+        } catch {
+          statusChecksTruncated = true;
+          break;
         }
-        return {
-          name: String(c.name ?? ""),
-          state: String(c.status ?? ""),
-          conclusion: c.conclusion != null ? String(c.conclusion) : null,
-        };
-      });
+      }
+      if (ctxHasNextPage) {
+        statusChecksTruncated = true;
+      }
       const labelNodes = ((node.labels as { nodes?: Array<{ name?: string }> })?.nodes ?? []);
       prs.push({
         number: Number(node.number),
@@ -3080,6 +3149,7 @@ async function defaultFetchOpenPrsGraphQl(params: {
         statusRollupHeadOid: lastCommit?.oid ?? null,
         statusRollupState: rollup?.state ?? null,
         statusChecks: contexts,
+        ...(statusChecksTruncated ? { statusChecksTruncated: true } : {}),
       });
     }
     hasNextPage = Boolean(conn?.pageInfo?.hasNextPage);
@@ -3567,9 +3637,13 @@ export function createHarnessService({
       await removeLabelFn({ repo: params.repo, prNumber: params.prNumber, label: params.label, signal: params.signal });
     }
     if (params.comment) {
-      const body = params.removeLabel
-        ? `Release train evicted PR #${params.prNumber} at \`${params.headSha.slice(0, 12)}\` (${params.reason}): ${params.detail}`
-        : `Release train aviso para PR #${params.prNumber} em \`${params.headSha.slice(0, 12)}\` (${params.reason}): ${params.detail}`;
+      const body = buildPrFeedbackCommentBody({
+        prNumber: params.prNumber,
+        headSha: params.headSha,
+        reason: params.reason,
+        detail: params.detail,
+        removeLabel: params.removeLabel,
+      });
       await commentOnPrFn({ repo: params.repo, prNumber: params.prNumber, body, signal: params.signal });
     }
 
@@ -3578,8 +3652,13 @@ export function createHarnessService({
     return true;
   }
 
+  const defaultSendCrew: NonNullable<ExecutorDeps["sendCrew"]> = createValidatedSendCrew({
+    runBb: createDefaultBbCliRunner(resolveBbCli),
+  });
+
   const releaseTrainEngineDeps: ExecutorDeps = {
     ...releaseTrainDeps,
+    sendCrew: releaseTrainDeps?.sendCrew ?? (process.env.VITEST ? undefined : defaultSendCrew),
     revalidatePr:
       releaseTrainDeps?.revalidatePr ??
       (async ({ repo, prNumber, targetBranch, label }) => {
