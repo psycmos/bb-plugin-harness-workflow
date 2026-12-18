@@ -317,11 +317,20 @@ const RUNS_PAGE_LIMIT = 200;
 const RUNS_MAX_PAGES = 5;
 const MAX_CHILD_THREADS = 500;
 
+export interface ActiveGraphPendingQuestion {
+  nodeId: string;
+  label: string;
+  question: string;
+}
+
 export interface ActiveGraphRun {
   runId: string;
   graphId: string;
   status: (typeof ACTIVE_GRAPH_RUN_STATUSES)[number];
   startedAt: string | null;
+  updatedAt?: string | null;
+  threadId?: string | null;
+  pendingQuestion?: ActiveGraphPendingQuestion | null;
 }
 
 export interface ActiveGraphRunsSnapshot {
@@ -354,8 +363,22 @@ export async function readActiveGraphRuns(probe: BbRuntimeProbe): Promise<Active
         for (const entry of payload.runs) {
           const run = record(entry);
           if (!run || typeof run.id !== "string" || run.graphId !== WAVE_GRAPH_ID || run.status !== status) continue;
+          const pq = record(run.pendingQuestion);
+          const pendingQuestion = pq && typeof pq.question === "string" && pq.question.trim() !== ""
+            ? {
+                nodeId: typeof pq.nodeId === "string" ? pq.nodeId : "human",
+                label: typeof pq.label === "string" ? pq.label : "Human decision",
+                question: pq.question.trim(),
+              }
+            : null;
           byId.set(run.id, {
-            runId: run.id, graphId: WAVE_GRAPH_ID, status, startedAt: isoTimestamp(run.createdAt ?? run.startedAt),
+            runId: run.id,
+            graphId: WAVE_GRAPH_ID,
+            status,
+            startedAt: isoTimestamp(run.createdAt ?? run.startedAt),
+            updatedAt: isoTimestamp(run.updatedAt ?? run.createdAt ?? run.startedAt),
+            threadId: typeof run.threadId === "string" && run.threadId.trim() !== "" ? run.threadId : null,
+            pendingQuestion,
           });
           for (const nodeRun of Array.isArray(run.nodeRuns) ? run.nodeRuns : []) {
             const child = record(nodeRun)?.childThreadId;

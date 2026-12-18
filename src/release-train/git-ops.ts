@@ -12,13 +12,19 @@ const VALID_REF_SEGMENT_RE = /^[A-Za-z0-9][A-Za-z0-9._-]*$/;
 const REMOTE_NAME_RE = /^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$/;
 const CONTROL_CHAR_RE = /[\r\n\0]/g;
 
+export const DEFAULT_GIT_TIMEOUT_MS = 15_000;
+
 export interface GitCommandResult {
   status: number;
   stdout: string;
   stderr: string;
 }
 
-export type GitRunner = (repo: string, args: readonly string[]) => GitCommandResult;
+export interface GitRunnerOptions {
+  timeoutMs?: number;
+}
+
+export type GitRunner = (repo: string, args: readonly string[], options?: GitRunnerOptions) => GitCommandResult;
 
 export interface AttestationFsApi {
   readFileSync(path: string, encoding: BufferEncoding): string;
@@ -179,26 +185,30 @@ export class InvalidLotBaseError extends Error {
   }
 }
 
-export function defaultGitRunner(repo: string, args: readonly string[]): GitCommandResult {
+export function defaultGitRunner(repo: string, args: readonly string[], options?: GitRunnerOptions): GitCommandResult {
+  const timeoutMs = options?.timeoutMs ?? DEFAULT_GIT_TIMEOUT_MS;
   try {
     const stdout = execFileSync("git", ["--no-replace-objects", ...args], {
       cwd: repo,
       encoding: "utf8",
       stdio: ["ignore", "pipe", "pipe"],
       maxBuffer: 32 * 1024 * 1024,
+      timeout: timeoutMs,
     });
     return { status: 0, stdout, stderr: "" };
   } catch (error) {
-    const err = error as { status?: unknown; stdout?: unknown; stderr?: unknown; message?: string };
+    const err = error as { status?: unknown; stdout?: unknown; stderr?: unknown; code?: unknown; killed?: unknown; message?: string };
+    const timedOut = err.code === "ETIMEDOUT" || (err.killed === true && typeof err.status !== "number");
+    const stderrText =
+      typeof err.stderr === "string"
+        ? err.stderr
+        : Buffer.isBuffer(err.stderr)
+          ? err.stderr.toString("utf8")
+          : err.message ?? "git command failed";
     return {
       status: typeof err.status === "number" ? err.status : 1,
       stdout: typeof err.stdout === "string" ? err.stdout : Buffer.isBuffer(err.stdout) ? err.stdout.toString("utf8") : "",
-      stderr:
-        typeof err.stderr === "string"
-          ? err.stderr
-          : Buffer.isBuffer(err.stderr)
-            ? err.stderr.toString("utf8")
-            : err.message ?? "git command failed",
+      stderr: timedOut ? `git command timed out after ${timeoutMs}ms${stderrText ? `: ${stderrText}` : ""}` : stderrText,
     };
   }
 }

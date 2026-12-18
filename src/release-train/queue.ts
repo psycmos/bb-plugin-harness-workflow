@@ -15,12 +15,14 @@ import {
 import type { PushActorDiagnostics } from "./push-actor";
 import {
   composeTrainInObjectStore,
+  DEFAULT_GIT_TIMEOUT_MS,
   defaultGitRunner,
   syncLocalCheckoutFfOnly,
   verifyLotAttestationChain,
   type AttestationTrustAnchor,
   type AttestedLotInput,
   type ComposeTrainResult,
+  type GitRunner,
   type SyncLocalCheckoutResult,
   type TrainLotInput,
   type VerifyLotAttestationResult,
@@ -31,6 +33,7 @@ import {
   parseRepoReleaseTrainFile,
   resolveEffectiveRepoConfig,
   type PostMergeIntegratorNotice,
+  type ReleaseTrainConfigSource,
   type ReleaseTrainMode,
   type ReleaseTrainRepoConfig,
   type ReleaseTrainRepoFileConfig,
@@ -147,6 +150,7 @@ export interface QueuedLot extends TrainLotInput {
   urgent?: boolean;
   domain?: string | null;
   mergeTreeOk?: boolean | null;
+  configSha?: string | null;
   attestation: VerifyLotAttestationResult;
   source?: PrLotSourceMetadata;
 }
@@ -412,6 +416,7 @@ export interface ReleaseTrainStatusEntry {
   waitingOutdatedPrs?: WaitingOutdatedPr[];
   prUpdateStates?: PrUpdateState[];
   pushActor?: PushActorDiagnostics | null;
+  configSourceInfo?: RepoConfigSourceInfo | null;
 }
 
 export interface ReleaseTrainStatusSummary {
@@ -476,23 +481,295 @@ function readJsonIfExists<T>(filePath: string): T | null {
 const NOTICE_PATH_TRAVERSAL_RE = /(?:^|[\\/])\.\.(?:$|[\\/])/;
 const NOTICE_CONTROL_CHAR_RE = /[\x00-\x1f\x7f]/;
 
+export type RepoConfigErrorCode =
+  | "GIT_FETCH_FAILED"
+  | "TARGET_REF_UNRESOLVED"
+  | "CONFIG_FILE_MISSING"
+  | "CONFIG_FILE_MALFORMED"
+  | "CONFIG_PATH_ESCAPE";
+
+export class ReleaseTrainRepoConfigError extends Error {
+  readonly code: RepoConfigErrorCode;
+  readonly ref: string | null;
+  readonly sha: string | null;
+
+  constructor(
+    code: RepoConfigErrorCode,
+    message: string,
+    opts?: { ref?: string | null; sha?: string | null },
+  ) {
+    super(message);
+    this.name = "ReleaseTrainRepoConfigError";
+    this.code = code;
+    this.ref = opts?.ref ?? null;
+    this.sha = opts?.sha ?? null;
+  }
+}
+
+export interface RepoConfigSourceInfo {
+  source: ReleaseTrainConfigSource;
+  ref: string | null;
+  sha: string | null;
+  shortSha: string | null;
+  fileFound: boolean;
+  fileDigest?: string | null;
+  localHeadSha: string | null;
+  localBehindBy: number | null;
+  error: string | null;
+  summary: string;
+}
+
+export interface LoadRepoReleaseTrainOptions {
+  configSource?: ReleaseTrainConfigSource;
+  remote?: string;
+  targetBranch?: string;
+  gitRunner?: GitRunner;
+  timeoutMs?: number;
+  skipFetch?: boolean;
+  cacheTtlMs?: number;
+  nowMs?: () => number;
+}
+
+interface TargetRefConfigCacheEntry {
+  expiresAtMs: number;
+  config: ReleaseTrainRepoFileConfig;
+  info: RepoConfigSourceInfo;
+}
+
+const DEFAULT_STATUS_CONFIG_CACHE_TTL_MS = 5_000;
+const targetRefConfigCache = new Map<string, TargetRefConfigCacheEntry>();
+
+function inspectLocalBehindTarget(
+  repo: string,
+  targetRefOrSha: string,
+  runGit: GitRunner,
+  timeoutMs: number,
+): { localHeadSha: string | null; localBehindBy: number | null } {
+  let localHeadSha: string | null = null;
+  let localBehindBy: number | null = null;
+  try {
+    const headRes = runGit(repo, ["rev-parse", "--verify", "--quiet", "HEAD"], { timeoutMs });
+    const head = headRes.stdout.trim().toLowerCase();
+    if (headRes.status === 0 && /^[0-9a-f]{40}$/.test(head)) {
+      localHeadSha = head;
+      const revListRes = runGit(repo, ["rev-list", "--count", `HEAD..${targetRefOrSha}`], { timeoutMs });
+      if (revListRes.status === 0) {
+        const parsed = Number.parseInt(revListRes.stdout.trim(), 10);
+        if (Number.isInteger(parsed) && parsed >= 0) {
+          localBehindBy = parsed;
+        }
+      }
+    }
+  } catch {
+    // best-effort diagnostic only
+  }
+  return { localHeadSha, localBehindBy };
+}
+
 /**
- * Loads `<repo>/.bb/release-train.json`.
- * Returns `null` if the file does not exist (optional).
- * Throws fail-closed if the file is malformed, violates schema, or escapes the repo via symlink.
+ * Loads `.bb/release-train.json` either from the tip of `<remote>/<targetBranch>`
+ * (`configSource: "target-ref"`, fail-closed after `git fetch`) or from the local worktree
+ * (`configSource: "worktree"`, backward-compatible default).
  */
-export function loadRepoReleaseTrainFile(repo: string): ReleaseTrainRepoFileConfig | null {
-  if (!repo || !repo.trim()) return null;
+export function loadRepoReleaseTrainConfig(
+  repo: string,
+  opts?: LoadRepoReleaseTrainOptions,
+): { config: ReleaseTrainRepoFileConfig | null; info: RepoConfigSourceInfo } {
+  const configSource: ReleaseTrainConfigSource = opts?.configSource ?? "worktree";
+  const remote = opts?.remote ?? "origin";
+  const targetBranch = opts?.targetBranch ?? "main";
+  const runGit = opts?.gitRunner ?? defaultGitRunner;
+  const timeoutMs = opts?.timeoutMs ?? DEFAULT_GIT_TIMEOUT_MS;
+  const targetRefDisplay = `${remote}/${targetBranch}`;
+  const targetRefFull = `refs/remotes/${remote}/${targetBranch}`;
+
+  if (!repo || !repo.trim()) {
+    return {
+      config: null,
+      info: {
+        source: configSource,
+        ref: null,
+        sha: null,
+        shortSha: null,
+        fileFound: false,
+        localHeadSha: null,
+        localBehindBy: null,
+        error: null,
+        summary: "Sem repositório configurado",
+      },
+    };
+  }
+
+  if (configSource === "target-ref") {
+    const cacheTtlMs = typeof opts?.cacheTtlMs === "number" && opts.cacheTtlMs > 0 ? opts.cacheTtlMs : 0;
+    const nowFn = opts?.nowMs ?? (() => Date.now());
+    const cacheKey = `${repo}\0${remote}\0${targetBranch}`;
+    if (cacheTtlMs > 0) {
+      const cached = targetRefConfigCache.get(cacheKey);
+      if (cached && cached.expiresAtMs > nowFn()) {
+        return { config: cached.config, info: { ...cached.info } };
+      }
+    }
+
+    if (!opts?.skipFetch) {
+      const explicitRefspec = `+refs/heads/${targetBranch}:${targetRefFull}`;
+      const fetchRes = runGit(repo, ["fetch", "--no-tags", "--", remote, explicitRefspec], { timeoutMs });
+      if (fetchRes.status !== 0) {
+        const detail = fetchRes.stderr.trim() || `rc ${fetchRes.status}`;
+        throw new ReleaseTrainRepoConfigError(
+          "GIT_FETCH_FAILED",
+          `Falha ao actualizar ${targetRefDisplay} por git fetch: ${detail}`,
+          { ref: targetRefDisplay },
+        );
+      }
+    }
+
+    const revRes = runGit(repo, ["rev-parse", "--verify", "--quiet", targetRefFull], { timeoutMs });
+    const remoteRefSha = revRes.status === 0 ? revRes.stdout.trim().toLowerCase() : "";
+    let sha = /^[0-9a-f]{40}$/.test(remoteRefSha) ? remoteRefSha : "";
+
+    if (!opts?.skipFetch) {
+      const fetchHeadRes = runGit(repo, ["rev-parse", "--verify", "--quiet", "FETCH_HEAD"], { timeoutMs });
+      const fetchHeadSha = fetchHeadRes.status === 0 ? fetchHeadRes.stdout.trim().toLowerCase() : "";
+      if (/^[0-9a-f]{40}$/.test(fetchHeadSha)) {
+        if (sha && sha !== fetchHeadSha) {
+          throw new ReleaseTrainRepoConfigError(
+            "TARGET_REF_UNRESOLVED",
+            `Ponta remota ${targetRefDisplay} (${sha.slice(0, 12)}) diverge de FETCH_HEAD (${fetchHeadSha.slice(0, 12)}); recusa fail-closed.`,
+            { ref: targetRefDisplay, sha: fetchHeadSha },
+          );
+        }
+        sha = fetchHeadSha;
+      }
+    }
+
+    if (!sha) {
+      throw new ReleaseTrainRepoConfigError(
+        "TARGET_REF_UNRESOLVED",
+        `Não foi possível resolver a ponta do ramo alvo ${targetRefDisplay}`,
+        { ref: targetRefDisplay },
+      );
+    }
+    const shortSha = sha.slice(0, 12);
+
+    const showRes = runGit(repo, ["show", `${sha}:.bb/release-train.json`], { timeoutMs });
+    if (showRes.status !== 0) {
+      const detail = showRes.stderr.trim();
+      throw new ReleaseTrainRepoConfigError(
+        "CONFIG_FILE_MISSING",
+        `Ficheiro .bb/release-train.json ausente em ${targetRefDisplay}@${shortSha}${detail ? ` (${detail})` : ""}; recusa fail-closed (não cai na árvore local).`,
+        { ref: targetRefDisplay, sha },
+      );
+    }
+
+    let parsed: ReleaseTrainRepoFileConfig;
+    try {
+      parsed = parseRepoReleaseTrainFile(showRes.stdout);
+    } catch (error) {
+      const msg = error instanceof Error ? error.message : String(error);
+      throw new ReleaseTrainRepoConfigError(
+        "CONFIG_FILE_MALFORMED",
+        `Ficheiro .bb/release-train.json malformado em ${targetRefDisplay}@${shortSha}: ${msg}`,
+        { ref: targetRefDisplay, sha },
+      );
+    }
+
+    const fileDigest = createHash("sha256").update(showRes.stdout, "utf8").digest("hex");
+    const { localHeadSha, localBehindBy } = inspectLocalBehindTarget(repo, sha, runGit, timeoutMs);
+    const behindText =
+      localBehindBy !== null && localBehindBy > 0
+        ? ` (raiz local ${localBehindBy} commit(s) atrás de ${targetRefDisplay})`
+        : "";
+    const info: RepoConfigSourceInfo = {
+      source: "target-ref",
+      ref: targetRefDisplay,
+      sha,
+      shortSha,
+      fileFound: true,
+      fileDigest,
+      localHeadSha,
+      localBehindBy,
+      error: null,
+      summary: `Config lida de ${targetRefDisplay}@${shortSha}${behindText}`,
+    };
+    if (cacheTtlMs > 0) {
+      targetRefConfigCache.set(cacheKey, {
+        expiresAtMs: nowFn() + cacheTtlMs,
+        config: parsed,
+        info: { ...info },
+      });
+    }
+    return {
+      config: parsed,
+      info,
+    };
+  }
+
+  // configSource === "worktree" (omissão compatível)
   const filePath = join(repo, ".bb", "release-train.json");
-  if (!existsSync(filePath)) return null;
+  const { localHeadSha, localBehindBy } = inspectLocalBehindTarget(repo, targetRefFull, runGit, timeoutMs);
+  const localShortSha = localHeadSha ? localHeadSha.slice(0, 12) : null;
+  const behindText =
+    localBehindBy !== null && localBehindBy > 0
+      ? ` (aviso: raiz local ${localBehindBy} commit(s) atrás de ${targetRefDisplay})`
+      : "";
+
+  if (!existsSync(filePath)) {
+    return {
+      config: null,
+      info: {
+        source: "worktree",
+        ref: localShortSha ? `worktree@${localShortSha}` : "worktree",
+        sha: localHeadSha,
+        shortSha: localShortSha,
+        fileFound: false,
+        localHeadSha,
+        localBehindBy,
+        error: null,
+        summary: `Sem .bb/release-train.json na árvore local${localShortSha ? ` (${localShortSha})` : ""}${behindText}`,
+      },
+    };
+  }
+
   const realRepo = realpathSync(repo);
   const realFile = realpathSync(filePath);
   const rel = relative(realRepo, realFile);
   if (!rel || rel === ".." || rel.startsWith(`..${sep}`) || isAbsolute(rel)) {
-    throw new Error("Refusing to load .bb/release-train.json outside repository root");
+    throw new ReleaseTrainRepoConfigError(
+      "CONFIG_PATH_ESCAPE",
+      "Refusing to load .bb/release-train.json outside repository root",
+    );
   }
   const raw = readFileSync(realFile, "utf8");
-  return parseRepoReleaseTrainFile(raw);
+  const parsed = parseRepoReleaseTrainFile(raw);
+  return {
+    config: parsed,
+    info: {
+      source: "worktree",
+      ref: localShortSha ? `worktree@${localShortSha}` : "worktree",
+      sha: localHeadSha,
+      shortSha: localShortSha,
+      fileFound: true,
+      localHeadSha,
+      localBehindBy,
+      error: null,
+      summary: `Config lida da árvore local${localShortSha ? ` (${localShortSha})` : ""}${behindText}`,
+    },
+  };
+}
+
+/**
+ * Loads `<repo>/.bb/release-train.json` (or from `<remote>/<targetBranch>` when
+ * `opts.configSource === "target-ref"`).
+ * Returns `null` if the file does not exist in worktree mode (optional).
+ * Throws fail-closed if the file is malformed, violates schema, escapes the repo via symlink,
+ * or if `target-ref` mode cannot fetch/resolve/read `.bb/release-train.json`.
+ */
+export function loadRepoReleaseTrainFile(
+  repo: string,
+  opts?: LoadRepoReleaseTrainOptions,
+): ReleaseTrainRepoFileConfig | null {
+  return loadRepoReleaseTrainConfig(repo, opts).config;
 }
 
 /**
@@ -908,11 +1185,29 @@ export function createReleaseTrainEngine(options: ReleaseTrainEngineOptions) {
     projectId: string,
     repoFileConfig?: unknown,
     repo?: string,
-  ): Promise<{ config: ReleaseTrainRepoConfig; refusedOverrides: string[] }> {
+  ): Promise<{
+    config: ReleaseTrainRepoConfig;
+    refusedOverrides: string[];
+    configSourceInfo: RepoConfigSourceInfo | null;
+  }> {
     const store = await options.getConfig();
     const ownerCfg = store.projects[projectId] ?? createDefaultRepoConfig();
-    const effectiveRepoFile =
-      repoFileConfig !== undefined ? repoFileConfig : (repo ? loadRepoReleaseTrainFile(repo) : null);
+    let effectiveRepoFile: unknown = repoFileConfig;
+    let configSourceInfo: RepoConfigSourceInfo | null = null;
+    if (repoFileConfig === undefined) {
+      if (repo) {
+        const loaded = loadRepoReleaseTrainConfig(repo, {
+          configSource: ownerCfg.configSource,
+          remote: ownerCfg.remote,
+          targetBranch: ownerCfg.targetBranch,
+          gitRunner,
+        });
+        effectiveRepoFile = loaded.config;
+        configSourceInfo = loaded.info;
+      } else {
+        effectiveRepoFile = null;
+      }
+    }
     const resolved = resolveEffectiveRepoConfig(ownerCfg, effectiveRepoFile);
     if (options.getDeliveryRouting) {
       const routingStore = await options.getDeliveryRouting();
@@ -929,10 +1224,34 @@ export function createReleaseTrainEngine(options: ReleaseTrainEngineOptions) {
         return {
           config: { ...resolved.config, domain: routedDomain },
           refusedOverrides: resolved.refusedOverrides,
+          configSourceInfo,
         };
       }
     }
-    return resolved;
+    return { ...resolved, configSourceInfo };
+  }
+
+  function verifyConfigUnchangedAtBaseSha(
+    repo: string,
+    config: ReleaseTrainRepoConfig,
+    configSourceInfo: RepoConfigSourceInfo | null,
+    baseSha: string,
+  ): { ok: true } | { ok: false; reason: string } {
+    if (config.configSource !== "target-ref" || !configSourceInfo?.sha) {
+      return { ok: true };
+    }
+    if (baseSha.toLowerCase() === configSourceInfo.sha.toLowerCase()) {
+      return { ok: true };
+    }
+    const showRes = gitRunner(repo, ["show", `${baseSha}:.bb/release-train.json`]);
+    if (showRes.status !== 0) {
+      return { ok: false, reason: "config-changed-before-merge" };
+    }
+    const currentDigest = createHash("sha256").update(showRes.stdout, "utf8").digest("hex");
+    if (!configSourceInfo.fileDigest || currentDigest !== configSourceInfo.fileDigest) {
+      return { ok: false, reason: "config-changed-before-merge" };
+    }
+    return { ok: true };
   }
 
   function resolveRepoEntry(projectId: string, repo?: string, targetBranch?: string): {
@@ -957,8 +1276,8 @@ export function createReleaseTrainEngine(options: ReleaseTrainEngineOptions) {
     if (explicitBaseSha && /^[0-9a-f]{40}$/i.test(explicitBaseSha)) {
       return explicitBaseSha.toLowerCase();
     }
-    // Best-effort fetch of remote targetBranch before resolving baseSha (C2-11).
-    gitRunner(repo, ["fetch", "--no-tags", remote, targetBranch]);
+    // Best-effort fetch of remote targetBranch before resolving baseSha (C2-11 / HAR-638 explicit refspec).
+    gitRunner(repo, ["fetch", "--no-tags", "--", remote, `+refs/heads/${targetBranch}:refs/remotes/${remote}/${targetBranch}`]);
     for (const ref of [`refs/remotes/${remote}/${targetBranch}`, `refs/heads/${targetBranch}`, "HEAD"]) {
       const res = gitRunner(repo, ["rev-parse", "--verify", "--quiet", ref]);
       const sha = res.stdout.trim();
@@ -1521,7 +1840,7 @@ export function createReleaseTrainEngine(options: ReleaseTrainEngineOptions) {
   }
 
   async function evaluateRepo(input: EvaluateRepoInput): Promise<EvaluateRepoResult> {
-    const { config, refusedOverrides } = await resolveProjectConfig(
+    const { config, refusedOverrides, configSourceInfo } = await resolveProjectConfig(
       input.projectId,
       input.repoFileConfig,
       input.repo,
@@ -1713,6 +2032,34 @@ export function createReleaseTrainEngine(options: ReleaseTrainEngineOptions) {
       }
 
       const preflightBaseSha = resolveBaseSha(input.repo, targetBranch, config.remote, input.baseSha);
+      if (configSourceInfo?.sha) {
+        for (const lot of batchLots) {
+          lot.configSha = configSourceInfo.sha;
+        }
+      }
+      const configBinding = verifyConfigUnchangedAtBaseSha(input.repo, config, configSourceInfo, preflightBaseSha);
+      if (!configBinding.ok) {
+        lock.assertHeld();
+        await options.timerScheduler?.cancelOneShot(repoKey);
+        state.nextWakeAtMs = null;
+        state.runtimeState = "guard-blocked";
+        state.lastRejection = {
+          lotId: batchLots[0]?.id ?? trainId,
+          taskKey: batchLots[0]?.taskKey ?? trainId,
+          prNumber: batchLots[0]?.source?.kind === "github-pr" ? batchLots[0].source.prNumber : null,
+          reason: configBinding.reason,
+          atMs: nowMs(),
+        };
+        saveState(state, lock);
+        return {
+          action: "noop",
+          reason: configBinding.reason,
+          decision,
+          trainId,
+          nextWakeAtMs: null,
+          refusedOverrides,
+        };
+      }
       const untrustedGuard = checkUntrustedLotsWithoutVerify({
         repo: input.repo,
         baseSha: preflightBaseSha,
@@ -1995,7 +2342,7 @@ export function createReleaseTrainEngine(options: ReleaseTrainEngineOptions) {
 
   async function flushNow(input: FlushNowInput): Promise<TrainDeliveryResult> {
     const entry = resolveRepoEntry(input.projectId, input.repo);
-    const { config } = await resolveProjectConfig(input.projectId, input.repoFileConfig, entry.repo);
+    const { config, configSourceInfo } = await resolveProjectConfig(input.projectId, input.repoFileConfig, entry.repo);
     const targetBranch = config.targetBranch;
     const repoKey = computeRepoTargetHash(entry.repo, targetBranch);
 
@@ -2057,6 +2404,40 @@ export function createReleaseTrainEngine(options: ReleaseTrainEngineOptions) {
 
       const trainId = computeDeterministicTrainId(entry.repo, targetBranch, batchLots);
       const baseSha = resolveBaseSha(entry.repo, targetBranch, config.remote, input.baseSha);
+      if (configSourceInfo?.sha) {
+        for (const lot of batchLots) {
+          lot.configSha = configSourceInfo.sha;
+        }
+      }
+      const configBinding = verifyConfigUnchangedAtBaseSha(entry.repo, config, configSourceInfo, baseSha);
+      if (!configBinding.ok) {
+        state.runtimeState = "guard-blocked";
+        state.lastRejection = {
+          lotId: batchLots[0]?.id ?? trainId,
+          taskKey: batchLots[0]?.taskKey ?? trainId,
+          prNumber: batchLots[0]?.source?.kind === "github-pr" ? batchLots[0].source.prNumber : null,
+          reason: configBinding.reason,
+          atMs: nowMs(),
+        };
+        saveState(state, lock);
+        return {
+          status: "failed",
+          executorKind: config.deliveryExecutor.kind,
+          trainId,
+          includedLotIds: [],
+          evictedLotIds: [],
+          deferredLotIds: [],
+          mainConflictLotIds: [],
+          compositeSha: null,
+          compositeTree: null,
+          trainRef: null,
+          localSync: null,
+          verifyAttempts: 0,
+          bisectionSteps: 0,
+          durationMs: 0,
+          error: configBinding.reason,
+        };
+      }
       const untrustedGuard = checkUntrustedLotsWithoutVerify({
         repo: entry.repo,
         baseSha,
@@ -2272,14 +2653,38 @@ export function createReleaseTrainEngine(options: ReleaseTrainEngineOptions) {
         normalizeQueueDomain(cfg.domain) ??
         normalizeQueueDomain(routingStore?.projects[pid]?.domain);
       const repo = reg?.repo ?? "";
-      const targetBranch = reg?.targetBranch ?? cfg.targetBranch;
-      // HAR-602: o modo mostrado é o efectivo (o menor entre dono e `.bb/release-train.json`), não só o do dono.
+      const targetBranch = cfg.targetBranch;
+      // HAR-602 / HAR-638: o modo mostrado é o efectivo (o menor entre dono e `.bb/release-train.json`),
+      // lido da fonte configurada (`target-ref` na ponta de origin/<targetBranch> ou `worktree`).
       let effectiveMode = cfg.mode;
+      let configSourceInfo: RepoConfigSourceInfo | null = null;
       if (repo) {
         try {
-          effectiveMode = resolveEffectiveRepoConfig(cfg, loadRepoReleaseTrainFile(repo)).config.mode;
-        } catch {
-          // ficheiro do repositório ilegível: mantém o modo do dono (o motor recusa-o ao avaliar)
+          const loaded = loadRepoReleaseTrainConfig(repo, {
+            configSource: cfg.configSource,
+            remote: cfg.remote,
+            targetBranch,
+            gitRunner,
+            cacheTtlMs: DEFAULT_STATUS_CONFIG_CACHE_TTL_MS,
+            nowMs,
+          });
+          configSourceInfo = loaded.info;
+          effectiveMode = resolveEffectiveRepoConfig(cfg, loaded.config).config.mode;
+        } catch (err) {
+          const message = err instanceof Error ? err.message : String(err);
+          const ref = err instanceof ReleaseTrainRepoConfigError ? err.ref : `${cfg.remote}/${targetBranch}`;
+          const sha = err instanceof ReleaseTrainRepoConfigError ? err.sha : null;
+          configSourceInfo = {
+            source: cfg.configSource,
+            ref,
+            sha,
+            shortSha: sha ? sha.slice(0, 12) : null,
+            fileFound: false,
+            localHeadSha: null,
+            localBehindBy: null,
+            error: message,
+            summary: `Erro ao ler config: ${message}`,
+          };
         }
       }
       const state = repo
@@ -2389,7 +2794,9 @@ export function createReleaseTrainEngine(options: ReleaseTrainEngineOptions) {
       }
 
       let guardWarning: string | null = null;
-      if (effectiveMode === "auto") {
+      if (configSourceInfo?.error) {
+        guardWarning = configSourceInfo.summary;
+      } else if (effectiveMode === "auto") {
         if (cfg.requirePreMergeGuards && (!cfg.preMergeCommand || !cfg.autoIntegrationSwitchPath)) {
           guardWarning =
             "modo auto bloqueado: requirePreMergeGuards exige preMergeCommand e autoIntegrationSwitchPath";
@@ -2403,7 +2810,9 @@ export function createReleaseTrainEngine(options: ReleaseTrainEngineOptions) {
       const lastNoticeError = ("lastNoticeError" in state ? state.lastNoticeError : undefined) ?? null;
 
       let statusSummary: string;
-      if (effectiveMode === "off") {
+      if (configSourceInfo?.error) {
+        statusSummary = configSourceInfo.summary;
+      } else if (effectiveMode === "off") {
         statusSummary = "Porta desligada";
       } else if (effectivePaused) {
         statusSummary = "Porta em pausa";
@@ -2459,6 +2868,7 @@ export function createReleaseTrainEngine(options: ReleaseTrainEngineOptions) {
         waitingOutdatedPrs,
         prUpdateStates,
         ...(pushActor !== undefined ? { pushActor } : {}),
+        ...(configSourceInfo !== null ? { configSourceInfo } : {}),
       });
     }
 

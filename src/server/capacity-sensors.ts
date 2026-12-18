@@ -69,6 +69,7 @@ export interface CapacitySample {
   quality: CapacitySampleQuality;
   blocked: boolean;
   blockingReasons: string[];
+  sensorReasons?: Record<string, string>;
 }
 
 export type AuthorizedRootInput =
@@ -81,6 +82,8 @@ export type AuthorizedRootInput =
 
 export interface ReadCapacitySampleInput {
   hostId: string;
+  bbHostId?: string | null;
+  policyReadFailed?: boolean;
   roots: readonly AuthorizedRootInput[];
   allowedRootBases?: readonly string[];
   now?: () => number;
@@ -95,6 +98,7 @@ export interface OsAdapter {
   availableParallelism?: () => number;
   freemem: () => number;
   totalmem: () => number;
+  hostname?: () => string;
 }
 
 export interface StatFsBigIntLike {
@@ -128,6 +132,7 @@ export interface ConcurrencyLimitStatus {
 
 export interface BbThreadRecord {
   id: string;
+  environmentHostId?: string | null;
   hostId?: string | null;
   machineId?: string | null;
   status?: string | null;
@@ -146,6 +151,7 @@ export interface BbActiveClaimRecord {
   claimId?: string;
   id?: string;
   threadId?: string | null;
+  environmentHostId?: string | null;
   hostId?: string | null;
   status?: string | null;
 }
@@ -154,6 +160,7 @@ export interface RawPoolEntry {
   poolKey?: unknown;
   state?: unknown;
   usedPercent?: unknown;
+  minUsedPercent?: unknown;
   readyCount?: unknown;
   readyAccounts?: unknown;
   exhausted?: unknown;
@@ -168,6 +175,8 @@ export type PoolsReadResult =
       status: "ok" | "unsupported" | "unknown";
       pools?: readonly RawPoolEntry[] | null;
       observedAtMs?: number;
+      reason?: string;
+      detail?: string;
     };
 
 export interface CapacitySensorsDeps {
@@ -238,6 +247,7 @@ function defaultOsAdapter(): OsAdapter {
         : undefined,
     freemem: () => nodeOs.freemem(),
     totalmem: () => nodeOs.totalmem(),
+    hostname: () => nodeOs.hostname(),
   };
 }
 
@@ -324,9 +334,10 @@ function sanitizePoolEntry(raw: RawPoolEntry): CapacityPoolSnapshot | null {
       ? raw.state
       : "unknown";
 
+  const rawUsedPercent = raw.usedPercent !== undefined ? raw.usedPercent : raw.minUsedPercent;
   const usedPercent =
-    typeof raw.usedPercent === "number" && Number.isFinite(raw.usedPercent) && raw.usedPercent >= 0
-      ? raw.usedPercent
+    typeof rawUsedPercent === "number" && Number.isFinite(rawUsedPercent) && rawUsedPercent >= 0
+      ? rawUsedPercent
       : null;
 
   const rawReady = raw.readyCount !== undefined ? raw.readyCount : raw.readyAccounts;
@@ -966,8 +977,12 @@ export async function readCapacitySample(
   const osAdapter = deps.os ?? defaultOsAdapter();
   const fsAdapter = deps.fs ?? defaultFsAdapter();
   const blockingReasons: string[] = [];
+  const sensorReasons: Record<string, string> = {};
   const addReason = (reason: string) => {
     if (!blockingReasons.includes(reason)) blockingReasons.push(reason);
+  };
+  const setSensorReason = (sensor: string, message: string) => {
+    if (!sensorReasons[sensor]) sensorReasons[sensor] = message;
   };
 
   // 1. Cgroup v2
@@ -1089,9 +1104,13 @@ export async function readCapacitySample(
   const volumes: CapacityVolumeSample[] = [];
   const seenVolumeIds = new Set<string>();
 
+  const NO_DECLARED_ROOTS_MSG =
+    'Disco desconhecido: faltam pastas declaradas (declaredRoots vazio). Declare pelo menos uma pasta absoluta com capacity update --expected-revision <rev> --patch-json \'{"declaredRoots":["/opt/exemplo/dados"]}\'.';
+
   if (!Array.isArray(input.roots) || input.roots.length === 0) {
     volumesQuality = "unknown";
     addReason("no_authorized_roots");
+    setSensorReason("volumes", NO_DECLARED_ROOTS_MSG);
   } else {
     const resolvedGlobalBases: string[] = [];
     if (Array.isArray(input.allowedRootBases)) {
@@ -1207,6 +1226,7 @@ export async function readCapacitySample(
     if (volumesQuality === "ok" && volumes.length === 0) {
       volumesQuality = "unknown";
       addReason("no_authorized_roots");
+      setSensorReason("volumes", NO_DECLARED_ROOTS_MSG);
     }
   }
 
@@ -1222,9 +1242,33 @@ export async function readCapacitySample(
   if (!deps.readConcurrencyLimitStatus || !deps.listThreadsPage) {
     bbQuality = "unknown";
     addReason("bb_unknown");
+    setSensorReason("bb", "Leitores de concorrência ou threads BB não estão configurados.");
   } else {
     // 6a. Concurrency limits
     let limitsOk = false;
+    const explicitBbHostId = typeof input.bbHostId === "string" && input.bbHostId.trim() ? input.bbHostId.trim() : null;
+    const policyReadFailed = input.policyReadFailed === true;
+    const osHostname = (() => {
+      try {
+        const h = osAdapter.hostname?.();
+        return typeof h === "string" && h.trim() ? h.trim() : null;
+      } catch {
+        return null;
+      }
+    })();
+    const hostLookupCandidates: string[] = [];
+    if (!policyReadFailed) {
+      if (explicitBbHostId) {
+        hostLookupCandidates.push(explicitBbHostId);
+      } else {
+        hostLookupCandidates.push(targetHostId);
+        if (osHostname && !hostLookupCandidates.includes(osHostname)) {
+          hostLookupCandidates.push(osHostname);
+        }
+      }
+    }
+    const matchedBbHostIds = new Set<string>(explicitBbHostId ? [explicitBbHostId] : [targetHostId]);
+
     try {
       const limitStatus = await runWithTimeout(
         (sig) => deps.readConcurrencyLimitStatus!(sig),
@@ -1234,21 +1278,66 @@ export async function readCapacitySample(
       if (!limitStatus || typeof limitStatus !== "object") {
         bbQuality = "unknown";
         addReason("bb_limits_unknown");
+        setSensorReason("bb", "bb concurrency-limit status não devolveu dados válidos.");
       } else if (
         limitStatus.observedAtMs !== undefined &&
         isStaleTimestamp(limitStatus.observedAtMs, nowFn(), maxSampleAgeMs)
       ) {
         bbQuality = "unknown";
         addReason("stale_signal");
+        setSensorReason("bb", "Amostra de limites BB desactualizada (stale_signal).");
       } else {
         const gLimit = limitStatus.globalLimit;
         if (isFiniteNonNegInt(gLimit)) {
           bb.globalLimit = gLimit;
         }
         const hosts = Array.isArray(limitStatus.hosts) ? limitStatus.hosts : null;
-        const hostEntry = hosts?.find(
-          (h) => h && typeof h === "object" && (h.id === targetHostId || h.name === targetHostId),
-        );
+        let hostEntry: ConcurrencyLimitHostEntry | undefined;
+        let ambiguousMatch: { candidate: string; count: number } | null = null;
+        if (policyReadFailed) {
+          bbQuality = "unknown";
+          addReason("bb_limits_unknown");
+          setSensorReason(
+            "bb",
+            "Política de capacidade ilegível; fallback por nome da máquina recusado para proteger bbHostId.",
+          );
+        } else if (hosts) {
+          for (const candidate of hostLookupCandidates) {
+            const byId = hosts.filter((h) => h && typeof h === "object" && h.id === candidate);
+            if (byId.length === 1) {
+              hostEntry = byId[0];
+              break;
+            }
+            if (byId.length > 1) {
+              ambiguousMatch = { candidate, count: byId.length };
+              break;
+            }
+          }
+          if (!hostEntry && !ambiguousMatch) {
+            for (const candidate of hostLookupCandidates) {
+              const lower = candidate.toLowerCase();
+              const byName = hosts.filter(
+                (h) => h && typeof h === "object" && typeof h.name === "string" && h.name.toLowerCase() === lower,
+              );
+              if (byName.length === 1) {
+                hostEntry = byName[0];
+                break;
+              }
+              if (byName.length > 1) {
+                ambiguousMatch = { candidate, count: byName.length };
+                break;
+              }
+            }
+          }
+        }
+        if (hostEntry) {
+          if (typeof hostEntry.id === "string" && hostEntry.id.trim()) {
+            matchedBbHostIds.add(hostEntry.id.trim());
+          }
+          if (typeof hostEntry.name === "string" && hostEntry.name.trim()) {
+            matchedBbHostIds.add(hostEntry.name.trim());
+          }
+        }
         const hostStatusRaw = typeof hostEntry?.status === "string" ? hostEntry.status.trim().toLowerCase() : null;
         const hostOnline = hostStatusRaw === null || READY_HOST_STATUSES.has(hostStatusRaw);
         const hLimit = hostEntry?.effectiveLimit ?? hostEntry?.limit;
@@ -1256,9 +1345,32 @@ export async function readCapacitySample(
           bb.hostLimit = hLimit;
         }
 
-        if (bb.globalLimit === null || bb.hostLimit === null) {
+        if (policyReadFailed) {
+          // Já marcado como unknown acima com motivo explícito.
+        } else if (bb.globalLimit === null || bb.hostLimit === null) {
           bbQuality = "unknown";
           addReason("bb_limits_unknown");
+          if (ambiguousMatch) {
+            setSensorReason(
+              "bb",
+              `Nome de máquina ambíguo em concurrency-limit status (${ambiguousMatch.count} entradas para "${ambiguousMatch.candidate}"); defina bbHostId explícito na política.`,
+            );
+          } else if (!hostEntry) {
+            setSensorReason(
+              "bb",
+              `Host BB não encontrado em concurrency-limit status (identificador procurado: ${hostLookupCandidates.join(", ")}).`,
+            );
+          } else if (!hostOnline) {
+            setSensorReason(
+              "bb",
+              `Host BB "${hostEntry.id ?? hostEntry.name ?? targetHostId}" indisponível (estado: ${hostStatusRaw}).`,
+            );
+          } else {
+            setSensorReason(
+              "bb",
+              `Limites BB incompletos para ${hostLookupCandidates.join(", ")}.`,
+            );
+          }
         } else {
           limitsOk = true;
         }
@@ -1266,6 +1378,7 @@ export async function readCapacitySample(
     } catch (err) {
       bbQuality = "unknown";
       addReason(isTimeoutError(err) ? "timeout" : isAbortError(err) ? "aborted" : "bb_limits_unknown");
+      setSensorReason("bb", "Falha ao ler limites de concorrência BB.");
     }
 
     // 6b. Paginated global thread inventory + claims
@@ -1288,6 +1401,7 @@ export async function readCapacitySample(
         if (!page || !Array.isArray(page.threads)) {
           bbQuality = "unknown";
           addReason("bb_inventory_unknown");
+          setSensorReason("bb", "Falha ao listar threads activas BB.");
           break;
         }
         pagesRead += 1;
@@ -1296,8 +1410,8 @@ export async function readCapacitySample(
           if (!isActiveSlotThread(thread)) continue;
           const key = `thread:${thread.id.trim()}`;
           globalActiveKeys.add(key);
-          const threadHost = thread.hostId ?? thread.machineId;
-          if (threadHost === targetHostId) {
+          const threadHost = thread.environmentHostId ?? thread.hostId ?? thread.machineId;
+          if (typeof threadHost === "string" && matchedBbHostIds.has(threadHost.trim())) {
             hostActiveKeys.add(key);
           }
         }
@@ -1342,7 +1456,8 @@ export async function readCapacitySample(
                   ? `thread:${claim.threadId.trim()}`
                   : `claim:${(claim.claimId ?? claim.id ?? "").trim()}`;
               globalActiveKeys.add(key);
-              if (claim.hostId === targetHostId) {
+              const claimHost = claim.environmentHostId ?? claim.hostId;
+              if (typeof claimHost === "string" && matchedBbHostIds.has(claimHost.trim())) {
                 hostActiveKeys.add(key);
               }
             }
@@ -1392,6 +1507,8 @@ export async function readCapacitySample(
           status: "ok" | "unsupported" | "unknown";
           pools?: readonly RawPoolEntry[] | null;
           observedAtMs?: number;
+          reason?: string;
+          detail?: string;
         };
         if (resultObj.status === "unsupported") {
           poolsQuality = "unsupported";
@@ -1399,7 +1516,17 @@ export async function readCapacitySample(
         } else if (resultObj.status !== "ok" || !Array.isArray(resultObj.pools)) {
           poolsQuality = "unknown";
           pools = null;
-          addReason("pools_unknown");
+          const isLocked =
+            resultObj.reason === "pools_locked" ||
+            (typeof resultObj.detail === "string" && /locked|bloquead/i.test(resultObj.detail));
+          addReason(isLocked ? "pools_locked" : resultObj.reason || "pools_unknown");
+          setSensorReason(
+            "pools",
+            resultObj.detail ||
+              (isLocked
+                ? "Pool de contas bloqueada (pool management is locked)."
+                : "Estado da pool de contas desconhecido."),
+          );
         } else if (
           resultObj.observedAtMs !== undefined &&
           isStaleTimestamp(resultObj.observedAtMs, nowFn(), maxSampleAgeMs)
@@ -1407,6 +1534,7 @@ export async function readCapacitySample(
           poolsQuality = "unknown";
           pools = null;
           addReason("stale_signal");
+          setSensorReason("pools", "Amostra da pool de contas desactualizada (stale_signal).");
         } else {
           pools = resultObj.pools
             .map((entry) => sanitizePoolEntry(entry))
@@ -1417,11 +1545,13 @@ export async function readCapacitySample(
         poolsQuality = "unknown";
         pools = null;
         addReason("pools_unknown");
+        setSensorReason("pools", "Estado da pool de contas desconhecido.");
       }
     } catch (err) {
       poolsQuality = "unknown";
       pools = null;
       addReason(isTimeoutError(err) ? "timeout" : isAbortError(err) ? "aborted" : "pools_unknown");
+      setSensorReason("pools", "Falha ao ler pool de contas.");
     }
   }
 
@@ -1470,5 +1600,6 @@ export async function readCapacitySample(
     },
     blocked,
     blockingReasons,
+    ...(Object.keys(sensorReasons).length > 0 ? { sensorReasons } : {}),
   };
 }

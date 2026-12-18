@@ -179,7 +179,8 @@ export interface OverviewResult {
   complianceSummary: ComplianceSummary;
   /** Absent only in legacy replies that already carry the integrations: read as `ready`. */
   integrationsState?: IntegrationsState;
-  interactionEvents?: "subscribed" | "unavailable";
+  interactionEvents?: "subscribed" | "polling" | "unavailable";
+  interactionEventsDetail?: string;
   activeGraphRuns?: ActiveGraphRun[] | null;
   releaseTrains?: TrainView[] | null;
 }
@@ -466,6 +467,7 @@ export interface CapacityStatusResponse {
   queue: CapacityQueueSummary;
   decision: CapacityDecisionView | null;
   drain?: CapacityDrainProgress;
+  sensorReasons?: Record<string, string>;
 }
 
 export type CapacityPolicyPatch = Partial<Omit<CapacityPolicyView, "version" | "revision" | "mode">>;
