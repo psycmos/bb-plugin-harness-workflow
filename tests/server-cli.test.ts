@@ -910,6 +910,16 @@ it("registers 66 RPCs and one CLI with the SDK, honors defaults and broadcasts m
         label: "Minutes before an unanswered waiting-human question opens an Attention item",
         default: 10,
       },
+      pendingQuestionPollIntervalMs: {
+        type: "number",
+        label: "Interval in milliseconds between read-only waiting-human polls",
+        default: 60_000,
+      },
+      pendingQuestionPollBudgetMs: {
+        type: "number",
+        label: "Per-tick time budget in milliseconds for read-only waiting-human polling",
+        default: 3_000,
+      },
     });
     expect(onDispose).toHaveBeenCalledTimes(1);
     expect(await harness.callRpc("get_overview", null)).toMatchObject({ locale: "pt", guardMode: "advisory" });

@@ -7754,6 +7754,16 @@ export function createHarnessService({
   let pendingQuestionPollStopped = false;
   let pendingQuestionPollInFlight = false;
 
+  function computePendingQuestionFingerprint(
+    run: { pendingQuestion?: { nodeId: string; question: string } | null; updatedAt?: string | null; startedAt: string | null },
+    questionText: string | null,
+  ): string {
+    const basis = questionText
+      ? `${run.pendingQuestion?.nodeId ?? "human"}|${questionText}`
+      : `no-question|${run.updatedAt ?? run.startedAt ?? ""}`;
+    return createHash("sha256").update(basis).digest("hex").slice(0, 16);
+  }
+
   async function pollPendingQuestionsOnce(): Promise<{
     checked: number;
     alerted: number;
@@ -7765,19 +7775,26 @@ export function createHarnessService({
       return { checked: 0, alerted: 0, dismissed: 0, timedOut: false, skipped: true };
     }
     pendingQuestionPollInFlight = true;
+    let keepInFlightUntilReadSettles = false;
     const startedMs = Date.now();
     const budgetMs = Math.max(20, Math.floor(pendingQuestionPollBudgetMs));
     const thresholdMs = Math.max(0, pendingQuestionAlertMinutes) * 60_000;
     try {
       let timer: ReturnType<typeof setTimeout> | undefined;
+      const readPromise = readActiveGraphRuns(probe).then(
+        (snapshot) => ({ timedOut: false as const, snapshot }),
+        () => ({ timedOut: false as const, snapshot: null }),
+      );
       const snapshotResult = await Promise.race([
-        readActiveGraphRuns(probe).then((snapshot) => ({ timedOut: false as const, snapshot }), () => ({ timedOut: false as const, snapshot: null })),
+        readPromise,
         new Promise<{ timedOut: true; snapshot: null }>((resolve) => {
           timer = setTimeout(() => resolve({ timedOut: true, snapshot: null }), budgetMs);
         }),
       ]);
       clearTimeout(timer);
       if (snapshotResult.timedOut) {
+        keepInFlightUntilReadSettles = true;
+        void readPromise.finally(() => { pendingQuestionPollInFlight = false; });
         return { checked: 0, alerted: 0, dismissed: 0, timedOut: true, skipped: false };
       }
       const snapshot = snapshotResult.snapshot;
@@ -7785,10 +7802,11 @@ export function createHarnessService({
         return { checked: 0, alerted: 0, dismissed: 0, timedOut: false, skipped: true };
       }
 
-      const waitingRuns = snapshot.runs
-        .filter((run) => run.status === "waiting-human")
-        .slice(0, MAX_PENDING_QUESTION_POLL_RUNS);
-      const waitingRunIds = new Set(waitingRuns.map((run) => run.runId));
+      const allWaitingRuns = snapshot.runs.filter((run) => run.status === "waiting-human");
+      const waitingRunIds = new Set(allWaitingRuns.map((run) => run.runId));
+      const waitingRuns = allWaitingRuns.slice(0, MAX_PENDING_QUESTION_POLL_RUNS);
+      const notified = { ...(await store.getPendingQuestionNotified()) };
+      let notifiedDirty = false;
       const nowMs = now();
       let alerted = 0;
 
@@ -7799,23 +7817,31 @@ export function createHarnessService({
         if (ageMs < thresholdMs) continue;
 
         let questionText = run.pendingQuestion?.question ?? null;
-        const remainingMs = budgetMs - (Date.now() - startedMs);
-        if (!questionText && remainingMs > 200) {
-          let detailTimer: ReturnType<typeof setTimeout> | undefined;
-          const runDetail = await Promise.race([
-            probe.callPluginRpc("graph-studio", "getRun", { id: run.runId }).catch(() => null),
-            new Promise<null>((resolve) => {
-              detailTimer = setTimeout(() => resolve(null), remainingMs);
-            }),
-          ]);
-          clearTimeout(detailTimer);
-          const pq = runDetail && typeof runDetail === "object"
-            ? (runDetail as { pendingQuestion?: { question?: unknown } | null }).pendingQuestion
-            : null;
-          if (pq && typeof pq.question === "string" && pq.question.trim() !== "") {
-            questionText = pq.question.trim();
+        if (questionText) {
+          const preliminaryFingerprint = computePendingQuestionFingerprint(run, questionText);
+          if (notified[run.runId] === preliminaryFingerprint) continue;
+        } else {
+          const remainingMs = budgetMs - (Date.now() - startedMs);
+          if (remainingMs > 200) {
+            let detailTimer: ReturnType<typeof setTimeout> | undefined;
+            const runDetail = await Promise.race([
+              probe.callPluginRpc("graph-studio", "getRun", { id: run.runId }).catch(() => null),
+              new Promise<null>((resolve) => {
+                detailTimer = setTimeout(() => resolve(null), remainingMs);
+              }),
+            ]);
+            clearTimeout(detailTimer);
+            const pq = runDetail && typeof runDetail === "object"
+              ? (runDetail as { pendingQuestion?: { question?: unknown } | null }).pendingQuestion
+              : null;
+            if (pq && typeof pq.question === "string" && pq.question.trim() !== "") {
+              questionText = pq.question.trim();
+            }
           }
         }
+
+        const fingerprint = computePendingQuestionFingerprint(run, questionText);
+        if (notified[run.runId] === fingerprint) continue;
 
         const ageMinutes = Math.max(1, Math.floor(ageMs / 60_000));
         const detailBody = questionText
@@ -7831,7 +7857,19 @@ export function createHarnessService({
           dedupeKey: `${GRAPH_WAITING_HUMAN_PREFIX}${run.runId}`,
           replyThreadId: run.threadId ?? null,
         });
+        notified[run.runId] = fingerprint;
+        notifiedDirty = true;
         alerted += 1;
+      }
+
+      for (const runId of Object.keys(notified)) {
+        if (!waitingRunIds.has(runId)) {
+          delete notified[runId];
+          notifiedDirty = true;
+        }
+      }
+      if (notifiedDirty) {
+        await store.setPendingQuestionNotified(notified);
       }
 
       let dismissed = 0;
@@ -7848,7 +7886,7 @@ export function createHarnessService({
     } catch {
       return { checked: 0, alerted: 0, dismissed: 0, timedOut: false, skipped: true };
     } finally {
-      pendingQuestionPollInFlight = false;
+      if (!keepInFlightUntilReadSettles) pendingQuestionPollInFlight = false;
     }
   }
 
@@ -8191,8 +8229,23 @@ export default async function plugin(bb: BbPluginApi) {
       label: "Minutes before an unanswered waiting-human question opens an Attention item",
       default: 10,
     },
+    pendingQuestionPollIntervalMs: {
+      type: "number",
+      label: "Interval in milliseconds between read-only waiting-human polls",
+      default: 60_000,
+    },
+    pendingQuestionPollBudgetMs: {
+      type: "number",
+      label: "Per-tick time budget in milliseconds for read-only waiting-human polling",
+      default: 3_000,
+    },
   });
-  const { defaultLocale, pendingQuestionAlertMinutes } = await settings.get();
+  const {
+    defaultLocale,
+    pendingQuestionAlertMinutes,
+    pendingQuestionPollIntervalMs,
+    pendingQuestionPollBudgetMs,
+  } = await settings.get();
   let active = true;
   const store = createHarnessStore(bb.storage.kv, (topic) => {
     if (active) bb.realtime.publish(HARNESS_CHANGED_CHANNEL, { topic });
@@ -8227,6 +8280,12 @@ export default async function plugin(bb: BbPluginApi) {
     pendingQuestionAlertMinutes: typeof pendingQuestionAlertMinutes === "number" && Number.isFinite(pendingQuestionAlertMinutes)
       ? Math.max(0, pendingQuestionAlertMinutes)
       : 10,
+    pendingQuestionPollIntervalMs: typeof pendingQuestionPollIntervalMs === "number" && Number.isFinite(pendingQuestionPollIntervalMs)
+      ? Math.max(5_000, Math.floor(pendingQuestionPollIntervalMs))
+      : 60_000,
+    pendingQuestionPollBudgetMs: typeof pendingQuestionPollBudgetMs === "number" && Number.isFinite(pendingQuestionPollBudgetMs)
+      ? Math.max(20, Math.floor(pendingQuestionPollBudgetMs))
+      : 3_000,
     kv: bb.storage.kv,
     publishRealtime: (channel, payload) => {
       if (active) bb.realtime.publish(channel, payload);

@@ -583,6 +583,7 @@ interface StoredValues {
   "harness:decisor:records": z.infer<typeof triageRecordSchema>[];
   "harness:release-train:config": ReleaseTrainStore;
   "harness:profiles": ProfileStoreV1;
+  "harness:pending-questions:notified": Record<string, string>;
 }
 
 const profileWriteQueues = new WeakMap<KvLike, Promise<unknown>>();
@@ -766,6 +767,29 @@ export function createHarnessStore(kv: KvLike, onChanged?: (topic: string) => vo
         value !== null && typeof value === "object" && "id" in value && value.id === keepId
           ? 2 : attentionPriority(value);
       return write("harness:attention", "attention", history(items, storedAttentionItemSchema, HISTORY_LIMIT, priority));
+    },
+    async getPendingQuestionNotified(): Promise<Record<string, string>> {
+      const raw = await kv.get("harness:pending-questions:notified");
+      if (!raw || typeof raw !== "object" || Array.isArray(raw)) return {};
+      const out: Record<string, string> = {};
+      for (const [k, v] of Object.entries(raw as Record<string, unknown>)) {
+        if (typeof k === "string" && k.length > 0 && typeof v === "string" && v.length > 0) {
+          out[k] = v;
+          if (Object.keys(out).length >= 500) break;
+        }
+      }
+      return out;
+    },
+    async setPendingQuestionNotified(entries: Record<string, string>): Promise<Record<string, string>> {
+      const cleaned: Record<string, string> = {};
+      for (const [k, v] of Object.entries(entries)) {
+        if (typeof k === "string" && k.length > 0 && typeof v === "string" && v.length > 0) {
+          cleaned[k] = v;
+          if (Object.keys(cleaned).length >= 500) break;
+        }
+      }
+      await kv.set("harness:pending-questions:notified", cleaned);
+      return cleaned;
     },
     async getLocale(fallback: z.infer<typeof localeSchema> = "en") {
       return localeSchema.safeParse(await kv.get("harness:locale")).data ?? fallback;
