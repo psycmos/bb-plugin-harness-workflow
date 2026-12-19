@@ -36,6 +36,11 @@ import {
 import {
   DEFAULT_EXECUTION_POLICY, discoveryProjectInputSchema, discoveryProjectSchema, executionPolicyFields, executionPolicySchema, GENERIC_INTAKE_DENIED_HOME_SUBDIRS, GENERIC_INTAKE_DENIED_SYSTEM_ROOTS, isOrchestratorAliasModel, isUnversionedAliasModel, normalizeGenericIntakeRootPath, isDeniedGenericIntakePath, canonicalDeniedRoot, type ExecutionPolicy,
 } from "./src/engine/model-catalog";
+import {
+  PromptTemplateIdSchema,
+  PromptTemplateRecordV1Schema,
+  PromptTemplateUpdatedBySchema,
+} from "./src/engine/prompt-templates";
 import { cascadeEntrySchema, CASCADE_LISTS, cascadesSchema, effectiveCascades, MAX_CASCADE_ENTRIES, resolveCascadeEntries, seedCascades, type CascadeList, type Cascades } from "./src/engine/cascade";
 import {
   appendAuditEvent, evaluateCommand, GuardAuditEventSchema, GuardConfigSchema, GuardModeSchema,
@@ -1248,6 +1253,35 @@ export const rpcContract = defineRpcContract({
   capacity_decide: {
     input: CapacityDecideInputSchema,
     output: capacityDecideResultSchema,
+  },
+  prompts_list: {
+    input: z.null(),
+    output: z.object({
+      prompts: z.array(PromptTemplateRecordV1Schema),
+    }),
+  },
+  prompts_get: {
+    input: z.strictObject({
+      id: PromptTemplateIdSchema,
+    }),
+    output: PromptTemplateRecordV1Schema,
+  },
+  prompts_set: {
+    input: z.strictObject({
+      id: PromptTemplateIdSchema,
+      body: z.string().min(1),
+      expectedVersion: z.number().int().min(0),
+      updatedBy: PromptTemplateUpdatedBySchema.optional(),
+    }),
+    output: PromptTemplateRecordV1Schema,
+  },
+  prompts_reset: {
+    input: z.strictObject({
+      id: PromptTemplateIdSchema,
+      expectedVersion: z.number().int().min(0).optional(),
+      updatedBy: PromptTemplateUpdatedBySchema.optional(),
+    }),
+    output: PromptTemplateRecordV1Schema,
   },
   ...nodesRpcContract,
   ...routingRpcContract,
@@ -7931,6 +7965,46 @@ export function createHarnessService({
     async capacity_decide(input: RpcInput<"capacity_decide">) {
       return capacityService.capacity_decide(input);
     },
+    async prompts_list(_input: RpcInput<"prompts_list"> = null) {
+      return { prompts: await store.listPromptTemplates() };
+    },
+    async prompts_get(input: RpcInput<"prompts_get">) {
+      const parsed = rpcContract.prompts_get.input.parse(input);
+      return store.getPromptTemplate(parsed.id);
+    },
+    async prompts_set(input: RpcInput<"prompts_set">) {
+      const parsed = rpcContract.prompts_set.input.parse(input);
+      const updated = await store.setPromptTemplate(parsed.id, parsed.body, parsed.expectedVersion, {
+        updatedBy: parsed.updatedBy,
+      });
+      await handlers.attention_add({
+        kind: "finding",
+        severity: "info",
+        source: parsed.updatedBy === "cli" ? "cli" : "ui",
+        title: `Prompt template updated: ${updated.id} (v${updated.version})`,
+        detail: `Prompt template ${updated.id} updated to version ${updated.version} (source=${updated.source}, sha256=${updated.sha256.slice(0, 12)}).`,
+        scope: "prompts",
+        dedupeKey: `prompt:${updated.id}@${updated.version}`,
+      });
+      return updated;
+    },
+    async prompts_reset(input: RpcInput<"prompts_reset">) {
+      const parsed = rpcContract.prompts_reset.input.parse(input);
+      const reset = await store.resetPromptTemplate(parsed.id, {
+        expectedVersion: parsed.expectedVersion,
+        updatedBy: parsed.updatedBy,
+      });
+      await handlers.attention_add({
+        kind: "finding",
+        severity: "info",
+        source: parsed.updatedBy === "cli" ? "cli" : "ui",
+        title: `Prompt template reset: ${reset.id} (v${reset.version})`,
+        detail: `Prompt template ${reset.id} reset to default seed at version ${reset.version} (source=${reset.source}, sha256=${reset.sha256.slice(0, 12)}).`,
+        scope: "prompts",
+        dedupeKey: `prompt:${reset.id}@${reset.version}`,
+      });
+      return reset;
+    },
     ...nodesRpcHandlers,
     ...routingRpcHandlers,
   };
@@ -8459,10 +8533,10 @@ export default async function plugin(bb: BbPluginApi) {
     pendingQuestionPollBudgetMs,
   } = await settings.get();
   let active = true;
+  const pluginDir = resolvePluginDir();
   const store = createHarnessStore(bb.storage.kv, (topic) => {
     if (active) bb.realtime.publish(HARNESS_CHANGED_CHANNEL, { topic });
-  });
-  const pluginDir = resolvePluginDir();
+  }, { pluginDir });
   const roleCatalogPath = resolveDefaultRoleCatalogPath(process.env);
   // Host configuration only. An RPC caller's cwd locates relative files but never authorizes them.
   const promptRoots = (process.env.BB_HARNESS_PROMPT_ROOTS ?? join(homedir(), "handoffs"))
