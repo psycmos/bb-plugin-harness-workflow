@@ -420,6 +420,43 @@ export const pt: Messages = {
           alerts: "Valor recomendado: vazio, salvo se for preciso proibir uma pasta extra.",
         },
       },
+
+      intakeTriageMode: {
+        section: "intakeReview", label: "Modo do posto de classificação", unit: "off | shadow | apply",
+        help: {
+          contract: "Controla se o posto de classificação à entrada está desligado (off), apenas regista sugestões no histórico (shadow) ou aplica etiquetas automaticamente (apply).",
+          raise: "Passar para shadow regista classificações sem mexer nas Tasks; passar para apply aplica a classificação automaticamente quando os critérios são cumpridos.",
+          lower: "Voltar a off pára imediatamente o posto de classificação sem alterar o restante fluxo.",
+          alerts: "Valor recomendado: off → prova imediata no histórico em shadow → apply no mesmo dia após cumprir os critérios (sem períodos de observação).",
+        },
+      },
+      intakeTriageConfidenceMin: {
+        section: "intakeReview", label: "Confiança mínima da classificação", unit: "pontuação (0.3–0.95)",
+        help: {
+          contract: "Pontuação mínima de confiança (entre 0.3 e 0.95) exigida para o posto de classificação aplicar automaticamente uma etiqueta.",
+          raise: "Subir este limiar exige maior certeza e envia mais Tasks incertas para revisão humana.",
+          lower: "Descer este limiar aceita classificações automáticas com menos confiança.",
+          alerts: "Valor recomendado: 0.6.",
+        },
+      },
+      intakeTriageMaxPerCycle: {
+        section: "intakeReview", label: "Máximo de classificações por volta", unit: "tasks (1–10)",
+        help: {
+          contract: "Limita quantas Tasks novas o posto de classificação avalia em cada volta do ciclo.",
+          raise: "Subir este número processa mais Tasks por volta quando chegam muitas entradas de seguida.",
+          lower: "Descer este número trava o ritmo do posto e reduz o consumo de capacidade por volta.",
+          alerts: "Valor recomendado: 2 Tasks por volta.",
+        },
+      },
+      intakeUrgentMaxPerDayPerProject: {
+        section: "intakeReview", label: "Limite diário de urgentes por projecto", unit: "urgentes/dia (0–50)",
+        help: {
+          contract: "Limita quantas Tasks marcadas como urgent podem ser aceites por dia e por projecto. Zero (0) recusa todas as entradas urgent.",
+          raise: "Subir este limite permite aceitar mais Tasks urgentes no mesmo dia no mesmo projecto.",
+          lower: "Descer este limite (ou pôr 0) trava excessos de urgência e protege a ordem normal da fila.",
+          alerts: "Valor recomendado: 3 urgentes por dia e por projecto (0 bloqueia urgentes).",
+        },
+      },
       intakeBatchSize: {
         section: "intakeReview", label: "Tarefas por janela de entrada", unit: "tarefas",
         help: {

@@ -200,6 +200,7 @@ const executionPolicyDefaults = {
     ...[".ssh", ".bb", ".gnupg", ".aws", ".config", ".claude"].map((dir) => join(homedir(), dir)),
     "/etc", "/proc", "/sys", "/dev", "/var/run", "/run/secrets",
   ],
+  intakeTriageMode: "off", intakeTriageConfidenceMin: 0.6, intakeTriageMaxPerCycle: 2, intakeUrgentMaxPerDayPerProject: 3,
 };
 
 function setup(
