@@ -18,6 +18,28 @@ import {
 } from "../engine/capacity-policy";
 import { DEFAULT_EXECUTION_POLICY, GENERIC_INTAKE_DENIED_HOME_SUBDIRS, GENERIC_INTAKE_DENIED_SYSTEM_ROOTS, discoveryProjectSchema, executionPolicyFields, executionPolicySchema, type DiscoveryProjectsConfig } from "../engine/model-catalog";
 import {
+  assertValidPromptTemplateBody,
+  computePromptTemplateSha256,
+  createEmptyStoredPromptTemplates,
+  defaultPromptTemplatesPluginDir,
+  getPromptTemplateSpec,
+  KNOWN_PROMPT_TEMPLATE_IDS,
+  loadPromptTemplateSeed,
+  PROMPT_TEMPLATE_HISTORY_LIMIT,
+  PROMPTS_KV_KEY,
+  PromptTemplateInvalidStateError,
+  PromptTemplateRecordV1Schema,
+  PromptTemplateValidationError,
+  PromptTemplateVersionConflictError,
+  StoredPromptTemplatesV1Schema,
+  UnknownPromptTemplateError,
+  validatePromptTemplateBody,
+  type PromptTemplateHistoryEntryV1,
+  type PromptTemplateRecordV1,
+  type StoredPromptEntryV1,
+  type StoredPromptTemplatesV1,
+} from "../engine/prompt-templates";
+import {
   DEFAULT_GUARD_CONFIG, GuardAuditEventSchema, GuardConfigSchema,
   GuardRulePackIdSchema, sanitizeCommandPreview,
 } from "../guard";
@@ -625,9 +647,24 @@ interface StoredValues {
   "harness:release-train:config": ReleaseTrainStore;
   "harness:profiles": ProfileStoreV1;
   "harness:pending-questions:notified": Record<string, string>;
+  [PROMPTS_KV_KEY]: StoredPromptTemplatesV1;
 }
 
 const profileWriteQueues = new WeakMap<KvLike, Promise<unknown>>();
+const promptWriteQueues = new WeakMap<KvLike, Promise<unknown>>();
+
+function serializePromptWrite<T>(kv: KvLike, op: () => Promise<T>): Promise<T> {
+  const prev = promptWriteQueues.get(kv) ?? Promise.resolve();
+  const run = prev.then(op, op);
+  promptWriteQueues.set(
+    kv,
+    run.then(
+      () => undefined,
+      () => undefined,
+    ),
+  );
+  return run;
+}
 
 export interface HarnessStoreOptions {
   devServerAdapter?: DevServerCommandAdapter;
@@ -635,6 +672,8 @@ export interface HarnessStoreOptions {
   capacityLockTimeoutMs?: number;
   capacityLockStaleMs?: number;
   capacityLock?: CapacityLockAdapter;
+  pluginDir?: string;
+  now?: () => string;
 }
 
 export function createHarnessStore(kv: KvLike, onChanged?: (topic: string) => void, options?: HarnessStoreOptions) {
@@ -645,6 +684,76 @@ export function createHarnessStore(kv: KvLike, onChanged?: (topic: string) => vo
           staleMs: options.capacityLockStaleMs,
         })
       : undefined);
+  const pluginDir = options?.pluginDir ?? defaultPromptTemplatesPluginDir();
+  const nowIso = options?.now ?? (() => new Date().toISOString());
+
+  async function readStoredPrompts(): Promise<StoredPromptTemplatesV1> {
+    const raw = await kv.get(PROMPTS_KV_KEY);
+    if (raw === undefined) return createEmptyStoredPromptTemplates();
+    const parsed = StoredPromptTemplatesV1Schema.safeParse(raw);
+    if (!parsed.success) {
+      throw new PromptTemplateInvalidStateError(
+        parsed.error.issues.map((i) => `${i.path.join(".")}: ${i.message}`).join("; "),
+      );
+    }
+    return parsed.data;
+  }
+
+  async function resolvePromptTemplateUnlocked(id: string, stored?: StoredPromptTemplatesV1): Promise<PromptTemplateRecordV1> {
+    const spec = getPromptTemplateSpec(id);
+    if (!spec) {
+      throw new UnknownPromptTemplateError(id);
+    }
+    const storeState = stored ?? await readStoredPrompts();
+    const entry = storeState.entries[id];
+    if (!entry) {
+      const seed = await loadPromptTemplateSeed(pluginDir, id);
+      return PromptTemplateRecordV1Schema.parse({
+        ...seed,
+        history: [],
+      });
+    }
+    if (entry.id !== id) {
+      throw new PromptTemplateInvalidStateError(`Stored prompt template key mismatch for ${id}`);
+    }
+    const validation = validatePromptTemplateBody(entry.body, spec.requiredPlaceholders);
+    if (!validation.valid) {
+      throw new PromptTemplateInvalidStateError(`Stored prompt template ${id} is invalid: ${validation.message}`);
+    }
+    const expectedSha = computePromptTemplateSha256(entry.body);
+    if (entry.sha256 !== expectedSha) {
+      throw new PromptTemplateInvalidStateError(`Stored prompt template ${id} sha256 mismatch`);
+    }
+    return PromptTemplateRecordV1Schema.parse({
+      id: spec.id,
+      role: spec.role,
+      title: spec.title,
+      body: entry.body,
+      version: entry.version,
+      sha256: entry.sha256,
+      source: entry.source,
+      updatedAt: entry.updatedAt,
+      updatedBy: entry.updatedBy,
+      history: entry.history,
+    });
+  }
+
+  function fitPromptStoreWithinKvLimit(
+    storeState: StoredPromptTemplatesV1,
+    targetId: string,
+  ): StoredPromptTemplatesV1 {
+    const candidate = structuredClone(storeState);
+    while (Buffer.byteLength(JSON.stringify(candidate), "utf8") > KV_VALUE_LIMIT) {
+      const target = candidate.entries[targetId];
+      // Nunca expulsar a versão imediatamente anterior (último elemento do histórico).
+      if (!target || target.history.length <= 1) {
+        const bytes = Buffer.byteLength(JSON.stringify(candidate), "utf8");
+        throw new Error(`Prompt templates store exceeds KV value limit (${bytes} > ${KV_VALUE_LIMIT} bytes).`);
+      }
+      target.history.shift();
+    }
+    return candidate;
+  }
   async function write<Key extends keyof StoredValues>(
     key: Key, topic: string, value: StoredValues[Key],
   ): Promise<StoredValues[Key]> {
@@ -1042,6 +1151,155 @@ export function createHarnessStore(kv: KvLike, onChanged?: (topic: string) => vo
       await kv.set(capacityTelemetryKey(validHostId), record);
       onChanged?.("capacity-telemetry");
       return record;
+    },
+    async getPromptTemplate(id: string): Promise<PromptTemplateRecordV1> {
+      return resolvePromptTemplateUnlocked(id);
+    },
+    async listPromptTemplates(): Promise<PromptTemplateRecordV1[]> {
+      const stored = await readStoredPrompts();
+      const results: PromptTemplateRecordV1[] = [];
+      for (const id of KNOWN_PROMPT_TEMPLATE_IDS) {
+        results.push(await resolvePromptTemplateUnlocked(id, stored));
+      }
+      return results;
+    },
+    async setPromptTemplate(
+      id: string,
+      body: string,
+      expectedVersion: number,
+      opts?: { updatedBy?: string },
+    ): Promise<PromptTemplateRecordV1> {
+      const spec = getPromptTemplateSpec(id);
+      if (!spec) {
+        throw new UnknownPromptTemplateError(id);
+      }
+      if (!Number.isInteger(expectedVersion) || expectedVersion < 0) {
+        throw new PromptTemplateValidationError(
+          "invalid_version",
+          `expectedVersion must be a non-negative integer, got ${String(expectedVersion)}`,
+        );
+      }
+      assertValidPromptTemplateBody(body, spec.requiredPlaceholders);
+      const updatedBy = opts?.updatedBy?.trim() || "owner";
+
+      return serializePromptWrite(kv, async () => {
+        const stored = await readStoredPrompts();
+        const current = await resolvePromptTemplateUnlocked(id, stored);
+        if (current.version !== expectedVersion) {
+          throw new PromptTemplateVersionConflictError(id, expectedVersion, current.version);
+        }
+        const prevSnapshot: PromptTemplateHistoryEntryV1 = {
+          version: current.version,
+          sha256: current.sha256,
+          source: current.source,
+          body: current.body,
+          updatedAt: current.updatedAt,
+          updatedBy: current.updatedBy,
+        };
+        const nextHistory = [...current.history, prevSnapshot].slice(-PROMPT_TEMPLATE_HISTORY_LIMIT);
+        const nextEntry: StoredPromptEntryV1 = {
+          id: spec.id,
+          body,
+          version: current.version + 1,
+          sha256: computePromptTemplateSha256(body),
+          source: "stored",
+          updatedAt: nowIso(),
+          updatedBy,
+          history: nextHistory,
+        };
+        const nextStore = fitPromptStoreWithinKvLimit(
+          StoredPromptTemplatesV1Schema.parse({
+            version: 1,
+            entries: {
+              ...stored.entries,
+              [spec.id]: nextEntry,
+            },
+          }),
+          spec.id,
+        );
+        await write(PROMPTS_KV_KEY, "prompts", nextStore);
+        const persisted = nextStore.entries[spec.id];
+        return PromptTemplateRecordV1Schema.parse({
+          id: spec.id,
+          role: spec.role,
+          title: spec.title,
+          body: persisted.body,
+          version: persisted.version,
+          sha256: persisted.sha256,
+          source: persisted.source,
+          updatedAt: persisted.updatedAt,
+          updatedBy: persisted.updatedBy,
+          history: persisted.history,
+        });
+      });
+    },
+    async resetPromptTemplate(
+      id: string,
+      opts?: { expectedVersion?: number; updatedBy?: string },
+    ): Promise<PromptTemplateRecordV1> {
+      const spec = getPromptTemplateSpec(id);
+      if (!spec) {
+        throw new UnknownPromptTemplateError(id);
+      }
+      if (opts?.expectedVersion !== undefined && (!Number.isInteger(opts.expectedVersion) || opts.expectedVersion < 0)) {
+        throw new PromptTemplateValidationError(
+          "invalid_version",
+          `expectedVersion must be a non-negative integer, got ${String(opts.expectedVersion)}`,
+        );
+      }
+      const updatedBy = opts?.updatedBy?.trim() || "owner";
+
+      return serializePromptWrite(kv, async () => {
+        const seed = await loadPromptTemplateSeed(pluginDir, id);
+        const stored = await readStoredPrompts();
+        const current = await resolvePromptTemplateUnlocked(id, stored);
+        if (opts?.expectedVersion !== undefined && current.version !== opts.expectedVersion) {
+          throw new PromptTemplateVersionConflictError(id, opts.expectedVersion, current.version);
+        }
+        const prevSnapshot: PromptTemplateHistoryEntryV1 = {
+          version: current.version,
+          sha256: current.sha256,
+          source: current.source,
+          body: current.body,
+          updatedAt: current.updatedAt,
+          updatedBy: current.updatedBy,
+        };
+        const nextHistory = [...current.history, prevSnapshot].slice(-PROMPT_TEMPLATE_HISTORY_LIMIT);
+        const nextEntry: StoredPromptEntryV1 = {
+          id: spec.id,
+          body: seed.body,
+          version: current.version + 1,
+          sha256: seed.sha256,
+          source: "default",
+          updatedAt: nowIso(),
+          updatedBy,
+          history: nextHistory,
+        };
+        const nextStore = fitPromptStoreWithinKvLimit(
+          StoredPromptTemplatesV1Schema.parse({
+            version: 1,
+            entries: {
+              ...stored.entries,
+              [spec.id]: nextEntry,
+            },
+          }),
+          spec.id,
+        );
+        await write(PROMPTS_KV_KEY, "prompts", nextStore);
+        const persisted = nextStore.entries[spec.id];
+        return PromptTemplateRecordV1Schema.parse({
+          id: spec.id,
+          role: spec.role,
+          title: spec.title,
+          body: persisted.body,
+          version: persisted.version,
+          sha256: persisted.sha256,
+          source: persisted.source,
+          updatedAt: persisted.updatedAt,
+          updatedBy: persisted.updatedBy,
+          history: persisted.history,
+        });
+      });
     },
   };
 }

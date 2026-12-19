@@ -866,7 +866,7 @@ export function useExecutionPolicyEditor() {
     if (field.safeParse(policy[key]).success) continue;
     if ("minValue" in field) {
       const range = `${field.minValue}–${field.maxValue}`;
-      errors[key] = key === "intakeConfidenceMin"
+      errors[key] = key === "intakeConfidenceMin" || key === "intakeTriageConfidenceMin"
         ? t(`Enter a number in the range ${range}.`, `Introduza um número no intervalo ${range}.`)
         : t(`Enter an integer in the range ${range}.`, `Introduza um número inteiro no intervalo ${range}.`);
     } else if (key === "genericIntakeCutoffAt") {
@@ -879,6 +879,8 @@ export function useExecutionPolicyEditor() {
       errors[key] = t("Enter a non-empty valid label.", "Introduza uma etiqueta válida e não vazia.");
     } else if (key === "genericIntakeOrder") {
       errors[key] = t("Choose a valid ordering option.", "Escolha uma ordem válida da lista.");
+    } else if (key === "intakeTriageMode") {
+      errors[key] = t("Choose a valid triage mode.", "Escolha um modo de classificação válido.");
     }
   }
   if (!errors.batchMinTasks && !errors.batchMaxTasks && policy.batchMaxTasks < policy.batchMinTasks) {

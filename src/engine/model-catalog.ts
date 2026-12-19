@@ -18,6 +18,9 @@ export const GENERIC_INTAKE_ORDER_VALUES = [
 ] as const;
 export type GenericIntakeOrder = (typeof GENERIC_INTAKE_ORDER_VALUES)[number];
 
+export const INTAKE_TRIAGE_MODE_VALUES = ["off", "shadow", "apply"] as const;
+export type IntakeTriageMode = (typeof INTAKE_TRIAGE_MODE_VALUES)[number];
+
 const STRICT_ISO_DATE_TIME_RE =
   /^\d{4}-\d{2}-\d{2}(?:T\d{2}:\d{2}(?::\d{2}(?:\.\d{1,3})?)?(?:Z|[+-]\d{2}:\d{2}))?$/;
 
@@ -207,6 +210,11 @@ export const executionPolicyFields = z.strictObject({
       const missingSystem = DEFAULT_GENERIC_INTAKE_DENIED_ROOTS.filter((root) => !canonical.includes(root));
       return [...new Set([...canonical, ...missingSystem])];
     }),
+
+  intakeTriageMode: z.enum(INTAKE_TRIAGE_MODE_VALUES),
+  intakeTriageConfidenceMin: z.number().min(0.3).max(0.95),
+  intakeTriageMaxPerCycle: z.int().min(1).max(10),
+  intakeUrgentMaxPerDayPerProject: z.int().min(0).max(50),
 });
 
 export const executionPolicySchema = executionPolicyFields.refine(
@@ -263,6 +271,11 @@ export const DEFAULT_EXECUTION_POLICY: Readonly<ExecutionPolicy> = {
   genericIntakeMaxPerCycle: 2,
   genericIntakeAllowedRoots: [],
   genericIntakeDeniedRoots: [...DEFAULT_GENERIC_INTAKE_DENIED_ROOTS],
+
+  intakeTriageMode: "off",
+  intakeTriageConfidenceMin: 0.6,
+  intakeTriageMaxPerCycle: 2,
+  intakeUrgentMaxPerDayPerProject: 3,
 };
 
 export type ExecutionPolicySource = "default" | "stored";
