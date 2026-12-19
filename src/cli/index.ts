@@ -9,6 +9,7 @@ import { z } from "zod";
 import { AttentionKindSchema, AttentionSeveritySchema, type AttentionItem, type AttentionOption } from "../attention";
 import { normalizeExcludedProviders, profileIdSchema } from "../engine";
 import { executionPolicyFields } from "../engine/model-catalog";
+import { PROMPT_TEMPLATE_MAX_BYTES } from "../engine/prompt-templates";
 import { SkillsRequestV1Schema, SkillsResultV1Schema } from "../engine/skill-policy";
 import { ReceiptUnitReviewSchema } from "../auditor";
 import { DispatchManifestSchema } from "../dispatch/types";
@@ -48,7 +49,7 @@ export interface HarnessCliDeps {
     "release_train_bisect" | "release_train_sync_local" |
     "profiles_get" | "profiles_update" | "skills_resolve">
     & Partial<CapacityService>
-    & Partial<Pick<Service, "nodes_status" | "nodes_config_get" | "nodes_config_upsert" | "deliveryRouting">>;
+    & Partial<Pick<Service, "nodes_status" | "nodes_config_get" | "nodes_config_upsert" | "deliveryRouting" | "prompts_list" | "prompts_get" | "prompts_set" | "prompts_reset">>;
   fs?: {
     readFile?(path: string, encoding: "utf8"): Promise<string>;
     readdir?(path: string): Promise<string[]>;
@@ -82,6 +83,10 @@ const commands = [
   { name: "templates cascade", summary: "Set a model cascade list, or reset to the seed", usage: "bb harness templates cascade <worker|reserve|reviewer> --set \"<id>[:off|:on][:effort=<v>][:tier=<v>],...\" [--json] | bb harness templates cascade reset [--json]" },
   { name: "templates projects", summary: "List, set, delete or reset discovery-loop projects (auto-discovered from BB Tasks and BB)", usage: "bb harness templates projects [--json] | bb harness templates projects set <PREFIX> [--enabled true|false] [--bb-project <id>] [--repo <path>] [--verify-cmd <cmd>] [--note <text>] [--json] | bb harness templates projects delete <PREFIX> [--json] | bb harness templates projects reset [--json]" },
   { name: "templates reset", summary: "Restore the execution policy defaults", usage: "bb harness templates reset [--json]" },
+  { name: "prompts", summary: "List editable prompt templates", usage: "bb harness prompts [--json]" },
+  { name: "prompts show", summary: "Show a prompt template body and metadata", usage: "bb harness prompts show <id> [--json]" },
+  { name: "prompts set", summary: "Update a prompt template from a file with version check", usage: "bb harness prompts set <id> --file <path> --expected-version <n> [--json]" },
+  { name: "prompts reset", summary: "Reset a prompt template to its packaged seed", usage: "bb harness prompts reset <id> [--json]" },
   { name: "guard status", summary: "Show guard mode, packs and audit totals", usage: "bb harness guard status [--json]" },
   { name: "guard mode", summary: "Set guard mode", usage: "bb harness guard mode <advisory|enforce> [--confirm] [--json]" },
   { name: "guard check", summary: "Evaluate and audit a command without executing it", usage: 'bb harness guard check "<command>" [--json]' },
@@ -232,6 +237,8 @@ const optionDefinitions = {
   "input-file": { type: "string" },
   node: { type: "string" },
   "nodes-json": { type: "string" },
+  file: { type: "string" },
+  "expected-version": { type: "string" },
 } as const;
 const MAX_SKILLS_REQUEST_JSON_BYTES = 64_000;
 const MAX_CAPACITY_JSON_BYTES = 64_000;
@@ -322,6 +329,52 @@ async function readPlanFile(path: string, io: HarnessCliDeps["fs"]) {
   } finally {
     await file.close();
   }
+}
+
+async function readPromptFile(path: string, io: HarnessCliDeps["fs"]) {
+  rejectSensitivePlanPath(path);
+  const checkSize = (size: number) => {
+    if (size > PROMPT_TEMPLATE_MAX_BYTES) {
+      throw makeCodedError("body_too_large", `Prompt file must be at most ${PROMPT_TEMPLATE_MAX_BYTES} bytes.`);
+    }
+  };
+  const checkRegular = (info: { size: number; isFile(): boolean }) => {
+    if (!info.isFile()) throw makeCodedError("invalid_input", "Prompt path must be a regular file.");
+    checkSize(info.size);
+  };
+  let content: string;
+  if (io?.readFile) {
+    const info = await (io.stat?.(path) ?? fs.stat(path).catch((error: NodeJS.ErrnoException) => {
+      if (error.code !== "ENOENT") throw error;
+      return undefined;
+    }));
+    if (info) checkRegular(info);
+    content = await io.readFile(path, "utf8");
+    checkSize(Buffer.byteLength(content, "utf8"));
+  } else {
+    const target = await fs.realpath(path);
+    rejectSensitivePlanPath(target);
+    checkRegular(await (io?.stat?.(target) ?? fs.stat(target)));
+    const file = await fs.open(target, constants.O_RDONLY | constants.O_NONBLOCK | constants.O_NOFOLLOW);
+    try {
+      checkRegular(await file.stat());
+      const bytes = Buffer.alloc(PROMPT_TEMPLATE_MAX_BYTES + 1);
+      let size = 0;
+      while (size < bytes.length) {
+        const { bytesRead } = await file.read(bytes, size, bytes.length - size, null);
+        if (bytesRead === 0) break;
+        size += bytesRead;
+      }
+      checkSize(size);
+      content = bytes.toString("utf8", 0, size);
+    } finally {
+      await file.close();
+    }
+  }
+  if (SECRET_IN_REQUEST_RE.test(content)) {
+    throw makeCodedError("secret_detected", "Refusing prompt file containing secret-like material.");
+  }
+  return content;
 }
 
 function formatIntegrations(integrations: Awaited<ReturnType<Service["get_overview"]>>["integrations"]) {
@@ -533,10 +586,15 @@ export async function runHarnessCli(
     if (values.help || command === undefined || command === "help") return reply({ help }, help);
     const group = ["plan", "guard", "skills", "attention", "watchdog", "compliance", "release-train", "capacity", "nodes"].includes(command)
       || (command === "templates" && args.length > 0)
+      || (command === "prompts" && args.length > 0)
       || (command === "dispatch" && args[0] === "harvest");
     const rawVerb = group ? `${command} ${args.shift() ?? ""}` : command;
-    // "templates policy" is the documented alias of "templates set".
-    const verb = rawVerb === "templates policy" ? "templates set" : rawVerb;
+    // "templates policy" is the documented alias of "templates set"; "prompts list" aliases "prompts".
+    const verb = rawVerb === "templates policy"
+      ? "templates set"
+      : rawVerb === "prompts list"
+        ? "prompts"
+        : rawVerb;
     const projectsAction = verb === "templates projects" ? args.shift() : undefined;
     const spec = commands.find(({ name }) => name === verb);
     if (!spec) return fail(`Unknown command: ${verb}. Run bb harness help.`);
@@ -547,6 +605,7 @@ export async function runHarnessCli(
       "triage", "plan validate", "plan assign", "guard mode", "guard check",
       "attention resolve", "dispatch", "compliance review", "compliance archive",
       "compliance close", "templates dual-review", "templates cascade",
+      "prompts show", "prompts set", "prompts reset",
       "release-train set", "release-train reset", "release-train flush",
       "release-train pause", "release-train resume", "release-train exclude", "release-train promote",
     ].includes(verb);
@@ -1370,6 +1429,52 @@ export async function runHarnessCli(
         const nodes = z.array(NodeConfigInputSchema).parse(decoded);
         const result = await service.nodes_config_upsert({ expectedRevision, nodes });
         return reply(result, `Updated nodes config to revision ${result.revision} (${result.nodes.length} node(s)).`);
+      }
+      case "prompts": {
+        if (!service.prompts_list) return fail("Prompt templates service is not enabled on this host.", "prompts_unavailable");
+        const result = await service.prompts_list(null);
+        return reply(result, [
+          `Prompt templates: ${result.prompts.length}`,
+          ...result.prompts.map((item) =>
+            `  ${item.id}: v${item.version} (${item.source}, sha256=${item.sha256.slice(0, 12)}, updatedAt=${item.updatedAt ?? "never"})`),
+        ].join("\n"));
+      }
+      case "prompts show": {
+        if (!service.prompts_get) return fail("Prompt templates service is not enabled on this host.", "prompts_unavailable");
+        const result = await service.prompts_get({ id: args[0] });
+        return reply(result, [
+          `Prompt: ${result.id}`,
+          `Version: ${result.version} (${result.source})`,
+          `SHA-256: ${result.sha256}`,
+          `Updated: ${result.updatedAt ?? "never"}`,
+          "",
+          result.body,
+        ].join("\n"));
+      }
+      case "prompts set": {
+        if (!service.prompts_set) return fail("Prompt templates service is not enabled on this host.", "prompts_unavailable");
+        const fileFlag = values.file?.trim();
+        if (!fileFlag) return fail("prompts set requires --file <path>.", "invalid_input");
+        const expectedVersion = parseNonNegativeIntFlag(values["expected-version"], "--expected-version");
+        const body = await readPromptFile(resolve(cwd ?? process.cwd(), fileFlag), fileSystem);
+        const result = await service.prompts_set({
+          id: args[0],
+          body,
+          expectedVersion,
+          updatedBy: "cli",
+        });
+        return reply(
+          result,
+          `Updated prompt ${result.id} to v${result.version} (${result.source}, sha256=${result.sha256.slice(0, 12)}).`,
+        );
+      }
+      case "prompts reset": {
+        if (!service.prompts_reset) return fail("Prompt templates service is not enabled on this host.", "prompts_unavailable");
+        const result = await service.prompts_reset({ id: args[0], updatedBy: "cli" });
+        return reply(
+          result,
+          `Reset prompt ${result.id} to default seed at v${result.version} (${result.source}, sha256=${result.sha256.slice(0, 12)}).`,
+        );
       }
       case "doctor": {
         const [health, skills, manifest] = await Promise.all([
