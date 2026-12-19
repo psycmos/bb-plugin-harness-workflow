@@ -745,7 +745,8 @@ export function createHarnessStore(kv: KvLike, onChanged?: (topic: string) => vo
     const candidate = structuredClone(storeState);
     while (Buffer.byteLength(JSON.stringify(candidate), "utf8") > KV_VALUE_LIMIT) {
       const target = candidate.entries[targetId];
-      if (!target || target.history.length === 0) {
+      // Nunca expulsar a versão imediatamente anterior (último elemento do histórico).
+      if (!target || target.history.length <= 1) {
         const bytes = Buffer.byteLength(JSON.stringify(candidate), "utf8");
         throw new Error(`Prompt templates store exceeds KV value limit (${bytes} > ${KV_VALUE_LIMIT} bytes).`);
       }

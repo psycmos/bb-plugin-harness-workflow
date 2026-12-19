@@ -162,6 +162,30 @@ describe("prompt templates store (HAR-646 P2)", () => {
     expect(latest.history[latest.history.length - 1]?.version).toBe(13);
   });
 
+  it("never evicts the immediate predecessor when the KV byte limit is hit", async () => {
+    const kv = createMemoryKv();
+    const store = createHarnessStore(kv);
+    // Control chars serialise as 6 bytes each in JSON: ~192KB per body, two bodies exceed the KV limit.
+    const heavy = (tag: string) => `{{TASK}}${tag}${"\u0001".repeat(31 * 1024)}`;
+    const first = await store.setPromptTemplate("triager.intake", heavy("a"), 0);
+    expect(first.version).toBe(1);
+    await expect(store.setPromptTemplate("triager.intake", heavy("b"), 1)).rejects.toThrow(/KV value limit/);
+    const after = await store.getPromptTemplate("triager.intake");
+    expect(after.version).toBe(1);
+
+    // Moderate bodies: oldest entries are trimmed but the predecessor always survives.
+    const kv2 = createMemoryKv();
+    const store2 = createHarnessStore(kv2);
+    const mid = (n: number) => `{{TASK}}${n}${"\"".repeat(30 * 1024)}`;
+    let version = 0;
+    for (let n = 1; n <= 8; n += 1) {
+      const rec = await store2.setPromptTemplate("triager.intake", mid(n), version);
+      version = rec.version;
+      expect(rec.history.length).toBeGreaterThanOrEqual(1);
+      expect(rec.history[rec.history.length - 1]?.version).toBe(version - 1);
+    }
+  });
+
   it("rejects unknown template ids on get, set, and reset", async () => {
     const kv = createMemoryKv();
     const store = createHarnessStore(kv);
