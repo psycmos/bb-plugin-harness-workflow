@@ -54,6 +54,79 @@ export function isCleanAbsoluteRootPath(value: string): boolean {
   return normalizeGenericIntakeRootPath(value) !== null;
 }
 
+export const GENERIC_INTAKE_DENIED_HOME_SUBDIRS = [
+  ".ssh",
+  ".bb",
+  ".gnupg",
+  ".aws",
+  ".config",
+  ".claude",
+] as const;
+
+export const GENERIC_INTAKE_DENIED_SYSTEM_ROOTS = [
+  "/etc",
+  "/proc",
+  "/sys",
+  "/dev",
+  "/var/run",
+  "/run/secrets",
+] as const;
+
+function normalizePosixHomeDir(home: string | null | undefined): string | null {
+  if (typeof home !== "string" || !home.startsWith("/") || home.includes("\\") || /[\x00-\x1f\x7f]/.test(home)) {
+    return null;
+  }
+  return home.replace(/\/+$/, "") || "/";
+}
+
+/** Lista negra base (HAR-695), pura e segura para o browser (sem módulos Node).
+ * No servidor, `getHostGenericIntakeDeniedRoots()` constrói as raízes da home com `node:os.homedir()` e `node:path.join()`. */
+export function buildGenericIntakeDeniedRoots(home: string | null = null): string[] {
+  const normalizedHome = normalizePosixHomeDir(home);
+  const homeRoots = normalizedHome
+    ? GENERIC_INTAKE_DENIED_HOME_SUBDIRS.map((dir) => (normalizedHome === "/" ? `/${dir}` : `${normalizedHome}/${dir}`))
+    : [];
+  return [...homeRoots, ...GENERIC_INTAKE_DENIED_SYSTEM_ROOTS];
+}
+
+/** Raízes de sistema portáteis (sempre disponíveis mesmo no browser antes do estado do servidor). */
+export const DEFAULT_GENERIC_INTAKE_DENIED_ROOTS: readonly string[] = Object.freeze([
+  ...GENERIC_INTAKE_DENIED_SYSTEM_ROOTS,
+]);
+
+const GENERIC_INTAKE_SECRET_SEGMENT_RE =
+  /^(?:\.ssh|\.gnupg|\.aws|\.bb|secrets|\.env(?:\.[\w.-]*)?|\.credentials\.json|auth\.json|hosts\.yml)$/i;
+
+/** Raiz negada: caminho POSIX absoluto limpo (sem "." nem ".."), qualquer profundidade excepto "/". */
+export function canonicalDeniedRoot(value: string): string | null {
+  const trimmed = value.trim();
+  if (!trimmed || /[\x00-\x1f\x7f]/.test(trimmed) || !trimmed.startsWith("/") || trimmed.includes("\\")) return null;
+  const rawSegments = trimmed.split("/");
+  if (rawSegments.some((seg) => seg === "." || seg === "..")) return null;
+  const segments = rawSegments.filter(Boolean);
+  if (segments.length < 1) return null;
+  return `/${segments.join("/")}`;
+}
+
+/** Caminho coberto pela lista negra (base + extras), por segmento secreto ou pela própria home/raízes de topo. */
+export function isDeniedGenericIntakePath(
+  canonicalPath: string,
+  extraDeniedRoots: readonly string[] = [],
+  home: string | null = null,
+): boolean {
+  if (!canonicalPath.startsWith("/")) return true;
+  const segments = canonicalPath.split("/").filter(Boolean);
+  if (segments.length === 0) return true;
+  const normalizedHome = normalizePosixHomeDir(home);
+  if (canonicalPath === "/home" || (normalizedHome !== null && canonicalPath === normalizedHome)) return true;
+  if (segments.some((seg) => GENERIC_INTAKE_SECRET_SEGMENT_RE.test(seg))) return true;
+  for (const denied of [...buildGenericIntakeDeniedRoots(normalizedHome), ...extraDeniedRoots]) {
+    if (denied === "/") return true;
+    if (canonicalPath === denied || canonicalPath.startsWith(`${denied}/`)) return true;
+  }
+  return false;
+}
+
 export const executionPolicyFields = z.strictObject({
   dualReview: z.boolean(),
   dualReviewOnRework: z.boolean(),
@@ -120,6 +193,20 @@ export const executionPolicyFields = z.strictObject({
         .refine(isCleanAbsoluteRootPath, "Cada raiz em genericIntakeAllowedRoots tem de ser um caminho absoluto sem '..'"),
     )
     .transform((items) => [...new Set(items)]),
+  genericIntakeDeniedRoots: z
+    .array(
+      z
+        .string()
+        .trim()
+        .min(1, "Cada raiz em genericIntakeDeniedRoots não pode ficar vazia")
+        .refine((value) => canonicalDeniedRoot(value) !== null, "Cada raiz em genericIntakeDeniedRoots tem de ser um caminho absoluto sem '..'"),
+    )
+    // Invariante aditiva: preserva a ordem recebida (ex.: raízes da home vindas do servidor) e garante as raízes de sistema.
+    .transform((items) => {
+      const canonical = items.map((item) => canonicalDeniedRoot(item)!);
+      const missingSystem = DEFAULT_GENERIC_INTAKE_DENIED_ROOTS.filter((root) => !canonical.includes(root));
+      return [...new Set([...canonical, ...missingSystem])];
+    }),
 });
 
 export const executionPolicySchema = executionPolicyFields.refine(
@@ -175,6 +262,7 @@ export const DEFAULT_EXECUTION_POLICY: Readonly<ExecutionPolicy> = {
   genericIntakeCutoffAt: null,
   genericIntakeMaxPerCycle: 2,
   genericIntakeAllowedRoots: [],
+  genericIntakeDeniedRoots: [...DEFAULT_GENERIC_INTAKE_DENIED_ROOTS],
 };
 
 export type ExecutionPolicySource = "default" | "stored";

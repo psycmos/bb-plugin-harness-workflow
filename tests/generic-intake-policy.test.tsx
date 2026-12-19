@@ -2,16 +2,16 @@
 import { execFileSync } from "node:child_process";
 import { existsSync, mkdtempSync, rmSync } from "node:fs";
 import { homedir, tmpdir } from "node:os";
-import { join } from "node:path";
+import { dirname, join } from "node:path";
 import { pathToFileURL } from "node:url";
 import { cleanup, fireEvent, within } from "@testing-library/react";
 import { renderSlot } from "@get-bb/plugin-sdk/testing/app";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { runHarnessCli } from "../src/cli/index";
-import { DEFAULT_EXECUTION_POLICY, executionPolicyFields } from "../src/engine/model-catalog";
+import { buildGenericIntakeDeniedRoots, DEFAULT_EXECUTION_POLICY, executionPolicyFields } from "../src/engine/model-catalog";
 import { getMessages } from "../src/i18n";
 import { createHarnessStore } from "../src/server/storage";
-import { createHarnessService } from "../server";
+import { createHarnessService, getHostGenericIntakeDeniedRoots } from "../server";
 import { ParametersTab } from "../src/ui/ParametersTab";
 import { HarnessProvider, type TeamResult } from "../src/ui/shared";
 
@@ -87,7 +87,9 @@ afterEach(() => {
 
 describe("BBP-182 · entrada genérica (genericIntake*) nas definições do plugin", () => {
   it("1. omissões do plugin são idênticas às da ponte do harness (templates-bridge.mjs) e a via arranca desligada", async () => {
-    const policy = DEFAULT_EXECUTION_POLICY as Record<string, unknown>;
+    const { service } = makeService();
+    const team = (await service.team_get(null)) as unknown as { executionPolicy: Record<string, unknown> };
+    const policy = team.executionPolicy;
     expect(policy.genericIntakeEnabled).toBe(false);
     expect(policy.genericIntakeStatuses).toEqual(["todo"]);
     expect(policy.genericIntakeLabel).toBe("loop:elegivel");
@@ -95,6 +97,7 @@ describe("BBP-182 · entrada genérica (genericIntake*) nas definições do plug
     expect(policy.genericIntakeCutoffAt).toBeNull();
     expect(policy.genericIntakeMaxPerCycle).toBe(2);
     expect(policy.genericIntakeAllowedRoots).toEqual([]);
+    expect(policy.genericIntakeDeniedRoots).toEqual(getHostGenericIntakeDeniedRoots());
 
     const bridgePath = resolveHarnessBridgePath();
     expect(existsSync(bridgePath)).toBe(true);
@@ -103,12 +106,25 @@ describe("BBP-182 · entrada genérica (genericIntake*) nas definições do plug
       const bridgeGenericKeys = Object.keys(bridgeDefaults)
         .filter((k) => k.startsWith("genericIntake"))
         .sort();
-      const pluginGenericKeys = Object.keys(policy)
+      const pluginSchemaKeys = Object.keys(DEFAULT_EXECUTION_POLICY)
         .filter((k) => k.startsWith("genericIntake"))
         .sort();
-      expect(pluginGenericKeys).toEqual(bridgeGenericKeys);
+      const pluginRuntimeKeys = Object.keys(policy)
+        .filter((k) => k.startsWith("genericIntake"))
+        .sort();
+      expect(pluginSchemaKeys).toEqual(bridgeGenericKeys);
+      expect(pluginRuntimeKeys).toEqual(bridgeGenericKeys);
+      const bridgeDenied = bridgeDefaults.genericIntakeDeniedRoots as string[];
+      const bridgeHome = dirname(bridgeDenied[0]!);
       for (const key of bridgeGenericKeys) {
-        expect(policy[key]).toEqual(bridgeDefaults[key]);
+        if (key === "genericIntakeDeniedRoots") {
+          expect(getHostGenericIntakeDeniedRoots(bridgeHome)).toEqual(bridgeDenied);
+          if (homedir() === bridgeHome) {
+            expect(policy[key]).toEqual(bridgeDenied);
+          }
+        } else {
+          expect(policy[key]).toEqual(bridgeDefaults[key]);
+        }
       }
     }
   });
@@ -248,6 +264,7 @@ describe("BBP-182 · entrada genérica (genericIntake*) nas definições do plug
       "genericIntakeCutoffAt",
       "genericIntakeMaxPerCycle",
       "genericIntakeAllowedRoots",
+      "genericIntakeDeniedRoots",
     ];
     for (const key of requiredFields) {
       expect(params[key], `falta tradução PT para ${key}`).toBeDefined();
@@ -256,14 +273,15 @@ describe("BBP-182 · entrada genérica (genericIntake*) nas definições do plug
       expect(params[key]!.help.alerts).toMatch(/recomendad/i);
     }
 
-    // Verifica renderização no separador de parâmetros
+    const hostDeniedRoots = getHostGenericIntakeDeniedRoots();
+    // Verifica renderização no separador de parâmetros com as raízes do anfitrião vindas do servidor
     const fakeTeam: TeamResult = {
       activeTemplateId: "balanced",
       roleOverrides: {},
       models: [],
       templates: [],
       roleGuide: [],
-      executionPolicy: { ...DEFAULT_EXECUTION_POLICY },
+      executionPolicy: { ...DEFAULT_EXECUTION_POLICY, genericIntakeDeniedRoots: hostDeniedRoots },
       effectivePolicy: {
         triager: { id: "m1", label: "M1" },
         coordinator: { id: "m1", label: "M1" },
@@ -292,6 +310,9 @@ describe("BBP-182 · entrada genérica (genericIntake*) nas definições do plug
       const label = params[key]!.label;
       expect(within(tab).getByText(label)).toBeTruthy();
     }
+    // Confirma que a UI exibe as 12 raízes negadas do anfitrião devolvidas pelo servidor sem perder nem reordenar
+    const deniedInput = within(tab).getByRole("textbox", { name: params.genericIntakeDeniedRoots!.label }) as HTMLTextAreaElement;
+    expect(deniedInput.value.split("\n")).toEqual(hostDeniedRoots);
     // Abre a ajuda de genericIntakeEnabled e confirma o texto simples
     const helpBtn = within(tab).getByRole("button", { name: new RegExp(params.genericIntakeEnabled!.label, "i") });
     fireEvent.click(helpBtn);
@@ -414,5 +435,120 @@ describe("BBP-182 · entrada genérica (genericIntake*) nas definições do plug
         ).toEqual(expectedVal);
       }
     }
+  });
+
+  it("6b. HAR-810: servidor constrói as 12 raízes com node:os.homedir() e node:path.join() sem HOME, com HOME=/ e com USERPROFILE sintético", async () => {
+    const subdirs = [".ssh", ".bb", ".gnupg", ".aws", ".config", ".claude"];
+    const systemRoots = ["/etc", "/proc", "/sys", "/dev", "/var/run", "/run/secrets"];
+    const savedHome = process.env.HOME;
+    const savedProfile = process.env.USERPROFILE;
+    try {
+      // Caso 1: sem HOME nem USERPROFILE (lê a home real do sistema via os.homedir())
+      delete process.env.HOME;
+      delete process.env.USERPROFILE;
+      const homeUnset = homedir();
+      const rootsUnset = getHostGenericIntakeDeniedRoots();
+      expect(rootsUnset).toEqual([...subdirs.map((d) => join(homeUnset, d)), ...systemRoots]);
+      const { service: svcUnset } = makeService();
+      const teamUnset = (await svcUnset.team_get(null)) as unknown as {
+        executionPolicy: { genericIntakeDeniedRoots: string[] };
+      };
+      expect(teamUnset.executionPolicy.genericIntakeDeniedRoots).toEqual(rootsUnset);
+
+      // Caso 2: HOME=/ e sem USERPROFILE (home POSIX raiz)
+      process.env.HOME = "/";
+      delete process.env.USERPROFILE;
+      const homeSlash = homedir();
+      expect(homeSlash).toBe("/");
+      const rootsSlash = getHostGenericIntakeDeniedRoots();
+      expect(rootsSlash).toEqual([...subdirs.map((d) => join(homeSlash, d)), ...systemRoots]);
+      expect(rootsSlash).toHaveLength(12);
+      const { service: svcSlash } = makeService();
+      const teamSlash = (await svcSlash.team_get(null)) as unknown as {
+        executionPolicy: { genericIntakeDeniedRoots: string[] };
+      };
+      expect(teamSlash.executionPolicy.genericIntakeDeniedRoots).toEqual(rootsSlash);
+
+      // Caso 3: sem HOME e com USERPROFILE sintético (em POSIX os.homedir() ignora USERPROFILE)
+      delete process.env.HOME;
+      process.env.USERPROFILE = "/synthetic/profile";
+      const homeWithProfile = homedir();
+      const rootsWithProfile = getHostGenericIntakeDeniedRoots();
+      expect(rootsWithProfile).toEqual([...subdirs.map((d) => join(homeWithProfile, d)), ...systemRoots]);
+      expect(rootsWithProfile).toHaveLength(12);
+
+      // Helper puro (browser-safe) aceita home "/" explicitamente e devolve apenas raízes de sistema com null
+      expect(buildGenericIntakeDeniedRoots("/")).toEqual([...subdirs.map((d) => `/${d}`), ...systemRoots]);
+      expect(buildGenericIntakeDeniedRoots(null)).toEqual(systemRoots);
+    } finally {
+      if (savedHome !== undefined) process.env.HOME = savedHome;
+      else delete process.env.HOME;
+      if (savedProfile !== undefined) process.env.USERPROFILE = savedProfile;
+      else delete process.env.USERPROFILE;
+    }
+  });
+
+  it("7. HAR-695: genericIntakeDeniedRoots acrescenta (nunca remove), recusa inválidos e bloqueia raízes permitidas cobertas", async () => {
+    const { service } = makeService();
+    const base = getHostGenericIntakeDeniedRoots();
+    expect(base).toEqual(expect.arrayContaining([join(homedir(), ".ssh"), join(homedir(), ".bb"), "/etc", "/proc", "/run/secrets"]));
+
+    const extraDir = makeTempDir("har695-denied-");
+    const saved = await service.team_set_execution_policy({ genericIntakeDeniedRoots: [`${extraDir}/vedada`] } as never);
+    expect(saved.executionPolicy.genericIntakeDeniedRoots).toEqual([...base, `${extraDir}/vedada`]);
+
+    // Enviar lista vazia nunca remove as raízes base
+    const shrunk = await service.team_set_execution_policy({ genericIntakeDeniedRoots: [] } as never);
+    expect(shrunk.executionPolicy.genericIntakeDeniedRoots).toEqual([...base]);
+
+    await expect(service.team_set_execution_policy({ genericIntakeDeniedRoots: ["relativo"] } as never)).rejects.toThrow(/absolut|absolute/i);
+    await expect(service.team_set_execution_policy({ genericIntakeDeniedRoots: [`${extraDir}/../x`] } as never)).rejects.toThrow(/\.\.|absolut|absolute/i);
+
+    // Raiz permitida coberta pela lista negra (extra) ou por segmento secreto é recusada
+    await service.team_set_execution_policy({ genericIntakeDeniedRoots: [`${extraDir}/vedada`] } as never);
+    await expect(
+      service.team_set_execution_policy({ genericIntakeAllowedRoots: [`${extraDir}/vedada/sub`] } as never),
+    ).rejects.toThrow(/negra/i);
+    await expect(
+      service.team_set_execution_policy({ genericIntakeAllowedRoots: [join(extraDir, ".ssh", "chaves")] } as never),
+    ).rejects.toThrow(/negra/i);
+
+    // Paridade com a ponte: mesma união
+    const bridge = callHarnessBridge(resolveHarnessBridgePath(), [{ genericIntakeDeniedRoots: [`${extraDir}/vedada`] }]);
+    const bridgeHome = dirname((bridge.defaults.genericIntakeDeniedRoots as string[])[0]!);
+    expect(bridge.results[0]!.policy.genericIntakeDeniedRoots).toEqual([
+      ...getHostGenericIntakeDeniedRoots(bridgeHome),
+      `${extraDir}/vedada`,
+    ]);
+  });
+
+  it("8. HAR-695: CLI templates set genericIntakeDeniedRoots grava a união", async () => {
+    const { service } = makeService();
+    const extraDir = makeTempDir("har695-cli-");
+    const out = await runHarnessCli(["templates", "set", "genericIntakeDeniedRoots", `${extraDir}/a,${extraDir}/b`, "--json"], { service, pluginDir: process.cwd() });
+    expect(out.exitCode).toBe(0);
+    const policy = ((await service.team_get(null)) as unknown as { executionPolicy: { genericIntakeDeniedRoots: string[] } }).executionPolicy.genericIntakeDeniedRoots;
+    expect(policy).toEqual([...getHostGenericIntakeDeniedRoots(), `${extraDir}/a`, `${extraDir}/b`]);
+  });
+
+  it("9. HAR-810 v2: hidratação em storage.ts parte das 12 raízes do anfitrião (vazio, legado, inválido, tentativa de remover)", async () => {
+    const host = getHostGenericIntakeDeniedRoots();
+    expect(host).toHaveLength(12);
+    const hydrate = async (stored: unknown) => {
+      const kv = memoryKv();
+      if (stored !== undefined) await kv.set("harness:team", stored);
+      const team = await createHarnessStore(kv, vi.fn()).getTeam();
+      return team.executionPolicy.genericIntakeDeniedRoots;
+    };
+    // estado vazio
+    expect(await hydrate(undefined)).toEqual(host);
+    // estado legado sem genericIntakeDeniedRoots
+    expect(await hydrate({ activeTemplateId: "balanced", roleOverrides: {}, executionPolicy: {} })).toEqual(host);
+    // valor inválido recua para as 12 raízes
+    expect(await hydrate({ activeTemplateId: "balanced", roleOverrides: {}, executionPolicy: { genericIntakeDeniedRoots: "nope" } })).toEqual(host);
+    // tentativa de remover raízes da home: continua com as 12 (união aditiva)
+    const reduced = await hydrate({ activeTemplateId: "balanced", roleOverrides: {}, executionPolicy: { genericIntakeDeniedRoots: ["/etc"] } });
+    expect(reduced).toEqual(host);
+    for (const r of host) expect(reduced).toContain(r);
   });
 });
