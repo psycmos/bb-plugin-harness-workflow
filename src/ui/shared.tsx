@@ -871,7 +871,7 @@ export function useExecutionPolicyEditor() {
         : t(`Enter an integer in the range ${range}.`, `Introduza um número inteiro no intervalo ${range}.`);
     } else if (key === "genericIntakeCutoffAt") {
       errors[key] = t("Enter a valid ISO-8601 date/time or leave blank.", "Introduza uma data/hora ISO-8601 válida ou deixe vazio.");
-    } else if (key === "genericIntakeAllowedRoots") {
+    } else if (key === "genericIntakeAllowedRoots" || key === "genericIntakeDeniedRoots") {
       errors[key] = t("Each folder must be an absolute path without '..'.", "Cada pasta tem de ser um caminho absoluto sem '..'.");
     } else if (key === "genericIntakeStatuses") {
       errors[key] = t("Select at least one valid status.", "Escolha pelo menos um estado válido.");

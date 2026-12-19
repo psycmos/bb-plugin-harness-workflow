@@ -34,7 +34,7 @@ import {
   type CatalogModel, type Tier,
 } from "./src/engine";
 import {
-  DEFAULT_EXECUTION_POLICY, discoveryProjectInputSchema, discoveryProjectSchema, executionPolicyFields, executionPolicySchema, isOrchestratorAliasModel, isUnversionedAliasModel, normalizeGenericIntakeRootPath,
+  DEFAULT_EXECUTION_POLICY, discoveryProjectInputSchema, discoveryProjectSchema, executionPolicyFields, executionPolicySchema, GENERIC_INTAKE_DENIED_HOME_SUBDIRS, GENERIC_INTAKE_DENIED_SYSTEM_ROOTS, isOrchestratorAliasModel, isUnversionedAliasModel, normalizeGenericIntakeRootPath, isDeniedGenericIntakePath, canonicalDeniedRoot, type ExecutionPolicy,
 } from "./src/engine/model-catalog";
 import { cascadeEntrySchema, CASCADE_LISTS, cascadesSchema, effectiveCascades, MAX_CASCADE_ENTRIES, resolveCascadeEntries, seedCascades, type CascadeList, type Cascades } from "./src/engine/cascade";
 import {
@@ -165,9 +165,19 @@ import {
   type PoolsReadResult,
   type RawPoolEntry,
 } from "./src/server/capacity-sensors";
-import { SafeHostIdSchema } from "./src/server/storage";
+import { SafeHostIdSchema, getHostGenericIntakeDeniedRoots, getHostDefaultExecutionPolicy } from "./src/server/storage";
 import type { IntakeTimerScheduler, IntakeWakeReason } from "./src/server/intake-tick";
 import type { CapacityStatusResponse } from "./src/ui/shared";
+
+export { getHostGenericIntakeDeniedRoots, getHostDefaultExecutionPolicy };
+
+function withHostExecutionPolicy(policy: ExecutionPolicy, homeDir: string = homedir()): ExecutionPolicy {
+  const hostDeniedRoots = getHostGenericIntakeDeniedRoots(homeDir);
+  return {
+    ...policy,
+    genericIntakeDeniedRoots: [...new Set([...hostDeniedRoots, ...(policy.genericIntakeDeniedRoots ?? [])])],
+  };
+}
 
 const integrationSchema = z.object({
   id: z.enum(["crew", "firstmate-crew", "account-pool-balanced", "graph-studio"]),
@@ -4583,12 +4593,15 @@ export function createHarnessService({
   let initialPurgeDone = false;
   let initialPurgePromise: Promise<number> | null = null;
 
+  const saveTeam = (next: HarnessTeam) =>
+    store.setTeam({ ...next, executionPolicy: withHostExecutionPolicy(next.executionPolicy) });
+
   async function purgeMappedRoleOverridesLocked(): Promise<number> {
     const stored = await store.getTeam();
     const mappedCount = Object.keys(stored.roleOverrides)
       .filter((role) => Object.hasOwn(ROLE_TO_CATALOG_PAPEL, role)).length;
     if (mappedCount > 0) {
-      await store.setTeam({ ...stored, roleOverrides: stripMappedRoleOverrides(stored.roleOverrides) });
+      await saveTeam({ ...stored, roleOverrides: stripMappedRoleOverrides(stored.roleOverrides) });
       purgedMappedOverrides += mappedCount;
     }
     initialPurgeDone = true;
@@ -4748,11 +4761,13 @@ export function createHarnessService({
 
   function teamState(team: HarnessTeam, catalog: typeof DEFAULT_MODELS, liveCodingModels: typeof DEFAULT_MODELS) {
     const templates = resolveTeamTemplates(catalog, liveCodingModels);
+    const executionPolicy = withHostExecutionPolicy(team.executionPolicy);
     return {
       templates,
       state: {
         ...team,
-        dualReview: team.executionPolicy.dualReview,
+        executionPolicy,
+        dualReview: executionPolicy.dualReview,
         executionPolicySources: buildExecutionPolicySources(team),
         effectivePolicy: getEffectiveRolePolicy(catalog, team.activeTemplateId, availableOverrides(team, catalog), templates),
       },
@@ -4762,7 +4777,26 @@ export function createHarnessService({
   function updateExecutionPolicy(input: RpcInput<"team_set_execution_policy">) {
     return mutate(async () => {
       const team = await store.getTeam();
+      const hostHome = homedir();
+      const hostDeniedRoots = getHostGenericIntakeDeniedRoots(hostHome);
+      const hostDefaultPolicy = getHostDefaultExecutionPolicy(hostHome);
+      const currentPolicy = withHostExecutionPolicy(team.executionPolicy, hostHome);
       let normalizedInput = input;
+      let extraDeniedRoots: readonly string[] = currentPolicy.genericIntakeDeniedRoots;
+      if (!("reset" in input) && input.genericIntakeDeniedRoots !== undefined) {
+        const canonicalDenied: string[] = [];
+        for (const root of input.genericIntakeDeniedRoots) {
+          const canonical = typeof root === "string" ? canonicalDeniedRoot(root) : null;
+          if (!canonical) {
+            throw new Error(`genericIntakeDeniedRoots: caminho inválido "${String(root)}" (exige caminho POSIX absoluto sem ".", ".." nem raiz do sistema)`);
+          }
+          if (!canonicalDenied.includes(canonical)) canonicalDenied.push(canonical);
+        }
+        // União com a lista negra base do anfitrião: nunca remove raízes base (a pasta negada não precisa de existir no disco).
+        const mergedDenied = [...new Set([...hostDeniedRoots, ...canonicalDenied])];
+        normalizedInput = { ...input, genericIntakeDeniedRoots: mergedDenied };
+        extraDeniedRoots = mergedDenied;
+      }
       if (!("reset" in input) && input.genericIntakeAllowedRoots !== undefined) {
         const canonicalRoots: string[] = [];
         for (const root of input.genericIntakeAllowedRoots) {
@@ -4779,6 +4813,9 @@ export function createHarnessService({
               `genericIntakeAllowedRoots: caminho canonizado inválido "${resolved}"`,
             );
           }
+          if (isDeniedGenericIntakePath(canonical, extraDeniedRoots, hostHome)) {
+            throw new Error(`genericIntakeAllowedRoots: a pasta "${canonical}" está coberta pela lista negra (genericIntakeDeniedRoots ou segmento secreto)`);
+          }
           let isDir = false;
           try {
             isDir = nodeFs.existsSync(canonical) && nodeFs.statSync(canonical).isDirectory();
@@ -4792,10 +4829,13 @@ export function createHarnessService({
             canonicalRoots.push(canonical);
           }
         }
-        normalizedInput = { ...input, genericIntakeAllowedRoots: canonicalRoots };
+        normalizedInput = { ...normalizedInput, genericIntakeAllowedRoots: canonicalRoots };
       }
-      const executionPolicy = executionPolicySchema.parse(
-        "reset" in normalizedInput ? DEFAULT_EXECUTION_POLICY : { ...team.executionPolicy, ...normalizedInput },
+      const executionPolicy = withHostExecutionPolicy(
+        executionPolicySchema.parse(
+          "reset" in normalizedInput ? hostDefaultPolicy : { ...currentPolicy, ...normalizedInput },
+        ),
+        hostHome,
       );
       const executionPolicyStoredKeys = "reset" in input
         ? []
@@ -4805,9 +4845,9 @@ export function createHarnessService({
             Object.hasOwn(DEFAULT_EXECUTION_POLICY, k) && (input as Record<string, unknown>)[k] !== undefined,
           ),
         ])];
-      const saved = await store.setTeam({ ...team, executionPolicy, executionPolicyStoredKeys });
+      const saved = await saveTeam({ ...team, executionPolicy, executionPolicyStoredKeys });
       return {
-        executionPolicy: saved.executionPolicy,
+        executionPolicy: withHostExecutionPolicy(saved.executionPolicy, hostHome),
         executionPolicySources: buildExecutionPolicySources(saved),
       };
     });
@@ -5048,7 +5088,7 @@ export function createHarnessService({
         list === input.list ? cascades[list] : resolveCascadeEntries(cascades[list], knownCatalogIds).map((entry) =>
           entry.enabled && ineligibleReason(list, entry.modelId) !== null ? { ...entry, enabled: false } : entry),
       ])));
-      const saved = await store.setTeam({ ...team, cascades: resulting });
+      const saved = await saveTeam({ ...team, cascades: resulting });
       return { cascades: saved.cascades!, cascadeRevision: saved.cascadeRevision, cascadeSource: "stored" as const };
     });
   }
@@ -5058,7 +5098,7 @@ export function createHarnessService({
       const { catalog, liveCodingModels } = await runtime();
       const team = await store.getTeam();
       const { cascades: _dropped, cascadesInvalid: _invalid, ...rest } = team;
-      const saved = await store.setTeam(rest);
+      const saved = await saveTeam(rest);
       const { catalog: roleCatalog } = await readTeamWithCatalog({ inMutation: true });
       return {
         cascades: buildSeedCascades(saved, catalog, liveCodingModels, roleCatalog),
@@ -6520,7 +6560,7 @@ export function createHarnessService({
         }
         const { note: savedNote, ...config } = parsed.data;
         const entry = savedNote ? { ...config, note: savedNote } : config;
-        const saved = await store.setTeam({ ...team, discoveryProjects: { ...team.discoveryProjects, [entry.prefix]: entry } });
+        const saved = await saveTeam({ ...team, discoveryProjects: { ...team.discoveryProjects, [entry.prefix]: entry } });
         const projects = discoveryViews(saved, discovered);
         return { project: projects.find(({ prefix }) => prefix === entry.prefix)!, projects };
       });
@@ -6532,7 +6572,7 @@ export function createHarnessService({
         const team = await store.getTeam();
         const deleted = team.discoveryProjects !== undefined && Object.hasOwn(team.discoveryProjects, prefix);
         const { [prefix]: _removed, ...rest } = team.discoveryProjects ?? {};
-        const saved = deleted ? await store.setTeam({ ...team, discoveryProjects: rest }) : team;
+        const saved = deleted ? await saveTeam({ ...team, discoveryProjects: rest }) : team;
         return { deleted, projects: discoveryViews(saved, discovered) };
       });
     },
@@ -6540,7 +6580,7 @@ export function createHarnessService({
       rpcContract.team_reset_discovery_projects.input.parse(input);
       const { discovered } = await discoveryList(await store.getTeam());
       return mutate(async () => {
-        const saved = await store.setTeam({ ...(await store.getTeam()), discoveryProjects: {} });
+        const saved = await saveTeam({ ...(await store.getTeam()), discoveryProjects: {} });
         return { projects: discoveryViews(saved, discovered) };
       });
     },
@@ -6551,7 +6591,7 @@ export function createHarnessService({
       return mutate(async () => {
         const { team, catalog: roleCatalog, unmappedKvOverrides } = await readTeamWithCatalog({ inMutation: true });
         const nextKvOverrides = clearOverrides ? {} : unmappedKvOverrides;
-        const saved = await store.setTeam({ ...team, activeTemplateId: templateId, roleOverrides: nextKvOverrides });
+        const saved = await saveTeam({ ...team, activeTemplateId: templateId, roleOverrides: nextKvOverrides });
         const catalogOverrides = roleCatalog.ok ? roleCatalog.overrides : {};
         const merged: HarnessTeam = {
           ...saved,
@@ -6614,7 +6654,7 @@ export function createHarnessService({
             // A worker promoted from the reserve moves out of it: the lists cannot overlap.
             ...(promoteList === "workerCascade" ? { reserveCascade: cascades.reserveCascade.filter((entry) => entry.modelId !== modelId) } : {}),
           });
-          const saved = await store.setTeam({ ...stored, cascades: next });
+          const saved = await saveTeam({ ...stored, cascades: next });
           const merged: HarnessTeam = { ...saved, roleOverrides: { ...unmappedKvOverrides, ...(roleCatalog.ok ? roleCatalog.overrides : {}) } };
           return { ...teamState(merged, catalog, liveCodingModels).state, catalog: roleCatalog.status };
         });
@@ -6632,7 +6672,7 @@ export function createHarnessService({
         const nextKvOverrides = { ...unmappedKvOverrides };
         if (modelId === null) delete nextKvOverrides[role];
         else nextKvOverrides[role] = modelId;
-        const saved = await store.setTeam({ ...(await store.getTeam()), roleOverrides: nextKvOverrides });
+        const saved = await saveTeam({ ...(await store.getTeam()), roleOverrides: nextKvOverrides });
         const merged: HarnessTeam = {
           ...saved,
           roleOverrides: { ...nextKvOverrides, ...(roleCatalog.ok ? roleCatalog.overrides : {}) },

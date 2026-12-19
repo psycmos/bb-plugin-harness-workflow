@@ -1,6 +1,7 @@
 import { createHash, randomUUID } from "node:crypto";
 import { constants as fsConstants } from "node:fs";
 import { mkdir, open, readFile, stat, unlink } from "node:fs/promises";
+import { homedir } from "node:os";
 import { join } from "node:path";
 import { z } from "zod";
 import { AttentionItemSchema, HISTORY_LIMIT, SafeThreadIdSchema, sanitizeAttentionItem, type AttentionItem } from "../attention";
@@ -15,7 +16,7 @@ import {
   type CapacityPolicyV1,
   type LegacyExecutionPolicyInput,
 } from "../engine/capacity-policy";
-import { DEFAULT_EXECUTION_POLICY, discoveryProjectSchema, executionPolicyFields, executionPolicySchema, type DiscoveryProjectsConfig } from "../engine/model-catalog";
+import { DEFAULT_EXECUTION_POLICY, GENERIC_INTAKE_DENIED_HOME_SUBDIRS, GENERIC_INTAKE_DENIED_SYSTEM_ROOTS, discoveryProjectSchema, executionPolicyFields, executionPolicySchema, type DiscoveryProjectsConfig } from "../engine/model-catalog";
 import {
   DEFAULT_GUARD_CONFIG, GuardAuditEventSchema, GuardConfigSchema,
   GuardRulePackIdSchema, sanitizeCommandPreview,
@@ -378,6 +379,26 @@ function hydrateDiscoveryProjects(raw: unknown): DiscoveryProjectsConfig {
   return result;
 }
 
+/** Lista negra base de genericIntakeDeniedRoots construída no servidor com node:os.homedir() e node:path.join()
+ * (inclui a home POSIX "/"). Os valores do anfitrião seguem pelo estado devolvido à UI sem módulos Node no browser. */
+export function getHostGenericIntakeDeniedRoots(homeDir: string = homedir()): string[] {
+  const normalizedHome =
+    typeof homeDir === "string" && homeDir.startsWith("/") && !homeDir.includes("\\") && !/[\x00-\x1f\x7f]/.test(homeDir)
+      ? (homeDir.replace(/\/+$/, "") || "/")
+      : null;
+  const homeRoots = normalizedHome
+    ? GENERIC_INTAKE_DENIED_HOME_SUBDIRS.map((dir) => join(normalizedHome, dir))
+    : [];
+  return [...homeRoots, ...GENERIC_INTAKE_DENIED_SYSTEM_ROOTS];
+}
+
+export function getHostDefaultExecutionPolicy(homeDir: string = homedir()): typeof DEFAULT_EXECUTION_POLICY {
+  return {
+    ...DEFAULT_EXECUTION_POLICY,
+    genericIntakeDeniedRoots: getHostGenericIntakeDeniedRoots(homeDir),
+  };
+}
+
 function hydrateExecutionPolicy(
   raw: unknown,
   legacyDualReview: boolean | undefined,
@@ -385,7 +406,8 @@ function hydrateExecutionPolicy(
   explicitStoredKeys?: unknown,
 ): { policy: typeof DEFAULT_EXECUTION_POLICY; storedKeys: Array<keyof typeof DEFAULT_EXECUTION_POLICY> } {
   const values = z.record(z.string(), z.unknown()).safeParse(raw).data ?? {};
-  const policy = { ...DEFAULT_EXECUTION_POLICY, dualReview: legacyDualReview ?? DEFAULT_EXECUTION_POLICY.dualReview };
+  const hostDefaults = getHostDefaultExecutionPolicy();
+  const policy = { ...hostDefaults, dualReview: legacyDualReview ?? hostDefaults.dualReview };
   const missing: string[] = [];
   const invalid: string[] = [];
   const validStoredFromRaw: Array<keyof typeof DEFAULT_EXECUTION_POLICY> = [];
@@ -401,9 +423,10 @@ function hydrateExecutionPolicy(
       validStoredFromRaw.push(key);
     } else {
       invalid.push(key);
-      Object.assign(policy, { [key]: DEFAULT_EXECUTION_POLICY[key] });
+      Object.assign(policy, { [key]: hostDefaults[key] });
     }
   }
+  policy.genericIntakeDeniedRoots = [...new Set([...hostDefaults.genericIntakeDeniedRoots, ...policy.genericIntakeDeniedRoots])];
   if (!executionPolicySchema.safeParse(policy).success) {
     // The pair is jointly invalid. Do not lose the unrelated valid settings.
     invalid.push("batchMinTasks/batchMaxTasks");

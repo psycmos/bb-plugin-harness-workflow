@@ -411,6 +411,15 @@ export const en = {
           alerts: "Recommended value: only the folders where approved plans are stored (blank by default).",
         },
       },
+      genericIntakeDeniedRoots: {
+        section: "intakeReview", label: "Forbidden folders", unit: "absolute paths",
+        help: {
+          contract: "Absolute folder paths that automatic intake must never read plans from (one per line). The built-in sensitive folders are always forbidden and cannot be removed.",
+          raise: "Adding folders makes the ban wider; the base list always stays.",
+          lower: "Removing an extra folder re-allows it, but the built-in sensitive folders cannot be removed.",
+          alerts: "Recommended value: leave empty unless an extra folder must be banned.",
+        },
+      },
       intakeBatchSize: {
         section: "intakeReview", label: "Tasks per intake window", unit: "tasks",
         help: {
