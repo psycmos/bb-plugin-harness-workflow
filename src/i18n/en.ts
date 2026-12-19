@@ -420,6 +420,43 @@ export const en = {
           alerts: "Recommended value: leave empty unless an extra folder must be banned.",
         },
       },
+
+      intakeTriageMode: {
+        section: "intakeReview", label: "Intake triage mode", unit: "off | shadow | apply",
+        help: {
+          contract: "Controls whether the intake classification desk is off, records suggestions only (shadow), or applies labels automatically (apply).",
+          raise: "Moving to shadow logs classifications without changing Tasks; moving to apply classifies automatically once criteria are met.",
+          lower: "Switching back to off stops intake classification immediately without changing the rest of the workflow.",
+          alerts: "Recommended value: off → immediate proof in history in shadow → apply on the same day after meeting criteria (no observation periods).",
+        },
+      },
+      intakeTriageConfidenceMin: {
+        section: "intakeReview", label: "Minimum triage confidence", unit: "score (0.3–0.95)",
+        help: {
+          contract: "Minimum confidence score (between 0.3 and 0.95) required for the intake desk to apply a label automatically.",
+          raise: "Raising this threshold requires higher certainty and routes more uncertain Tasks to human review.",
+          lower: "Lowering this threshold allows automatic classification with lower confidence.",
+          alerts: "Recommended value: 0.6.",
+        },
+      },
+      intakeTriageMaxPerCycle: {
+        section: "intakeReview", label: "Max triaged Tasks per cycle", unit: "tasks (1–10)",
+        help: {
+          contract: "Limits how many new Tasks the intake desk classifies in each cycle.",
+          raise: "Higher values process more Tasks per cycle when many entries arrive together.",
+          lower: "Lower values pace classification and limit capacity spent per cycle.",
+          alerts: "Recommended value: 2 Tasks per cycle.",
+        },
+      },
+      intakeUrgentMaxPerDayPerProject: {
+        section: "intakeReview", label: "Daily urgent cap per project", unit: "urgent/day (0–50)",
+        help: {
+          contract: "Caps how many Tasks marked urgent are accepted per day and per project. Zero (0) rejects all urgent entries.",
+          raise: "Higher values allow more urgent Tasks per day in the same project.",
+          lower: "Lower values (or 0) curb urgent spikes and protect normal queue ordering.",
+          alerts: "Recommended value: 3 urgent per day per project (0 blocks urgent entries).",
+        },
+      },
       intakeBatchSize: {
         section: "intakeReview", label: "Tasks per intake window", unit: "tasks",
         help: {

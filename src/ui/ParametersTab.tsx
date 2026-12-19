@@ -3,9 +3,11 @@ import { Button } from "../../components/ui/button";
 import {
   GENERIC_INTAKE_ORDER_VALUES,
   GENERIC_INTAKE_STATUS_VALUES,
+  INTAKE_TRIAGE_MODE_VALUES,
   executionPolicyFields,
   type GenericIntakeOrder,
   type GenericIntakeStatus,
+  type IntakeTriageMode,
 } from "../engine/model-catalog";
 import type { ParameterSectionId } from "../i18n/types";
 import {
@@ -86,6 +88,20 @@ export function ParametersTab() {
                           <input id={inputId} disabled={editor.disabled} type="checkbox" role="switch" className="size-4 accent-primary"
                             checked={value} aria-describedby={description}
                             onChange={(event) => editor.edit(key, event.currentTarget.checked)} />
+                        ) : key === "intakeTriageMode" ? (
+                          <select id={inputId} disabled={editor.disabled} className={inputClass}
+                            value={String(value)} aria-invalid={error ? true : undefined} aria-describedby={description}
+                            onChange={(event) => editor.edit("intakeTriageMode", event.currentTarget.value as IntakeTriageMode)}>
+                            {INTAKE_TRIAGE_MODE_VALUES.map((opt) => (
+                              <option key={opt} value={opt}>
+                                {opt === "off"
+                                  ? t("Off", "Desligado")
+                                  : opt === "shadow"
+                                    ? t("Shadow (suggest only)", "Sombra (só sugere)")
+                                    : t("Apply (classify automatically)", "Aplicar (classifica automaticamente)")}
+                              </option>
+                            ))}
+                          </select>
                         ) : key === "genericIntakeOrder" ? (
                           <select id={inputId} disabled={editor.disabled} className={inputClass}
                             value={String(value)} aria-invalid={error ? true : undefined} aria-describedby={description}
@@ -143,7 +159,7 @@ export function ParametersTab() {
                         ) : (
                           <input id={inputId} disabled={editor.disabled} type="number" className={inputClass} required
                             value={typeof value === "number" && !Number.isNaN(value) ? value : ""}
-                            step={key === "intakeConfidenceMin" ? "any" : 1}
+                            step={key === "intakeConfidenceMin" || key === "intakeTriageConfidenceMin" ? "any" : 1}
                             min={"minValue" in field ? field.minValue ?? undefined : undefined}
                             max={"maxValue" in field ? field.maxValue ?? undefined : undefined}
                             aria-invalid={error ? true : undefined} aria-describedby={description}

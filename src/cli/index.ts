@@ -880,12 +880,12 @@ export async function runHarnessCli(
         let value: unknown;
         if (shape instanceof z.ZodBoolean) {
           value = z.enum(["true", "false"]).parse(raw) === "true";
-        } else if (field === "intakeConfidenceMin") {
+        } else if (field === "intakeConfidenceMin" || field === "intakeTriageConfidenceMin") {
           value = Number(z.string().regex(/^(?:[0-9]+(?:\.[0-9]+)?|\.[0-9]+)$/, `${field} must be a decimal number`).parse(raw));
         } else if (field === "genericIntakeCutoffAt") {
           const trimmed = raw.trim();
           value = trimmed === "" || trimmed.toLowerCase() === "null" || trimmed.toLowerCase() === "none" ? null : trimmed;
-        } else if (field === "genericIntakeLabel" || field === "genericIntakeOrder") {
+        } else if (field === "genericIntakeLabel" || field === "genericIntakeOrder" || field === "intakeTriageMode") {
           value = raw.trim();
         } else if (field === "genericIntakeStatuses") {
           value = parseList(raw, false).map((s) => s.toLowerCase());
