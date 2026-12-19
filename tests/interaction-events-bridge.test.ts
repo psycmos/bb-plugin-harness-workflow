@@ -439,4 +439,136 @@ describe("BBP-183 interaction events bridge & read-only waiting-human poller", (
     expect(elapsed).toBeLessThan(1_000);
     expect((await service.attention_list({ status: "open" })).items).toHaveLength(0);
   });
+  it("BBP-187: frees inFlight at the absolute ceiling, counts the expiry, and ignores a late settle of the stale read", async () => {
+    const resolvers: Array<() => void> = [];
+    let listCalls = 0;
+    const callPluginRpc = vi.fn((_pluginId: string, method: string) => {
+      if (method === "listRuns") {
+        listCalls += 1;
+        if (listCalls <= 2) {
+          return new Promise((resolve) => { resolvers.push(() => resolve({ runs: [], nextCursor: null })); });
+        }
+        return Promise.resolve({ runs: [], nextCursor: null });
+      }
+      return Promise.resolve(null);
+    });
+    const service = createHarnessService({
+      store: createHarnessStore(createMemoryKv()),
+      probe: { listPlugins: async () => [], callPluginRpc },
+      pendingQuestionAlertMinutes: 1,
+      pendingQuestionPollBudgetMs: 20,
+      pendingQuestionPollMaxInFlightMs: 60,
+    });
+    try {
+      const first = await service.pollPendingQuestionsOnce();
+      expect(first.timedOut).toBe(true);
+      expect((await service.pollPendingQuestionsOnce()).skipped).toBe(true);
+      await new Promise((resolve) => setTimeout(resolve, 100));
+      // Ceiling elapsed: counter is visible and the next round starts a new (also hanging) read
+      const overview = await service.get_overview(null) as { pendingQuestionPollTimeouts?: number };
+      expect(overview.pendingQuestionPollTimeouts).toBe(1);
+      const second = await service.pollPendingQuestionsOnce();
+      expect(second.skipped).toBe(false);
+      expect(second.timedOut).toBe(true);
+      expect(listCalls).toBe(2);
+      // Late settle of the OLD read must not release the newer round
+      resolvers[0]();
+      await new Promise((resolve) => setTimeout(resolve, 10));
+      expect((await service.pollPendingQuestionsOnce()).skipped).toBe(true);
+      // Newer read settles normally -> released
+      resolvers[1]();
+      await new Promise((resolve) => setTimeout(resolve, 10));
+      const after = await service.pollPendingQuestionsOnce();
+      expect(after.skipped).toBe(false);
+      expect(after.timedOut).toBe(false);
+    } finally {
+      service.stopPendingQuestionPoller();
+    }
+  });
+
+  it("BBP-187: stopPendingQuestionPoller clears the pending ceiling timer", async () => {
+    const callPluginRpc = vi.fn(() => new Promise(() => {}));
+    const service = createHarnessService({
+      store: createHarnessStore(createMemoryKv()),
+      probe: { listPlugins: async () => [], callPluginRpc },
+      pendingQuestionPollBudgetMs: 20,
+      pendingQuestionPollMaxInFlightMs: 60,
+    });
+    await service.pollPendingQuestionsOnce();
+    service.stopPendingQuestionPoller();
+    await new Promise((resolve) => setTimeout(resolve, 100));
+    const overview = await service.get_overview(null) as { pendingQuestionPollTimeouts?: number };
+    expect(overview.pendingQuestionPollTimeouts ?? 0).toBe(0);
+  });
+
+  it("BBP-187: stop during a hanging read releases the lock so a restarted poll runs a fresh read", async () => {
+    for (const waitMs of [0, 120]) {
+      let listCalls = 0;
+      const callPluginRpc = vi.fn((_p: string, method: string) => {
+        if (method === "listRuns") {
+          listCalls += 1;
+          if (listCalls === 1) return new Promise(() => {});
+          return Promise.resolve({ runs: [], nextCursor: null });
+        }
+        return Promise.resolve(null);
+      });
+      const service = createHarnessService({
+        store: createHarnessStore(createMemoryKv()),
+        probe: { listPlugins: async () => [], callPluginRpc },
+        pendingQuestionAlertMinutes: 1,
+        pendingQuestionPollBudgetMs: 20,
+        pendingQuestionPollMaxInFlightMs: 60,
+      });
+      try {
+        expect((await service.pollPendingQuestionsOnce()).timedOut).toBe(true);
+        service.stopPendingQuestionPoller();
+        if (waitMs) await new Promise((resolve) => setTimeout(resolve, waitMs));
+        const next = await service.pollPendingQuestionsOnce();
+        expect(next.skipped).toBe(false);
+        expect(next.timedOut).toBe(false);
+        expect(listCalls).toBeGreaterThanOrEqual(2);
+        const overview = await service.get_overview(null) as { pendingQuestionPollTimeouts?: number };
+        expect(overview.pendingQuestionPollTimeouts ?? 0).toBe(0);
+      } finally {
+        service.stopPendingQuestionPoller();
+      }
+    }
+  });
+
+  it("BBP-187: alerts exactly once when the question text only arrives on a later round, and not again after dismissal", async () => {
+    const baseNow = Date.parse("2026-12-18T00:00:00.000Z");
+    let questionKnown = false;
+    const callPluginRpc = vi.fn(async (_pluginId: string, method: string, input: Record<string, unknown>) => {
+      if (method === "listRuns" && input.status === "waiting-human") {
+        return {
+          runs: [{
+            id: "run-late-q", graphId: "onda-limitada", status: "waiting-human", threadId: "t1",
+            createdAt: baseNow - 30 * 60_000, updatedAt: baseNow - 20 * 60_000,
+            pendingQuestion: questionKnown ? { nodeId: "human_decision", label: "h", question: "Which way?" } : null,
+            nodeRuns: [],
+          }],
+          nextCursor: null,
+        };
+      }
+      if (method === "listRuns") return { runs: [], nextCursor: null };
+      return null;
+    });
+    const service = createHarnessService({
+      store: createHarnessStore(createMemoryKv()),
+      probe: { listPlugins: async () => [], callPluginRpc },
+      now: () => baseNow,
+      pendingQuestionAlertMinutes: 10,
+      pendingQuestionPollBudgetMs: 2_000,
+    });
+    await service.pollPendingQuestionsOnce();
+    expect((await service.attention_list({ status: "open" })).items).toHaveLength(0);
+    questionKnown = true;
+    await service.pollPendingQuestionsOnce();
+    const open = await service.attention_list({ status: "open" });
+    expect(open.items).toHaveLength(1);
+    expect(open.items[0].detail).toContain("Which way?");
+    await service.attention_resolve({ id: open.items[0].id, status: "dismissed" });
+    await service.pollPendingQuestionsOnce();
+    expect((await service.attention_list({ status: "open" })).items).toHaveLength(0);
+  });
 });
