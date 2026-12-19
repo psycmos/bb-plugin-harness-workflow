@@ -196,6 +196,10 @@ const executionPolicyDefaults = {
   genericIntakeEnabled: false, genericIntakeStatuses: ["todo"], genericIntakeLabel: "loop:elegivel",
   genericIntakeOrder: "priority_then_oldest", genericIntakeCutoffAt: null, genericIntakeMaxPerCycle: 2,
   genericIntakeAllowedRoots: [],
+  genericIntakeDeniedRoots: [
+    ...[".ssh", ".bb", ".gnupg", ".aws", ".config", ".claude"].map((dir) => join(homedir(), dir)),
+    "/etc", "/proc", "/sys", "/dev", "/var/run", "/run/secrets",
+  ],
 };
 
 function setup(
@@ -4581,8 +4585,14 @@ it("hardens dispatch_harvest writeHarvestFile against TOCTOU symlink and dev/ino
 });
 
 it("resolves default roleCatalogPath outside VITEST, returns null under VITEST, and rejects relative paths with invalid_path", async () => {
-  const expectedDefault = join(homedir(), ".agents", "locais", "fluxo", "model-catalog.json");
-  expect(resolveDefaultRoleCatalogPath({})).toBe(expectedDefault);
+  // HOME isolado (sem release activa em harness-releases/current): o fallback não depende do anfitrião.
+  const isolatedHome = await mkdtemp(join(tmpdir(), "bb-harness-default-home-"));
+  try {
+    expect(resolveDefaultRoleCatalogPath({}, isolatedHome))
+      .toBe(join(isolatedHome, ".agents", "locais", "fluxo", "model-catalog.json"));
+  } finally {
+    await rm(isolatedHome, { recursive: true, force: true });
+  }
   expect(resolveDefaultRoleCatalogPath({ VITEST: "true" })).toBeNull();
   expect(resolveDefaultRoleCatalogPath({ BB_ROLE_CATALOG_PATH: "relative/model-catalog.json" }))
     .toBe("relative/model-catalog.json");

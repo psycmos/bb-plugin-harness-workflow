@@ -132,13 +132,13 @@ export function ParametersTab() {
                               const raw = event.currentTarget.value.trim();
                               editor.edit("genericIntakeCutoffAt", raw === "" ? null : raw);
                             }} />
-                        ) : key === "genericIntakeAllowedRoots" ? (
+                        ) : key === "genericIntakeAllowedRoots" || key === "genericIntakeDeniedRoots" ? (
                           <textarea id={inputId} disabled={editor.disabled} rows={3} className={inputClass}
                             value={Array.isArray(value) ? value.join("\n") : ""}
                             aria-invalid={error ? true : undefined} aria-describedby={description}
                             onChange={(event) => {
                               const lines = event.currentTarget.value.split(/\r?\n/).map((line) => line.trim()).filter(Boolean);
-                              editor.edit("genericIntakeAllowedRoots", lines);
+                              editor.edit(key, lines);
                             }} />
                         ) : (
                           <input id={inputId} disabled={editor.disabled} type="number" className={inputClass} required

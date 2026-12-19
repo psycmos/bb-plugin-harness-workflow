@@ -411,6 +411,15 @@ export const pt: Messages = {
           alerts: "Valor recomendado: apenas as pastas onde a equipa grava os planos aprovados (vazio por omissão).",
         },
       },
+      genericIntakeDeniedRoots: {
+        section: "intakeReview", label: "Pastas proibidas", unit: "caminhos absolutos",
+        help: {
+          contract: "Pastas absolutas de onde a entrada automática nunca pode ler planos (uma por linha). As pastas sensíveis de base estão sempre proibidas e não se podem remover.",
+          raise: "Acrescentar pastas alarga a proibição; a lista de base mantém-se sempre.",
+          lower: "Remover uma pasta extra volta a permiti-la, mas as pastas sensíveis de base não se removem.",
+          alerts: "Valor recomendado: vazio, salvo se for preciso proibir uma pasta extra.",
+        },
+      },
       intakeBatchSize: {
         section: "intakeReview", label: "Tarefas por janela de entrada", unit: "tarefas",
         help: {

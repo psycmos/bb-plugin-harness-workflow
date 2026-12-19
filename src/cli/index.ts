@@ -889,7 +889,7 @@ export async function runHarnessCli(
           value = raw.trim();
         } else if (field === "genericIntakeStatuses") {
           value = parseList(raw, false).map((s) => s.toLowerCase());
-        } else if (field === "genericIntakeAllowedRoots") {
+        } else if (field === "genericIntakeAllowedRoots" || field === "genericIntakeDeniedRoots") {
           value = parseList(raw, true);
         } else {
           value = Number(z.string().regex(/^[0-9]+$/, `${field} must be an integer`).parse(raw));
