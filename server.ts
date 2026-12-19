@@ -2491,10 +2491,13 @@ type RoleCatalogReadResult =
   }
   | { ok: false; status: RoleCatalogStatus; overrides: Partial<Record<OverrideRole, string>> };
 
-export function resolveDefaultRoleCatalogPath(env: NodeJS.ProcessEnv = process.env): string | null {
+export function resolveDefaultRoleCatalogPath(env: NodeJS.ProcessEnv = process.env, home: string = homedir()): string | null {
   if (env.BB_ROLE_CATALOG_PATH !== undefined) return env.BB_ROLE_CATALOG_PATH;
   if (env.VITEST) return null;
-  return join(homedir(), ".agents", "locais", "fluxo", "model-catalog.json");
+  const releasesRoot = env.HARNESS_RELEASES_ROOT ?? join(home, ".bb-main", "harness-releases");
+  const current = join(releasesRoot, "current", "locais", "fluxo", "model-catalog.json");
+  if (existsSync(current)) return current;
+  return join(home, ".agents", "locais", "fluxo", "model-catalog.json");
 }
 
 function isValidPromptPath(value: unknown): value is string {

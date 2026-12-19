@@ -26,6 +26,10 @@ export interface LoadSkillCatalogOptions {
   fs?: SkillCatalogFs;
   localHostId?: string;
   homeDir?: string;
+  /** Root of immutable harness releases; defaults to env HARNESS_RELEASES_ROOT or <home>/.bb-main/harness-releases. */
+  releasesRoot?: string;
+  /** Optional 40-hex release SHA whose skills directory is also authorized. */
+  releaseSha?: string;
   pluginDir?: string;
   authorizedRoots?: AuthorizedSkillRoots;
   providerId?: string;
@@ -587,24 +591,40 @@ export async function loadSkillCatalog(options: LoadSkillCatalogOptions): Promis
   const userBbLexical = normalizeAbsoluteRoots(
     options.authorizedRoots?.userBbRoots ?? [join(resolvedHome, ".bb", "skills")],
   );
-  const userProviderLexical = normalizeAbsoluteRoots(
-    options.authorizedRoots?.userProviderRoots ?? [
+  const releasesRoot = options.releasesRoot ?? process.env.HARNESS_RELEASES_ROOT ?? join(resolvedHome, ".bb-main", "harness-releases");
+  const releaseSkillRoots = [
+    join(releasesRoot, "current", "skills"),
+    ...(typeof options.releaseSha === "string" && /^[0-9a-f]{40}$/.test(options.releaseSha)
+      ? [join(releasesRoot, options.releaseSha, "skills")]
+      : []),
+  ];
+  const userProviderLexical = normalizeAbsoluteRoots([
+    ...(options.authorizedRoots?.userProviderRoots ?? [
       join(resolvedHome, ".claude", "skills"),
       join(resolvedHome, ".agents", "skills"),
       join(resolvedHome, ".codex", "skills"),
-    ],
-  );
+    ]),
+    ...releaseSkillRoots,
+  ]);
   const pluginLexical = normalizeAbsoluteRoots([
     ...(options.authorizedRoots?.pluginRoots ?? []),
     ...(options.pluginDir ? [join(options.pluginDir, "skills")] : []),
     ...(!options.authorizedRoots?.pluginRoots && !options.pluginDir ? [join(resolvedHome, ".bb")] : []),
   ]);
 
-  const [userBbReal, userProviderReal, pluginReal] = await Promise.all([
+  const releaseLexicalSet = new Set(normalizeAbsoluteRoots(releaseSkillRoots));
+  const providerOnlyLexical = userProviderLexical.filter((r) => !releaseLexicalSet.has(r));
+  const [userBbReal, providerOnlyReal, pluginReal, releasesRootReal, releaseSkillsReal] = await Promise.all([
     resolveExistingRoots(userBbLexical, fs),
-    resolveExistingRoots(userProviderLexical, fs),
+    resolveExistingRoots(providerOnlyLexical, fs),
     resolveExistingRoots(pluginLexical, fs),
+    resolveExistingRoots([releasesRoot], fs),
+    resolveExistingRoots([...releaseLexicalSet], fs),
   ]);
+  // A raiz real de cada release tem de ficar dentro da árvore canónica de releases
+  // (current/ e skills/ podem ser symlinks, mas nunca para fora de releasesRoot).
+  const releaseConfined = releaseSkillsReal.filter((r) => isPathInsideAnyRoot(r, releasesRootReal));
+  const userProviderReal = [...new Set([...providerOnlyReal, ...releaseConfined])];
 
   const rootsForScope = (
     scope: string,
