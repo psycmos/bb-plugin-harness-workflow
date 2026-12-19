@@ -766,6 +766,7 @@ export const rpcContract = defineRpcContract({
       integrationsState: integrationsStateSchema,
       interactionEvents: z.enum(["subscribed", "polling", "unavailable"]),
       interactionEventsDetail: z.string().optional(),
+      pendingQuestionPollTimeouts: z.number().int().nonnegative().optional(),
     }),
   },
   get_overview_runtime: {
@@ -3346,6 +3347,7 @@ export function createHarnessService({
   pendingQuestionAlertMinutes = 10,
   pendingQuestionPollIntervalMs = 60_000,
   pendingQuestionPollBudgetMs = 3_000,
+  pendingQuestionPollMaxInFlightMs,
 }: {
   store: ReturnType<typeof createHarnessStore>;
   probe?: BbRuntimeProbe;
@@ -3401,6 +3403,8 @@ export function createHarnessService({
   pendingQuestionPollIntervalMs?: number;
   /** Per-tick time budget in ms for read-only `waiting-human` polling (default: 3 000). */
   pendingQuestionPollBudgetMs?: number;
+  /** Absolute ceiling in ms for holding the poll in-flight lock on a hung read (default: max(10 x budget, 30 000)). */
+  pendingQuestionPollMaxInFlightMs?: number;
 }) {
   const releaseTrainStorageDir = storageDir?.trim() || join(tmpdir(), "bb-harness-release-train", randomUUID());
   const releaseTrainRepos = new Map<string, { repo: string; projectName?: string }>();
@@ -4693,6 +4697,7 @@ export function createHarnessService({
   }
   let interactionEvents: "subscribed" | "polling" | "unavailable" = "unavailable";
   let interactionEventsDetail: string | undefined;
+  let pendingQuestionPollTimeouts = 0;
   const setInteractionEventsState = (state: "subscribed" | "polling" | "unavailable", detail?: string) => {
     interactionEvents = state;
     interactionEventsDetail = detail;
@@ -6454,6 +6459,7 @@ export function createHarnessService({
       return {
         locale, mode, integrations, poolCapacity: capacity, modelsCount, integrationsState, interactionEvents,
         ...(interactionEventsDetail ? { interactionEventsDetail } : {}),
+        ...(pendingQuestionPollTimeouts > 0 ? { pendingQuestionPollTimeouts } : {}),
         activeTemplateId: team.activeTemplateId, guardMode: config.mode, guardSummary: summarizeGuardEvents(events),
         watchdogSummary: watchdog.summary, complianceSummary: summarizeCompliance(receipts, findings),
         triageTelemetry, attentionSummary: summarizeAttention(attentionItems, crewAttention),
@@ -7965,6 +7971,15 @@ export function createHarnessService({
   let pendingQuestionPollTimer: ReturnType<typeof setInterval> | null = null;
   let pendingQuestionPollStopped = false;
   let pendingQuestionPollInFlight = false;
+  let pendingQuestionPollEpoch = 0;
+  let pendingQuestionMaxInFlightTimer: ReturnType<typeof setTimeout> | null = null;
+
+  function clearPendingQuestionMaxInFlightTimer(): void {
+    if (pendingQuestionMaxInFlightTimer !== null) {
+      clearTimeout(pendingQuestionMaxInFlightTimer);
+      pendingQuestionMaxInFlightTimer = null;
+    }
+  }
 
   function computePendingQuestionFingerprint(
     run: { pendingQuestion?: { nodeId: string; question: string } | null; updatedAt?: string | null; startedAt: string | null },
@@ -7987,6 +8002,8 @@ export function createHarnessService({
       return { checked: 0, alerted: 0, dismissed: 0, timedOut: false, skipped: true };
     }
     pendingQuestionPollInFlight = true;
+    pendingQuestionPollEpoch += 1;
+    const epoch = pendingQuestionPollEpoch;
     let keepInFlightUntilReadSettles = false;
     const startedMs = Date.now();
     const budgetMs = Math.max(20, Math.floor(pendingQuestionPollBudgetMs));
@@ -8006,7 +8023,24 @@ export function createHarnessService({
       clearTimeout(timer);
       if (snapshotResult.timedOut) {
         keepInFlightUntilReadSettles = true;
-        void readPromise.finally(() => { pendingQuestionPollInFlight = false; });
+        const maxInFlightMs = Math.max(
+          budgetMs,
+          Math.floor(pendingQuestionPollMaxInFlightMs ?? Math.max(budgetMs * 10, 30_000)),
+        );
+        clearPendingQuestionMaxInFlightTimer();
+        const ceilingTimer = setTimeout(() => {
+          if (pendingQuestionPollEpoch !== epoch || !pendingQuestionPollInFlight) return;
+          pendingQuestionMaxInFlightTimer = null;
+          pendingQuestionPollInFlight = false;
+          pendingQuestionPollTimeouts += 1;
+        }, maxInFlightMs - budgetMs);
+        ceilingTimer.unref?.();
+        pendingQuestionMaxInFlightTimer = ceilingTimer;
+        void readPromise.finally(() => {
+          if (pendingQuestionPollEpoch !== epoch) return;
+          clearPendingQuestionMaxInFlightTimer();
+          pendingQuestionPollInFlight = false;
+        });
         return { checked: 0, alerted: 0, dismissed: 0, timedOut: true, skipped: false };
       }
       const snapshot = snapshotResult.snapshot;
@@ -8052,6 +8086,8 @@ export function createHarnessService({
           }
         }
 
+        // No known question yet: wait for a later round instead of alerting with a throw-away fingerprint.
+        if (!questionText) continue;
         const fingerprint = computePendingQuestionFingerprint(run, questionText);
         if (notified[run.runId] === fingerprint) continue;
 
@@ -8116,6 +8152,7 @@ export function createHarnessService({
 
   function stopPendingQuestionPoller(): void {
     pendingQuestionPollStopped = true;
+    clearPendingQuestionMaxInFlightTimer();
     if (pendingQuestionPollTimer !== null) {
       clearInterval(pendingQuestionPollTimer);
       pendingQuestionPollTimer = null;
