@@ -501,6 +501,40 @@ describe("BBP-183 interaction events bridge & read-only waiting-human poller", (
     expect(overview.pendingQuestionPollTimeouts ?? 0).toBe(0);
   });
 
+  it("BBP-187: stop during a hanging read releases the lock so a restarted poll runs a fresh read", async () => {
+    for (const waitMs of [0, 120]) {
+      let listCalls = 0;
+      const callPluginRpc = vi.fn((_p: string, method: string) => {
+        if (method === "listRuns") {
+          listCalls += 1;
+          if (listCalls === 1) return new Promise(() => {});
+          return Promise.resolve({ runs: [], nextCursor: null });
+        }
+        return Promise.resolve(null);
+      });
+      const service = createHarnessService({
+        store: createHarnessStore(createMemoryKv()),
+        probe: { listPlugins: async () => [], callPluginRpc },
+        pendingQuestionAlertMinutes: 1,
+        pendingQuestionPollBudgetMs: 20,
+        pendingQuestionPollMaxInFlightMs: 60,
+      });
+      try {
+        expect((await service.pollPendingQuestionsOnce()).timedOut).toBe(true);
+        service.stopPendingQuestionPoller();
+        if (waitMs) await new Promise((resolve) => setTimeout(resolve, waitMs));
+        const next = await service.pollPendingQuestionsOnce();
+        expect(next.skipped).toBe(false);
+        expect(next.timedOut).toBe(false);
+        expect(listCalls).toBeGreaterThanOrEqual(2);
+        const overview = await service.get_overview(null) as { pendingQuestionPollTimeouts?: number };
+        expect(overview.pendingQuestionPollTimeouts ?? 0).toBe(0);
+      } finally {
+        service.stopPendingQuestionPoller();
+      }
+    }
+  });
+
   it("BBP-187: alerts exactly once when the question text only arrives on a later round, and not again after dismissal", async () => {
     const baseNow = Date.parse("2026-12-18T00:00:00.000Z");
     let questionKnown = false;

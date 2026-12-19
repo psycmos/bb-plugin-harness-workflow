@@ -8021,6 +8021,9 @@ export function createHarnessService({
         }),
       ]);
       clearTimeout(timer);
+      if (pendingQuestionPollEpoch !== epoch) {
+        return { checked: 0, alerted: 0, dismissed: 0, timedOut: false, skipped: true };
+      }
       if (snapshotResult.timedOut) {
         keepInFlightUntilReadSettles = true;
         const maxInFlightMs = Math.max(
@@ -8052,6 +8055,9 @@ export function createHarnessService({
       const waitingRunIds = new Set(allWaitingRuns.map((run) => run.runId));
       const waitingRuns = allWaitingRuns.slice(0, MAX_PENDING_QUESTION_POLL_RUNS);
       const notified = { ...(await store.getPendingQuestionNotified()) };
+      if (pendingQuestionPollEpoch !== epoch) {
+        return { checked: 0, alerted: 0, dismissed: 0, timedOut: false, skipped: true };
+      }
       let notifiedDirty = false;
       const nowMs = now();
       let alerted = 0;
@@ -8077,6 +8083,9 @@ export function createHarnessService({
               }),
             ]);
             clearTimeout(detailTimer);
+            if (pendingQuestionPollEpoch !== epoch) {
+              return { checked: 0, alerted: 0, dismissed: 0, timedOut: false, skipped: true };
+            }
             const pq = runDetail && typeof runDetail === "object"
               ? (runDetail as { pendingQuestion?: { question?: unknown } | null }).pendingQuestion
               : null;
@@ -8134,7 +8143,9 @@ export function createHarnessService({
     } catch {
       return { checked: 0, alerted: 0, dismissed: 0, timedOut: false, skipped: true };
     } finally {
-      if (!keepInFlightUntilReadSettles) pendingQuestionPollInFlight = false;
+      if (!keepInFlightUntilReadSettles && pendingQuestionPollEpoch === epoch) {
+        pendingQuestionPollInFlight = false;
+      }
     }
   }
 
@@ -8152,6 +8163,9 @@ export function createHarnessService({
 
   function stopPendingQuestionPoller(): void {
     pendingQuestionPollStopped = true;
+    // Invalidate any poll in flight and release the lock so a restart is never blocked by a hung read.
+    pendingQuestionPollEpoch += 1;
+    pendingQuestionPollInFlight = false;
     clearPendingQuestionMaxInFlightTimer();
     if (pendingQuestionPollTimer !== null) {
       clearInterval(pendingQuestionPollTimer);
