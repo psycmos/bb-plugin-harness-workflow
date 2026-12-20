@@ -1380,8 +1380,11 @@ describe("HAR-633 · expiração fechada de waiting-ci e preservação em scans 
     await engine.evaluateRepo({ projectId: "p1", repo, activeRepoRuns: 0 });
     expect(published).toHaveLength(1);
     const waitKey = published[0]!.dedupeKey;
+    expect(waitKey).toBe("release-train-wait-timeout:p1:pr-1201:waiting-ci");
+    expect(published[0]?.kind).toBe("finding");
+    expect(published[0]?.severity).toBe("medium");
 
-    // Fronteira exacta: t0 + 20 min → expira (ciExpired: true), liberta slot para #1202, mantém mesma chave de Atenção sem duplicar
+    // Fronteira exacta: t0 + 20 min → expira (ciExpired: true), liberta slot para #1202 e emite blocker/high numa chave distinta sem dispensar o aviso
     currentNow = t0 + 20 * 60_000;
     const scanAt = await collectPrLots({
       projectId: "p1",
@@ -1406,7 +1409,13 @@ describe("HAR-633 · expiração fechada de waiting-ci e preservação em scans 
 
     await engine.setWaitingOutdatedPrs("p1", scanAt.waitingOutdated, repo, scanAt.prUpdateStates);
     await engine.evaluateRepo({ projectId: "p1", repo, activeRepoRuns: 0 });
-    expect(published).toHaveLength(1); // deduplicada na mesma chave
+    await engine.evaluateRepo({ projectId: "p1", repo, activeRepoRuns: 0 });
+    expect(published).toHaveLength(2);
+    const expiredKey = published[1]!.dedupeKey;
+    expect(expiredKey).not.toBe(waitKey);
+    expect(expiredKey.startsWith(`${waitKey}:`)).toBe(true);
+    expect(published[1]?.kind).toBe("blocker");
+    expect(published[1]?.severity).toBe("high");
     expect(dismissed).toHaveLength(0);
 
     const expiredStatus = await engine.getStatus("p1");
@@ -1414,7 +1423,7 @@ describe("HAR-633 · expiração fechada de waiting-ci e preservação em scans 
     expect(expiredStatus.trains[0]?.statusSummary).toContain("#1201");
     expect(expiredStatus.trains[0]?.waitingOutdatedPrs?.find((w) => w.prNumber === 1201)?.ciExpired).toBe(true);
 
-    // Recuperação: check autorizado SUCCESS na ponta exacta volta a permitir avaliação pelas guardas normais e dispensa Atenção
+    // Recuperação: check autorizado SUCCESS na ponta exacta volta a permitir avaliação pelas guardas normais e dispensa ambas as Atenções
     currentNow = t0 + 25 * 60_000;
     const scanRecovered = await collectPrLots({
       projectId: "p1",
@@ -1435,6 +1444,7 @@ describe("HAR-633 · expiração fechada de waiting-ci e preservação em scans 
     await engine.setWaitingOutdatedPrs("p1", scanRecovered.waitingOutdated, repo, scanRecovered.prUpdateStates);
     await engine.evaluateRepo({ projectId: "p1", repo, activeRepoRuns: 0 });
     expect(dismissed).toContain(waitKey);
+    expect(dismissed).toContain(expiredKey);
   });
 
   it("ponta nova após expiração revalida identidade e origem, rejeita sinais da ponta antiga e preserva attempts; falha terminal mantém expulsão", async () => {
@@ -1682,5 +1692,284 @@ describe("HAR-633 · expiração fechada de waiting-ci e preservação em scans 
     });
     expect(updatedCalls).toEqual([]);
     expect(scanReappear.prUpdateStates.find((s) => s.prNumber === 1401)?.attempts).toBe(1);
+  });
+});
+
+describe("HAR-1043 · escalação de Atenção de aviso (finding/medium) para blocker (blocker/high) quando CI expira", () => {
+  it("transição 30→60 min: emite finding/medium aos 30 min, não duplica no tick seguinte, emite blocker/high aos 60 min com chave distinta, persiste após reinício e dispensa ambas após resolução", async () => {
+    const { repo } = createRepo();
+    const storageDir = tmp("rt-har1043-30-60-");
+    const cfg = unitConfig({}, { onOutdated: "update" }); // omissão: 30 min aviso / 60 min timeout
+    const store: ReleaseTrainStore = { version: 1, configRevision: 1, projects: { p1: cfg } };
+    const t0 = 100_000_000;
+    let currentNow = t0;
+    const published: AttentionProposalEvent[] = [];
+    const dismissed: string[] = [];
+
+    const makeEngine = () =>
+      createReleaseTrainEngine({
+        storageDir,
+        getConfig: () => store,
+        nowMs: () => currentNow,
+        attentionSink: {
+          publish: (ev) => { published.push(ev); },
+          dismiss: (key) => { dismissed.push(key); },
+        },
+      });
+
+    const engine1 = makeEngine();
+    await engine1.evaluateRepo({ projectId: "p1", repo, activeRepoRuns: 0 });
+    await engine1.setWaitingOutdatedPrs(
+      "p1",
+      [{ prNumber: 1501, lotId: "pr-1501", headSha: "d".repeat(40), phase: "waiting-ci", firstWaitingAtMs: t0, detail: "à espera do pr-verde no PR #1501" }],
+      repo,
+    );
+
+    // 30 min: emite aviso finding/medium com chave legada
+    currentNow = t0 + 30 * 60_000;
+    await engine1.evaluateRepo({ projectId: "p1", repo, activeRepoRuns: 0 });
+    expect(published).toHaveLength(1);
+    const warnKey = published[0]!.dedupeKey;
+    expect(warnKey).toBe("release-train-wait-timeout:p1:pr-1501:waiting-ci");
+    expect(published[0]?.kind).toBe("finding");
+    expect(published[0]?.severity).toBe("medium");
+
+    // Tick repetido antes da expiração → 0 novas publicações, 0 dispensas
+    currentNow = t0 + 35 * 60_000;
+    await engine1.evaluateRepo({ projectId: "p1", repo, activeRepoRuns: 0 });
+    expect(published).toHaveLength(1);
+    expect(dismissed).toHaveLength(0);
+
+    // 60 min: mesmo PR e fase passam a ciExpired: true → emite evento adicional blocker/high sob o mesmo prefixo
+    currentNow = t0 + 60 * 60_000;
+    await engine1.setWaitingOutdatedPrs(
+      "p1",
+      [{ prNumber: 1501, lotId: "pr-1501", headSha: "d".repeat(40), phase: "waiting-ci", firstWaitingAtMs: t0, ciExpired: true, detail: "prazo de pr-verde expirado no PR #1501" }],
+      repo,
+    );
+    await engine1.evaluateRepo({ projectId: "p1", repo, activeRepoRuns: 0 });
+    expect(published).toHaveLength(2);
+    const expiredKey = published[1]!.dedupeKey;
+    expect(expiredKey).not.toBe(warnKey);
+    expect(expiredKey.startsWith(`${warnKey}:`)).toBe(true);
+    expect(published[1]?.kind).toBe("blocker");
+    expect(published[1]?.severity).toBe("high");
+    expect(dismissed).toHaveLength(0);
+
+    // Segunda avaliação na mesma instância e reinício sobre o mesmo storageDir → sem republicação nem dispensa
+    currentNow = t0 + 61 * 60_000;
+    await engine1.evaluateRepo({ projectId: "p1", repo, activeRepoRuns: 0 });
+    const engine2 = makeEngine();
+    currentNow = t0 + 62 * 60_000;
+    await engine2.evaluateRepo({ projectId: "p1", repo, activeRepoRuns: 0 });
+    expect(published).toHaveLength(2);
+    expect(dismissed).toHaveLength(0);
+
+    // Resolução confirmada → dispensa tanto a chave do aviso como a chave do blocker
+    await engine2.setWaitingOutdatedPrs("p1", [], repo, []);
+    await engine2.evaluateRepo({ projectId: "p1", repo, activeRepoRuns: 0 });
+    expect(dismissed).toEqual(expect.arrayContaining([warnKey, expiredKey]));
+    expect(dismissed).toHaveLength(2);
+  });
+
+  it("espera já expirada na primeira observação emite só blocker/high (sem aviso finding/medium) e dispensa só essa chave ao resolver", async () => {
+    const { repo } = createRepo();
+    const storageDir = tmp("rt-har1043-already-expired-");
+    const cfg = unitConfig({}, { onOutdated: "update" });
+    const store: ReleaseTrainStore = { version: 1, configRevision: 1, projects: { p1: cfg } };
+    const t0 = 110_000_000;
+    let currentNow = t0 + 65 * 60_000;
+    const published: AttentionProposalEvent[] = [];
+    const dismissed: string[] = [];
+
+    const engine = createReleaseTrainEngine({
+      storageDir,
+      getConfig: () => store,
+      nowMs: () => currentNow,
+      attentionSink: {
+        publish: (ev) => { published.push(ev); },
+        dismiss: (key) => { dismissed.push(key); },
+      },
+    });
+
+    await engine.evaluateRepo({ projectId: "p1", repo, activeRepoRuns: 0 });
+    await engine.setWaitingOutdatedPrs(
+      "p1",
+      [{ prNumber: 1502, lotId: "pr-1502", headSha: "e".repeat(40), phase: "waiting-ci", firstWaitingAtMs: t0, ciExpired: true, detail: "prazo de pr-verde expirado no PR #1502" }],
+      repo,
+    );
+    await engine.evaluateRepo({ projectId: "p1", repo, activeRepoRuns: 0 });
+
+    expect(published).toHaveLength(1);
+    expect(published[0]?.kind).toBe("blocker");
+    expect(published[0]?.severity).toBe("high");
+    expect(published[0]?.dedupeKey.startsWith("release-train-wait-timeout:p1:pr-1502:waiting-ci:")).toBe(true);
+    expect(dismissed).toHaveLength(0);
+
+    await engine.setWaitingOutdatedPrs("p1", [], repo, []);
+    await engine.evaluateRepo({ projectId: "p1", repo, activeRepoRuns: 0 });
+    expect(dismissed).toEqual([published[0]!.dedupeKey]);
+  });
+
+  it("retry de blocker quando o primeiro publish falha: só marca chave após sucesso e não duplica depois", async () => {
+    const { repo } = createRepo();
+    const storageDir = tmp("rt-har1043-blocker-retry-");
+    const cfg = unitConfig({}, { onOutdated: "update" });
+    const store: ReleaseTrainStore = { version: 1, configRevision: 1, projects: { p1: cfg } };
+    const t0 = 120_000_000;
+    let currentNow = t0 + 30 * 60_000;
+    let failBlockerPublish = true;
+    const published: AttentionProposalEvent[] = [];
+
+    const engine = createReleaseTrainEngine({
+      storageDir,
+      getConfig: () => store,
+      nowMs: () => currentNow,
+      attentionSink: {
+        publish: (ev) => {
+          if (ev.kind === "blocker" && failBlockerPublish) {
+            throw new Error("sink-blocker-indisponivel");
+          }
+          published.push(ev);
+        },
+      },
+    });
+
+    await engine.evaluateRepo({ projectId: "p1", repo, activeRepoRuns: 0 });
+    await engine.setWaitingOutdatedPrs(
+      "p1",
+      [{ prNumber: 1503, lotId: "pr-1503", headSha: "f".repeat(40), phase: "waiting-ci", firstWaitingAtMs: t0, detail: "à espera do pr-verde no PR #1503" }],
+      repo,
+    );
+    await engine.evaluateRepo({ projectId: "p1", repo, activeRepoRuns: 0 });
+    expect(published).toHaveLength(1);
+    expect(published[0]?.kind).toBe("finding");
+
+    // Passa a expirado mas 1.º publish do blocker falha → não marca chave
+    currentNow = t0 + 60 * 60_000;
+    await engine.setWaitingOutdatedPrs(
+      "p1",
+      [{ prNumber: 1503, lotId: "pr-1503", headSha: "f".repeat(40), phase: "waiting-ci", firstWaitingAtMs: t0, ciExpired: true, detail: "prazo expirado no PR #1503" }],
+      repo,
+    );
+    await engine.evaluateRepo({ projectId: "p1", repo, activeRepoRuns: 0 });
+    expect(published).toHaveLength(1);
+    const stErr = await engine.getStatus("p1");
+    expect(stErr.trains[0]?.lastNoticeError).toContain("sink-blocker-indisponivel");
+
+    // Sink recupera → retry emite o blocker 1 vez e não duplica na avaliação seguinte
+    failBlockerPublish = false;
+    await engine.evaluateRepo({ projectId: "p1", repo, activeRepoRuns: 0 });
+    await engine.evaluateRepo({ projectId: "p1", repo, activeRepoRuns: 0 });
+    expect(published).toHaveLength(2);
+    expect(published[1]?.kind).toBe("blocker");
+    expect(published[1]?.severity).toBe("high");
+  });
+
+  it("scan parcial (hasNextPage:true) retém aviso e blocker abertos; scan completo que confirma ausência dispensa ambos", async () => {
+    const { repo, baseSha } = createRepo();
+    const storageDir = tmp("rt-har1043-partial-scan-");
+    const c1 = branchCommit(repo, baseSha, "pr-1504", { "p1504.txt": "1\n" });
+    pushPr(repo, c1.headSha, 1504);
+
+    git(repo, ["checkout", "main"]);
+    writeFileSync(join(repo, "m1504.txt"), "m\n", "utf8");
+    git(repo, ["add", "m1504.txt"]);
+    git(repo, ["commit", "-m", "main m1504"]);
+    git(repo, ["push", "origin", "main"]);
+    const mainNew = git(repo, ["rev-parse", "HEAD"]);
+
+    const kvMap = new Map<string, unknown>();
+    const store = createHarnessStore({
+      async get<T>(k: string) { return kvMap.get(k) as T | undefined; },
+      async set(k: string, v: unknown) { kvMap.set(k, v); },
+    });
+
+    let currentNow = 130_000_000;
+    let c1Upd = "";
+    let scanMode: "initial" | "waiting-open" | "partial-omit" | "complete-omit" = "initial";
+
+    const service = createHarnessService({
+      store,
+      now: () => currentNow,
+      releaseTrainStorageDir: storageDir,
+      prSourceDeps: {
+        fetchOpenPrs: () => {
+          if (scanMode === "initial") {
+            return { prs: [openPr(1504, c1.headSha, baseSha)], hasNextPage: false, scanComplete: true };
+          }
+          if (scanMode === "waiting-open") {
+            return {
+              prs: [
+                openPr(1504, c1Upd, mainNew, {
+                  statusRollupHeadOid: c1Upd,
+                  statusRollupState: "PENDING",
+                  statusChecks: [{ name: "pr-verde", state: "IN_PROGRESS", conclusion: null, appSlug: "github-actions" }],
+                }),
+              ],
+              hasNextPage: false,
+              scanComplete: true,
+            };
+          }
+          if (scanMode === "partial-omit") {
+            return { prs: [], hasNextPage: true, scanComplete: false };
+          }
+          return { prs: [], hasNextPage: false, scanComplete: true };
+        },
+        getPrChangedFiles: () => [{ filename: "p1504.txt", status: "added" }],
+        updatePrBranch: () => {
+          git(repo, ["checkout", "pr-1504"]);
+          git(repo, ["merge", "--no-edit", "main"]);
+          c1Upd = git(repo, ["rev-parse", "HEAD"]);
+          git(repo, ["checkout", "main"]);
+          pushPr(repo, c1Upd, 1504);
+          return { ok: true, newHeadSha: c1Upd };
+        },
+      },
+    });
+
+    await service.release_train_config_upsert({
+      projectId: "p1",
+      repo,
+      projectName: "Projeto Exemplo",
+      config: unitConfig({}, { onOutdated: "update", maxConcurrentUpdates: 1, waitAlertAfterMinutes: 10, waitCiTimeoutMinutes: 20 }),
+    });
+
+    // Scan 1: actualiza PR #1504 → entra em waiting-ci
+    await service.scanPrSourcesOnce({ projectId: "p1", force: true });
+
+    // Scan 2: 11 min depois → cria aviso finding/medium
+    currentNow += 11 * 60_000;
+    scanMode = "waiting-open";
+    await service.scanPrSourcesOnce({ projectId: "p1", force: true });
+
+    // Scan 3: 21 min depois → expira CI e cria blocker/high
+    currentNow += 10 * 60_000;
+    await service.scanPrSourcesOnce({ projectId: "p1", force: true });
+
+    const beforePartial = (await store.getAttentionItems()).filter((i) => i.dedupeKey?.includes("pr-1504"));
+    expect(beforePartial).toHaveLength(2);
+    expect(beforePartial.every((i) => i.status === "open")).toBe(true);
+    expect(beforePartial.map((i) => i.kind).sort()).toEqual(["blocker", "finding"]);
+
+    // Scan 4: leitura parcial omite #1504 → retém aviso e blocker abertos
+    currentNow += 60_000;
+    scanMode = "partial-omit";
+    await service.scanPrSourcesOnce({ projectId: "p1", force: true });
+
+    const afterPartial = (await store.getAttentionItems()).filter((i) => i.dedupeKey?.includes("pr-1504"));
+    expect(afterPartial).toHaveLength(2);
+    expect(afterPartial.every((i) => i.status === "open")).toBe(true);
+
+    // Scan 5: leitura completa omite #1504 → dispensa ambos
+    currentNow += 60_000;
+    scanMode = "complete-omit";
+    await service.scanPrSourcesOnce({ projectId: "p1", force: true });
+
+    const afterComplete = (await store.getAttentionItems()).filter((i) => i.dedupeKey?.includes("pr-1504"));
+    expect(afterComplete).toHaveLength(2);
+    expect(afterComplete.every((i) => i.status === "dismissed")).toBe(true);
+
+    service.stopPrSourceScanner();
   });
 });

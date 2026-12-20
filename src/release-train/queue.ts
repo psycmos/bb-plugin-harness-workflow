@@ -1612,27 +1612,41 @@ export function createReleaseTrainEngine(options: ReleaseTrainEngineOptions) {
 
     for (const w of state.waitingOutdatedPrs ?? []) {
       const phase = w.phase ?? "outdated";
-      const key = `release-train-wait-timeout:${projectId}:pr-${w.prNumber}:${phase}`;
-      activeWaitKeys.add(key);
+      const warnKey = `release-train-wait-timeout:${projectId}:pr-${w.prNumber}:${phase}`;
+      const expiredKey = `${warnKey}:ci-expired`;
+      activeWaitKeys.add(warnKey);
+      if (w.ciExpired === true) {
+        activeWaitKeys.add(expiredKey);
+      }
       if (!options.attentionSink) continue;
       const since = w.firstWaitingAtMs ?? now;
       const elapsedMs = now - since;
-      if (elapsedMs >= thresholdMs || w.ciExpired === true) {
-        const elapsedMin = Math.floor(elapsedMs / 60_000);
+      const elapsedMin = Math.floor(elapsedMs / 60_000);
+      if (w.ciExpired === true) {
         await publishAttentionOnce(state, lock, {
-          dedupeKey: key,
+          dedupeKey: expiredKey,
           projectId,
           repo,
           trainId: `wait-pr-${w.prNumber}`,
-          title:
-            w.ciExpired === true
-              ? `PR #${w.prNumber} bloqueado: prazo de CI expirado (${elapsedMin} min)`
-              : `PR #${w.prNumber} em espera há ${elapsedMin} min`,
+          title: `PR #${w.prNumber} bloqueado: prazo de CI expirado (${elapsedMin} min)`,
           summary: `${w.detail} (limite: ${limitMinutes} min)`,
           lotIds: [w.lotId],
           options: [],
-          kind: w.ciExpired === true ? "blocker" : "finding",
-          severity: w.ciExpired === true ? "high" : "medium",
+          kind: "blocker",
+          severity: "high",
+        });
+      } else if (elapsedMs >= thresholdMs) {
+        await publishAttentionOnce(state, lock, {
+          dedupeKey: warnKey,
+          projectId,
+          repo,
+          trainId: `wait-pr-${w.prNumber}`,
+          title: `PR #${w.prNumber} em espera há ${elapsedMin} min`,
+          summary: `${w.detail} (limite: ${limitMinutes} min)`,
+          lotIds: [w.lotId],
+          options: [],
+          kind: "finding",
+          severity: "medium",
         });
       }
     }
