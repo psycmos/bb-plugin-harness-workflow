@@ -577,6 +577,7 @@ export const ReleaseTrainPrSourceRepoFileSchema = z.strictObject({
   maxUpdateAttemptsPerPr: z.int().min(1).max(20).optional(),
   updateCooldownSec: z.int().min(10).max(3600).optional(),
   waitAlertAfterMinutes: z.int().min(1).max(1440).optional(),
+  waitCiTimeoutMinutes: z.int().min(1).max(2880).optional(),
   removeLabelOnEviction: z.boolean().optional(),
   commentOnEviction: z.boolean().optional(),
   allowedAuthorAssociations: z.array(PrAuthorAssociationSchema).min(1).optional(),
@@ -598,6 +599,7 @@ export const ReleaseTrainPrSourceSchema = z.strictObject({
   maxUpdateAttemptsPerPr: z.int().min(1).max(20).optional(),
   updateCooldownSec: z.int().min(10).max(3600).optional(),
   waitAlertAfterMinutes: z.int().min(1).max(1440).optional(),
+  waitCiTimeoutMinutes: z.int().min(1).max(2880).optional(),
   removeLabelOnEviction: z.boolean().default(DEFAULT_PR_SOURCE_CONFIG.removeLabelOnEviction),
   commentOnEviction: z.boolean().default(DEFAULT_PR_SOURCE_CONFIG.commentOnEviction),
   allowedAuthorAssociations: z
@@ -832,6 +834,15 @@ export const RELEASE_TRAIN_PRESETS: Readonly<Record<ReleaseTrainPresetId, Releas
 
 export function createDefaultRepoConfig(): ReleaseTrainRepoConfig {
   return ReleaseTrainRepoConfigSchema.parse({});
+}
+
+export function resolveWaitCiTimeoutMinutes(
+  prSource: Pick<ReleaseTrainPrSourceConfig, "waitAlertAfterMinutes" | "waitCiTimeoutMinutes">,
+): number {
+  if (prSource.waitCiTimeoutMinutes !== undefined) {
+    return prSource.waitCiTimeoutMinutes;
+  }
+  return (prSource.waitAlertAfterMinutes ?? 30) * 2;
 }
 
 export function createDefaultReleaseTrainStore(): ReleaseTrainStore {
@@ -1130,6 +1141,9 @@ export function resolveEffectiveRepoConfig(
     }
     if (repo.prSource.requiredStatusSources !== undefined) {
       refusedOverrides.push("prSource.requiredStatusSources: owner-only setting ignored from repo config");
+    }
+    if (repo.prSource.waitCiTimeoutMinutes !== undefined) {
+      refusedOverrides.push("prSource.waitCiTimeoutMinutes: owner-only setting ignored from repo config");
     }
     if (repo.prSource.removeLabelOnEviction !== undefined) {
       effectivePrSource.removeLabelOnEviction = repo.prSource.removeLabelOnEviction;

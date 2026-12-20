@@ -279,6 +279,7 @@ const trainWaitingOutdatedPrSchema = z.object({
   headSha: z.string(),
   phase: z.enum(["outdated", "waiting-ci", "conflict", "attempts-exhausted"]).optional(),
   firstWaitingAtMs: z.number().optional(),
+  ciExpired: z.boolean().optional(),
   detail: z.string(),
 });
 const trainConfigSourceInfoSchema = z.object({
@@ -3365,6 +3366,7 @@ export function createHarnessService({
   monitorThreadAlive,
   storageDir = null,
   releaseTrainDeps,
+  diagnosePushActor: diagnosePushActorFn = diagnosePushActor,
   releaseTrainTimerScheduler,
   prSourceDeps,
   runBbJson: bbJsonRunner = runBbJson,
@@ -3405,6 +3407,8 @@ export function createHarnessService({
   storageDir?: string | null;
   /** Optional executor dependencies for Release Train delivery (git/PR/crew/graph/exec). */
   releaseTrainDeps?: ExecutorDeps;
+  /** Optional injectable push-actor diagnostics for `release_train_status` (HAR-1054; avoids real `gh`). */
+  diagnosePushActor?: typeof diagnosePushActor;
   /** Optional one-shot timer scheduler for Release Train window wake-ups. */
   releaseTrainTimerScheduler?: ReleaseTrainTimerScheduler;
   /** Optional injectable runtime dependencies for PR source polling and feedback. */
@@ -3976,6 +3980,7 @@ export function createHarnessService({
         repo,
         config: effective,
         existingPendingLots,
+        existingWaitingOutdated: statusBefore?.trains[0]?.waitingOutdatedPrs ?? [],
         existingUpdateStates: statusBefore?.trains[0]?.prUpdateStates ?? [],
         deps: {
           fetchOpenPrs,
@@ -4092,7 +4097,11 @@ export function createHarnessService({
       let nextPendingCount = statusBeforeEval?.trains[0]?.collected ?? activeQueueCount;
       if (
         evaluateAfterScan &&
-        (ingestedCount > 0 || staleEvictedCount > 0 || nextPendingCount > 0 || collected.waitingOutdated.length > 0)
+        (ingestedCount > 0 ||
+          staleEvictedCount > 0 ||
+          nextPendingCount > 0 ||
+          collected.waitingOutdated.length > 0 ||
+          existingWaitingCount > 0)
       ) {
         try {
           await releaseTrainEngine.evaluateRepo({ projectId, repo, activeRepoRuns: 0 });
@@ -7473,7 +7482,7 @@ export function createHarnessService({
           if (entry.repo && view.pushActor === undefined) {
             const remote = cfgStore.projects[entry.projectId]?.remote ?? "origin";
             try {
-              const actor = await diagnosePushActor({
+              const actor = await diagnosePushActorFn({
                 repo: entry.repo,
                 remote,
                 deps: { gitRunner: rtGitRunner },

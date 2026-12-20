@@ -213,7 +213,8 @@ export async function diagnosePushActor(params: DiagnosePushActorParams): Promis
   const remote = params.remote ?? "origin";
   const timeoutMs = params.timeoutMs ?? 5_000;
   const gitRunner = params.deps?.gitRunner ?? defaultGitRunner;
-  const runGh = params.deps?.runGh ?? defaultGhRunner;
+  const injectedRunGh = params.deps?.runGh;
+  const runGh = injectedRunGh ?? defaultGhRunner;
   const env = params.env ?? process.env;
 
   // 1. Remote URL inspection (in-memory only; never returned or logged)
@@ -245,7 +246,9 @@ export async function diagnosePushActor(params: DiagnosePushActorParams): Promis
   const overrides = hasGitConfigOverride || hasEnvOverride;
 
   // 4. GitHub actor login & repository push/admin permissions (read-only gh api)
-  const userRes = await runGh(["api", "user"], repo, timeoutMs);
+  // HAR-1054: remoto sem slug GitHub (caminho local/ausente) e sem runGh injectado → nunca chamar o `gh` real.
+  const skipRealGh = slug === null && injectedRunGh === undefined;
+  const userRes = skipRealGh ? { status: 1, stdout: "", stderr: "" } : await runGh(["api", "user"], repo, timeoutMs);
   const login = userRes.status === 0 ? parseSafeLogin(userRes.stdout) : null;
 
   let canPush = false;
