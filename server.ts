@@ -279,6 +279,7 @@ const trainWaitingOutdatedPrSchema = z.object({
   headSha: z.string(),
   phase: z.enum(["outdated", "waiting-ci", "conflict", "attempts-exhausted"]).optional(),
   firstWaitingAtMs: z.number().optional(),
+  ciExpired: z.boolean().optional(),
   detail: z.string(),
 });
 const trainConfigSourceInfoSchema = z.object({
@@ -3976,6 +3977,7 @@ export function createHarnessService({
         repo,
         config: effective,
         existingPendingLots,
+        existingWaitingOutdated: statusBefore?.trains[0]?.waitingOutdatedPrs ?? [],
         existingUpdateStates: statusBefore?.trains[0]?.prUpdateStates ?? [],
         deps: {
           fetchOpenPrs,
@@ -4092,7 +4094,11 @@ export function createHarnessService({
       let nextPendingCount = statusBeforeEval?.trains[0]?.collected ?? activeQueueCount;
       if (
         evaluateAfterScan &&
-        (ingestedCount > 0 || staleEvictedCount > 0 || nextPendingCount > 0 || collected.waitingOutdated.length > 0)
+        (ingestedCount > 0 ||
+          staleEvictedCount > 0 ||
+          nextPendingCount > 0 ||
+          collected.waitingOutdated.length > 0 ||
+          existingWaitingCount > 0)
       ) {
         try {
           await releaseTrainEngine.evaluateRepo({ projectId, repo, activeRepoRuns: 0 });
