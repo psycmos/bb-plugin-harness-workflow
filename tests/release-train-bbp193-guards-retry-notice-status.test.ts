@@ -1,6 +1,6 @@
 import { execFileSync } from "node:child_process";
-import { chmodSync, existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
-import { homedir, tmpdir } from "node:os";
+import { chmodSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
 import {
@@ -15,9 +15,7 @@ import {
   type OpenPullRequest,
 } from "../src/release-train/pr-source.ts";
 import {
-  createDefaultBbCliRunner,
   createValidatedSendCrew,
-  defaultHarnessRuntimeConfigPath,
   resolveIntegratorCrewTarget,
 } from "../src/release-train/integrator-resolver.ts";
 import { defaultFetchOpenPrsGraphQl } from "../server.ts";
@@ -934,78 +932,127 @@ process.exit(rc);
     expect(classifyRequiredStatusOnHead(truncatedRes.prs[0]!, "pr-verde")).toBe("failed");
   });
 
-  it("C2b. resolvedor real (bb crew ps --project) resolve integrador do domínio dinamicamente e createValidatedSendCrew valida JSON de resposta", async () => {
-    const runtimeCfgPath =
-      process.env.HARNESS_RUNTIME_CONFIG_PATH ?? defaultHarnessRuntimeConfigPath();
-    const runtimeCfg = existsSync(runtimeCfgPath)
-      ? (JSON.parse(readFileSync(runtimeCfgPath, "utf8")) as {
-          integratorsByDomain?: Record<string, { integratorProjectId?: string; memberAddress?: string }>;
-        })
-      : null;
-    const ecomEntry = runtimeCfg?.integratorsByDomain?.ecommerce;
-    const liveProjectId = ecomEntry?.integratorProjectId ?? "";
-    const liveMemberAddress = ecomEntry?.memberAddress ?? "execucao-integrador@ecommerce";
-    const liveCrew = liveMemberAddress.split("@")[1] || "ecommerce";
-
-    const realBb = createDefaultBbCliRunner(() => process.env.BB_CLI?.trim() || "bb");
-    if (liveProjectId) {
-      const liveResolved = await resolveIntegratorCrewTarget({
-        crew: liveCrew,
-        memberAddress: liveMemberAddress,
-        projectId: liveProjectId,
-        runBb: realBb,
-      });
-      expect(liveResolved.ok).toBe(true);
-      if (liveResolved.ok) {
-        expect(liveResolved.projectId).toBe(liveProjectId);
-        expect(liveResolved.crew).toBe(liveCrew);
-        expect(liveResolved.memberAddress).toBe(liveMemberAddress);
-        expect(liveResolved.threadId).toMatch(/^thr_/);
-      }
-
-      // Integração local: resolvedor REAL (`bb crew ps`), envio SIMULADO (`bb crew send` interceptado para não enviar mensagem real)
-      const sentCommands: string[][] = [];
-      const sendCrewWithRealResolver = createValidatedSendCrew({
-        runBb: async (args, timeoutMs) => {
-          if (args[0] === "crew" && args[1] === "ps") {
-            return realBb(args, timeoutMs);
-          }
-          sentCommands.push([...args]);
-          return {
-            status: 0,
-            stdout: JSON.stringify({ ok: true, messageId: "msg_sim_920" }),
-            stderr: "",
-          };
+  it("C2b. resolvedor (crew ps --project) resolve integrador do domínio dinamicamente e createValidatedSendCrew valida JSON de resposta, sem bb real", async () => {
+    const fixtureDir = tmp("bbp193-c2b-");
+    const runtimeConfigPath = join(fixtureDir, "harness-runtime-config.json");
+    const codeProjectId = "code-project-synth";
+    const liveProjectId = "integrator-project-synth";
+    const liveMemberAddress = "execucao-integrador@ecommerce";
+    const liveCrew = "ecommerce";
+    const manifestPath = join(fixtureDir, "manifest-sim.json");
+    writeFileSync(
+      runtimeConfigPath,
+      JSON.stringify({
+        projectDomainMap: { [codeProjectId]: "ecommerce" },
+        integratorsByDomain: {
+          ecommerce: { integratorProjectId: liveProjectId, memberAddress: liveMemberAddress },
         },
-      });
-      const sendOk = await sendCrewWithRealResolver({
-        crew: liveCrew,
-        memberAddress: liveMemberAddress,
-        projectId: liveProjectId,
-        manifestPath: join(homedir(), "manifest-sim.json"),
-        trainId: "tr-c2b-sim",
-      });
-      expect(sendOk).toEqual({ ok: true, messageId: "msg_sim_920" });
-      expect(sentCommands).toHaveLength(1);
-      expect(sentCommands[0]).toContain(liveMemberAddress);
-      expect(sentCommands[0]).toContain(liveProjectId);
+      }),
+    );
 
-      // Se bb crew send devolver rc=0 mas JSON inválido ou ok:false, falha fechado
-      const sendCrewBadJson = createValidatedSendCrew({
-        runBb: async (args, timeoutMs) => {
-          if (args[0] === "crew" && args[1] === "ps") return realBb(args, timeoutMs);
-          return { status: 0, stdout: "not-json", stderr: "" };
-        },
-      });
-      const badRes = await sendCrewBadJson({
-        crew: liveCrew,
-        memberAddress: liveMemberAddress,
-        projectId: liveProjectId,
-        manifestPath: join(homedir(), "manifest-sim.json"),
-        trainId: "tr-c2b-bad",
-      });
-      expect(badRes.ok).toBe(false);
-    }
+    const psStdout = JSON.stringify([
+      {
+        name: liveCrew,
+        status: "running",
+        members: [
+          {
+            key: "execucao-integrador",
+            address: liveMemberAddress,
+            thread: "present",
+            threadId: "thr_synth_c2b",
+            shift: 1,
+            status: "idle",
+          },
+        ],
+      },
+    ]);
+    const expectedPsArgs = ["crew", "ps", liveCrew, "--project", liveProjectId, "--json"];
+    const makeRunBb = (calls: string[][], sendResponse: { status: number; stdout: string; stderr: string }) =>
+      async (args: readonly string[]) => {
+        calls.push([...args]);
+        if (args[0] === "crew" && args[1] === "ps") {
+          expect([...args]).toEqual(expectedPsArgs);
+          return { status: 0, stdout: psStdout, stderr: "" };
+        }
+        if (args[0] === "crew" && args[1] === "send") return sendResponse;
+        throw new Error(`chamada bb inesperada: ${args.join(" ")}`);
+      };
+
+    // Resolução directa (projecto de código mapeado → projecto do integrador)
+    const resolveCalls: string[][] = [];
+    const resolved = await resolveIntegratorCrewTarget({
+      crew: liveCrew,
+      memberAddress: liveMemberAddress,
+      projectId: codeProjectId,
+      runBb: makeRunBb(resolveCalls, { status: 0, stdout: "{}", stderr: "" }),
+      runtimeConfigPath,
+    });
+    expect(resolved.ok).toBe(true);
+    if (!resolved.ok) throw new Error("resolução falhou");
+    expect(resolved.projectId).toBe(liveProjectId);
+    expect(resolved.crew).toBe(liveCrew);
+    expect(resolved.memberAddress).toBe(liveMemberAddress);
+    expect(resolved.threadId).toBe("thr_synth_c2b");
+    expect(resolveCalls).toEqual([expectedPsArgs]);
+
+    // Envio válido simulado
+    const okCalls: string[][] = [];
+    const sendOk = await createValidatedSendCrew({
+      runBb: makeRunBb(okCalls, {
+        status: 0,
+        stdout: JSON.stringify({ ok: true, messageId: "msg_sim_920" }),
+        stderr: "",
+      }),
+      runtimeConfigPath,
+    })({
+      crew: liveCrew,
+      memberAddress: liveMemberAddress,
+      projectId: codeProjectId,
+      manifestPath,
+      trainId: "tr-c2b-sim",
+    });
+    expect(sendOk).toEqual({ ok: true, messageId: "msg_sim_920" });
+    expect(okCalls).toHaveLength(2);
+    expect(okCalls[0]).toEqual(expectedPsArgs);
+    expect(okCalls[1]![0]).toBe("crew");
+    expect(okCalls[1]![1]).toBe("send");
+    expect(okCalls[1]).toContain(liveMemberAddress);
+    expect(okCalls[1]).toContain(liveProjectId);
+    expect(okCalls[1]).toContain(liveCrew);
+
+    // rc=0 com JSON inválido → falha fechado
+    const badCalls: string[][] = [];
+    const badRes = await createValidatedSendCrew({
+      runBb: makeRunBb(badCalls, { status: 0, stdout: "not-json", stderr: "" }),
+      runtimeConfigPath,
+    })({
+      crew: liveCrew,
+      memberAddress: liveMemberAddress,
+      projectId: codeProjectId,
+      manifestPath,
+      trainId: "tr-c2b-bad",
+    });
+    expect(badRes.ok).toBe(false);
+    expect(badCalls).toHaveLength(2);
+
+    // rc=0 com ok:false → falha fechado
+    const notOkCalls: string[][] = [];
+    const notOkRes = await createValidatedSendCrew({
+      runBb: makeRunBb(notOkCalls, {
+        status: 0,
+        stdout: JSON.stringify({ ok: false, error: { message: "recusado" } }),
+        stderr: "",
+      }),
+      runtimeConfigPath,
+    })({
+      crew: liveCrew,
+      memberAddress: liveMemberAddress,
+      projectId: codeProjectId,
+      manifestPath,
+      trainId: "tr-c2b-notok",
+    });
+    expect(notOkRes).toEqual({ ok: false, error: "recusado" });
+    expect(notOkCalls).toHaveLength(2);
 
     // Se a crew não existir no projecto, falha fechado (nunca envia)
     let sendCalledWhenMissing = false;
@@ -1017,12 +1064,13 @@ process.exit(rc);
         sendCalledWhenMissing = true;
         return { status: 0, stdout: JSON.stringify({ ok: true, messageId: "never" }), stderr: "" };
       },
+      runtimeConfigPath,
     });
     const missingRes = await sendCrewMissing({
       crew: "inexistente",
       memberAddress: "execucao-integrador@inexistente",
       projectId: "missing-project",
-      manifestPath: join(homedir(), "manifest-sim.json"),
+      manifestPath,
       trainId: "tr-c2b-missing",
     });
     expect(missingRes.ok).toBe(false);
