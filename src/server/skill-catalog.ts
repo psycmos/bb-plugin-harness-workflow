@@ -598,14 +598,14 @@ export async function loadSkillCatalog(options: LoadSkillCatalogOptions): Promis
       ? [join(releasesRoot, options.releaseSha, "skills")]
       : []),
   ];
-  const userProviderLexical = normalizeAbsoluteRoots([
-    ...(options.authorizedRoots?.userProviderRoots ?? [
+  const userProviderLexical = normalizeAbsoluteRoots(
+    options.authorizedRoots?.userProviderRoots ?? [
       join(resolvedHome, ".claude", "skills"),
       join(resolvedHome, ".agents", "skills"),
       join(resolvedHome, ".codex", "skills"),
-    ]),
-    ...releaseSkillRoots,
-  ]);
+      ...releaseSkillRoots,
+    ],
+  );
   const pluginLexical = normalizeAbsoluteRoots([
     ...(options.authorizedRoots?.pluginRoots ?? []),
     ...(options.pluginDir ? [join(options.pluginDir, "skills")] : []),
@@ -613,13 +613,14 @@ export async function loadSkillCatalog(options: LoadSkillCatalogOptions): Promis
   ]);
 
   const releaseLexicalSet = new Set(normalizeAbsoluteRoots(releaseSkillRoots));
+  const authorizedReleaseLexical = userProviderLexical.filter((r) => releaseLexicalSet.has(r));
   const providerOnlyLexical = userProviderLexical.filter((r) => !releaseLexicalSet.has(r));
   const [userBbReal, providerOnlyReal, pluginReal, releasesRootReal, releaseSkillsReal] = await Promise.all([
     resolveExistingRoots(userBbLexical, fs),
     resolveExistingRoots(providerOnlyLexical, fs),
     resolveExistingRoots(pluginLexical, fs),
-    resolveExistingRoots([releasesRoot], fs),
-    resolveExistingRoots([...releaseLexicalSet], fs),
+    authorizedReleaseLexical.length > 0 ? resolveExistingRoots([releasesRoot], fs) : Promise.resolve([]),
+    resolveExistingRoots(authorizedReleaseLexical, fs),
   ]);
   // A raiz real de cada release tem de ficar dentro da árvore canónica de releases
   // (current/ e skills/ podem ser symlinks, mas nunca para fora de releasesRoot).
