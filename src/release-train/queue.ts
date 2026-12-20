@@ -281,6 +281,8 @@ export interface RepoQueueState {
   pendingDelivery?: PendingDelivery | null;
   lastRejection?: LastRejectionRecord | null;
   lastGuardResults?: Record<string, ReleaseTrainGuardExecutionResult>;
+  /** BBP-204: identifica o ensaio verde de `propose` (comboio, base e guardas configuradas). */
+  lastProposeRehearsal?: { dedupeKey: string; baseSha: string; guardsFingerprint: string } | null;
   lastNoticeError?: string | null;
   pendingPostMergeNotices?: PendingPostMergeNotice[];
   pendingMergeIntent?: PendingMergeIntent | null;
@@ -2663,8 +2665,23 @@ export function createReleaseTrainEngine(options: ReleaseTrainEngineOptions) {
           effectiveConfig.autoIntegrationSwitchPath !== null ||
           effectiveConfig.excludeMigrationPaths.length > 0 ||
           effectiveConfig.preMergeCommand !== null;
+        const rehearsalBaseSha = resolveBaseSha(input.repo, targetBranch, config.remote, input.baseSha);
+        const guardsFingerprint = JSON.stringify({
+          sw: effectiveConfig.autoIntegrationSwitchPath,
+          mig: effectiveConfig.excludeMigrationPaths,
+          cmd: effectiveConfig.preMergeCommand,
+          pg: effectiveConfig.preMergeGuards,
+          pr: effectiveConfig.prSource,
+          rq: effectiveConfig.requirePreMergeGuards,
+        });
+        const prevRehearsal = state.lastProposeRehearsal ?? null;
+        // A deduplicação da Atenção (pendingProposal) é independente da validade do ensaio:
+        // só se reutiliza o ensaio verde para o mesmo comboio, a mesma base e as mesmas guardas.
         const alreadyProvenOk =
-          state.pendingProposal?.dedupeKey === dedupeKey &&
+          prevRehearsal !== null &&
+          prevRehearsal.dedupeKey === dedupeKey &&
+          prevRehearsal.baseSha === rehearsalBaseSha &&
+          prevRehearsal.guardsFingerprint === guardsFingerprint &&
           Object.values(state.lastGuardResults ?? {}).length > 0 &&
           Object.values(state.lastGuardResults ?? {}).every((g) => g.ok);
         if (rehearsalConfigured && batchLots.length === 1 && !alreadyProvenOk) {
@@ -2672,7 +2689,7 @@ export function createReleaseTrainEngine(options: ReleaseTrainEngineOptions) {
           const rehearsal = await runProposeGuardsDryRun({
             repo: input.repo,
             trainId,
-            baseSha: resolveBaseSha(input.repo, targetBranch, config.remote, input.baseSha),
+            baseSha: rehearsalBaseSha,
             lots: batchLots,
             config: effectiveConfig,
             logsDir: join(repoDir(input.repo, targetBranch), "logs"),
@@ -2685,6 +2702,9 @@ export function createReleaseTrainEngine(options: ReleaseTrainEngineOptions) {
           };
           for (const gr of rehearsal.guardResults) nextGuards[gr.id] = gr;
           state.lastGuardResults = nextGuards;
+          state.lastProposeRehearsal = rehearsal.ok
+            ? { dedupeKey, baseSha: rehearsalBaseSha, guardsFingerprint }
+            : null;
           if (!rehearsal.ok) {
             // Falha real registada; nada avança nem é fundido e a fila fica intacta (sem expulsar lotes).
             state.runtimeState = "guard-blocked";

@@ -1,5 +1,5 @@
 import { execFileSync } from "node:child_process";
-import { chmodSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { chmodSync, existsSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
@@ -1206,5 +1206,64 @@ process.exit(rc);
     expect(g?.status).toBe("failed");
     expect(g?.ok).toBe(false);
     expect(st.trains[0]?.pendingLotsCount ?? st.trains[0]?.pendingLots?.length ?? 1).toBeGreaterThan(0);
+  });
+  it("BBP-204: em propose, acrescentar uma guarda à configuração após um ensaio verde força novo ensaio das guardas", async () => {
+    const { repo, baseSha } = createRepoWithRemote();
+    const headSha = commitOnBranch(repo, baseSha, "pr-952", { "src/r.ts": "export const r = 1;\n" });
+    const lot = makePrLot(repo, 952, baseSha, headSha, ["src/r.ts"]);
+    const storageDir = tmp("rt-bbp204c-store-");
+    const switchDir = tmp("rt-bbp204c-switch-");
+    const switchPath = join(switchDir, "integracao-automatica");
+    writeFileSync(switchPath, "on\n", "utf8");
+    const markerPath = join(switchDir, "pre-merge-ran");
+    let cfg = makeLocalMergeConfig({ mode: "propose", autoIntegrationSwitchPath: switchPath });
+    const engine = createReleaseTrainEngine({
+      storageDir,
+      getConfig: () => ({ version: 1, configRevision: 1, projects: { p1: cfg } }) as ReleaseTrainStore,
+      attentionSink: { publish: () => {}, dismiss() {} },
+      deps: {
+        execFile: defaultExecFile,
+        gitRunner: defaultGitRunner,
+        revalidatePr: async () =>
+          makePrSnapshot(952, headSha, [
+            { name: "pr-verde", state: "COMPLETED", conclusion: "SUCCESS", completedAt: "2026-12-18T10:00:00Z" },
+          ]),
+      },
+    });
+    await engine.ingestLot({
+      projectId: "p1",
+      projectName: "Store",
+      repo,
+      targetBranch: "main",
+      lot: {
+        id: lot.id,
+        taskKey: lot.taskKey,
+        headSha: lot.headSha,
+        baseSha: lot.baseSha,
+        compositeTree: lot.compositeTree,
+        ownedPaths: lot.ownedPaths,
+        risk: lot.risk,
+        bundleDigest: lot.bundleDigest,
+        c1Count: 0,
+        securityActive: [],
+        source: lot.source,
+      },
+    });
+    const first = await engine.evaluateRepo({ projectId: "p1", repo, activeRepoRuns: 0, baseSha });
+    expect(first.action).toBe("proposed");
+    expect(existsSync(markerPath)).toBe(false);
+    // Acrescenta guardas (comando de pré-fusão + exclusão de migrações) após o ensaio verde.
+    cfg = {
+      ...cfg,
+      excludeMigrationPaths: ["drizzle/migrations/**"],
+      preMergeCommand: { program: "/usr/bin/touch", args: [markerPath] },
+    };
+    await engine.evaluateRepo({ projectId: "p1", repo, activeRepoRuns: 0, baseSha });
+    expect(existsSync(markerPath)).toBe(true);
+    const st = await engine.getStatus("p1");
+    const guards = st.trains[0]?.guards ?? [];
+    for (const id of ["pre-merge-command", "auto-integration-switch", "migration-exclusion"]) {
+      expect(guards.find((x: { id: string }) => x.id === id)?.status, id).toBe("ok");
+    }
   });
 });
