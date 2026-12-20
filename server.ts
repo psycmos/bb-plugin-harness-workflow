@@ -3366,6 +3366,7 @@ export function createHarnessService({
   monitorThreadAlive,
   storageDir = null,
   releaseTrainDeps,
+  diagnosePushActor: diagnosePushActorFn = diagnosePushActor,
   releaseTrainTimerScheduler,
   prSourceDeps,
   runBbJson: bbJsonRunner = runBbJson,
@@ -3406,6 +3407,8 @@ export function createHarnessService({
   storageDir?: string | null;
   /** Optional executor dependencies for Release Train delivery (git/PR/crew/graph/exec). */
   releaseTrainDeps?: ExecutorDeps;
+  /** Optional injectable push-actor diagnostics for `release_train_status` (HAR-1054; avoids real `gh`). */
+  diagnosePushActor?: typeof diagnosePushActor;
   /** Optional one-shot timer scheduler for Release Train window wake-ups. */
   releaseTrainTimerScheduler?: ReleaseTrainTimerScheduler;
   /** Optional injectable runtime dependencies for PR source polling and feedback. */
@@ -7479,7 +7482,7 @@ export function createHarnessService({
           if (entry.repo && view.pushActor === undefined) {
             const remote = cfgStore.projects[entry.projectId]?.remote ?? "origin";
             try {
-              const actor = await diagnosePushActor({
+              const actor = await diagnosePushActorFn({
                 repo: entry.repo,
                 remote,
                 deps: { gitRunner: rtGitRunner },
