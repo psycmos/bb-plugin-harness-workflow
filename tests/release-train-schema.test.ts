@@ -529,4 +529,38 @@ describe("resolveEffectiveRepoConfig fail-closed precedence (UI > repo)", () => 
     expect(res2.config.prSource.waitCiTimeoutMinutes).toBeUndefined();
     expect(res2.refusedOverrides.some((m) => m.includes("prSource.waitCiTimeoutMinutes"))).toBe(true);
   });
+  it("BBP-204: comandos idênticos no dono e no repo não geram aviso; comandos diferentes continuam recusados (dono prevalece)", () => {
+    const cmd = {
+      program: "/opt/tools/pesado",
+      args: ["node", "scripts/ci-pr-verde.mjs", "--base", "origin/main", "--modo", "comboio"],
+      timeoutMs: 900_000,
+    };
+    const owner = ReleaseTrainRepoConfigSchema.parse({
+      mode: "propose",
+      preMergeCommand: cmd,
+      verifyCommand: cmd,
+      publishCommand: cmd,
+    });
+    const same = resolveEffectiveRepoConfig(owner, {
+      preMergeCommand: { ...cmd, args: [...cmd.args] },
+      verifyCommand: { ...cmd, args: [...cmd.args] },
+      publishCommand: { ...cmd, args: [...cmd.args] },
+    });
+    expect(same.refusedOverrides.filter((m) => m.includes("Command"))).toEqual([]);
+    expect(same.config.verifyCommand).toEqual(cmd);
+
+    const other = { ...cmd, args: [...cmd.args, "--extra"] };
+    const diff = resolveEffectiveRepoConfig(owner, {
+      preMergeCommand: other,
+      verifyCommand: other,
+      publishCommand: other,
+    });
+    expect(diff.refusedOverrides.some((m) => m.startsWith("preMergeCommand:"))).toBe(true);
+    expect(diff.refusedOverrides.some((m) => m.startsWith("verifyCommand:"))).toBe(true);
+    expect(diff.refusedOverrides.some((m) => m.startsWith("publishCommand:"))).toBe(true);
+    expect(diff.config.verifyCommand).toEqual(cmd);
+
+    const timeoutDiff = resolveEffectiveRepoConfig(owner, { verifyCommand: { ...cmd, timeoutMs: 5_000 } });
+    expect(timeoutDiff.refusedOverrides.some((m) => m.startsWith("verifyCommand:"))).toBe(true);
+  });
 });

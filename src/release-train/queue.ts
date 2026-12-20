@@ -21,6 +21,7 @@ import {
   checkUntrustedLotsWithoutVerify,
   selectUnitGateBatch,
   executeTrainDelivery,
+  runProposeGuardsDryRun,
   type CommandExecutionRecord,
   type CommandFailureReasonKind,
   type ExecutorDeps,
@@ -2656,6 +2657,48 @@ export function createReleaseTrainEngine(options: ReleaseTrainEngineOptions) {
         await options.timerScheduler?.cancelOneShot(repoKey);
         state.nextWakeAtMs = null;
         state.runtimeState = "collecting";
+
+        // BBP-204: ensaio real das guardas de pré-fusão (sem fundir, sem push, sem tocar no remoto).
+        const rehearsalConfigured =
+          effectiveConfig.autoIntegrationSwitchPath !== null ||
+          effectiveConfig.excludeMigrationPaths.length > 0 ||
+          effectiveConfig.preMergeCommand !== null;
+        const alreadyProvenOk =
+          state.pendingProposal?.dedupeKey === dedupeKey &&
+          Object.values(state.lastGuardResults ?? {}).length > 0 &&
+          Object.values(state.lastGuardResults ?? {}).every((g) => g.ok);
+        if (rehearsalConfigured && batchLots.length === 1 && !alreadyProvenOk) {
+          lock.assertHeld();
+          const rehearsal = await runProposeGuardsDryRun({
+            repo: input.repo,
+            trainId,
+            baseSha: resolveBaseSha(input.repo, targetBranch, config.remote, input.baseSha),
+            lots: batchLots,
+            config: effectiveConfig,
+            logsDir: join(repoDir(input.repo, targetBranch), "logs"),
+            gitRunner,
+            nowMs,
+            deps: options.deps,
+          });
+          const nextGuards: Record<string, ReleaseTrainGuardExecutionResult> = {
+            ...(state.lastGuardResults ?? {}),
+          };
+          for (const gr of rehearsal.guardResults) nextGuards[gr.id] = gr;
+          state.lastGuardResults = nextGuards;
+          if (!rehearsal.ok) {
+            // Falha real registada; nada avança nem é fundido e a fila fica intacta (sem expulsar lotes).
+            state.runtimeState = "guard-blocked";
+            saveState(state, lock);
+            return {
+              action: "noop",
+              reason: rehearsal.reason ?? "propose-guards-failed",
+              decision,
+              trainId,
+              nextWakeAtMs: null,
+              refusedOverrides,
+            };
+          }
+        }
 
         if (state.pendingProposal?.dedupeKey !== dedupeKey) {
           lock.assertHeld();

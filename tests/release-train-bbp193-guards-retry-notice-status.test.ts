@@ -1094,4 +1094,117 @@ process.exit(rc);
     expect(missingRes.ok).toBe(false);
     expect(sendCalledWhenMissing).toBe(false);
   });
+  it("BBP-204: em propose corre as 3 guardas de pré-fusão sem fundir nem fazer push e persiste lastGuardResults no status", async () => {
+    const { repo, remote, baseSha } = createRepoWithRemote();
+    const headSha = commitOnBranch(repo, baseSha, "pr-950", { "src/p.ts": "export const p = 1;\n" });
+    const lot = makePrLot(repo, 950, baseSha, headSha, ["src/p.ts"]);
+    const storageDir = tmp("rt-bbp204-store-");
+    const switchDir = tmp("rt-bbp204-switch-");
+    const switchPath = join(switchDir, "integracao-automatica");
+    writeFileSync(switchPath, "on\n", "utf8");
+    const cfg = makeLocalMergeConfig({
+      mode: "propose",
+      autoIntegrationSwitchPath: switchPath,
+      excludeMigrationPaths: ["drizzle/migrations/**"],
+      preMergeCommand: { program: "/bin/true", args: [] },
+    });
+    const store: ReleaseTrainStore = { version: 1, configRevision: 1, projects: { p1: cfg } };
+    const proposals: AttentionProposalEvent[] = [];
+    const engine = createReleaseTrainEngine({
+      storageDir,
+      getConfig: () => store,
+      attentionSink: { publish: (ev) => void proposals.push(ev), dismiss() {} },
+      deps: {
+        execFile: defaultExecFile,
+        gitRunner: defaultGitRunner,
+        revalidatePr: async () =>
+          makePrSnapshot(950, headSha, [
+            { name: "pr-verde", state: "COMPLETED", conclusion: "SUCCESS", completedAt: "2026-12-18T10:00:00Z" },
+          ]),
+      },
+    });
+    await engine.ingestLot({
+      projectId: "p1",
+      projectName: "Store",
+      repo,
+      targetBranch: "main",
+      lot: {
+        id: lot.id,
+        taskKey: lot.taskKey,
+        headSha: lot.headSha,
+        baseSha: lot.baseSha,
+        compositeTree: lot.compositeTree,
+        ownedPaths: lot.ownedPaths,
+        risk: lot.risk,
+        bundleDigest: lot.bundleDigest,
+        c1Count: 0,
+        securityActive: [],
+        source: lot.source,
+      },
+    });
+    const remoteBefore = git(remote, ["rev-parse", "refs/heads/main"]);
+    const res = await engine.evaluateRepo({ projectId: "p1", repo, activeRepoRuns: 0, baseSha });
+    expect(res.action).toBe("proposed");
+    expect(proposals.length).toBe(1);
+    expect(git(remote, ["rev-parse", "refs/heads/main"])).toBe(remoteBefore);
+    const st = await engine.getStatus("p1");
+    const guards = st.trains[0]?.guards ?? [];
+    for (const id of ["pre-merge-command", "auto-integration-switch", "migration-exclusion"]) {
+      const g = guards.find((x: { id: string }) => x.id === id);
+      expect(g?.status, id).toBe("ok");
+      expect(g?.ok, id).toBe(true);
+      expect(g?.lastRunAtMs, id).toBeGreaterThan(0);
+    }
+  });
+
+  it("BBP-204: em propose, guarda falhada (interruptor off) regista a falha real, não funde e não destrói a fila", async () => {
+    const { repo, remote, baseSha } = createRepoWithRemote();
+    const headSha = commitOnBranch(repo, baseSha, "pr-951", { "src/q.ts": "export const q = 1;\n" });
+    const lot = makePrLot(repo, 951, baseSha, headSha, ["src/q.ts"]);
+    const storageDir = tmp("rt-bbp204b-store-");
+    const switchDir = tmp("rt-bbp204b-switch-");
+    const switchPath = join(switchDir, "integracao-automatica");
+    writeFileSync(switchPath, "off\n", "utf8");
+    const cfg = makeLocalMergeConfig({ mode: "propose", autoIntegrationSwitchPath: switchPath });
+    const store: ReleaseTrainStore = { version: 1, configRevision: 1, projects: { p1: cfg } };
+    const engine = createReleaseTrainEngine({
+      storageDir,
+      getConfig: () => store,
+      deps: {
+        execFile: defaultExecFile,
+        gitRunner: defaultGitRunner,
+        revalidatePr: async () =>
+          makePrSnapshot(951, headSha, [
+            { name: "pr-verde", state: "COMPLETED", conclusion: "SUCCESS", completedAt: "2026-12-18T10:00:00Z" },
+          ]),
+      },
+    });
+    await engine.ingestLot({
+      projectId: "p1",
+      projectName: "Store",
+      repo,
+      targetBranch: "main",
+      lot: {
+        id: lot.id,
+        taskKey: lot.taskKey,
+        headSha: lot.headSha,
+        baseSha: lot.baseSha,
+        compositeTree: lot.compositeTree,
+        ownedPaths: lot.ownedPaths,
+        risk: lot.risk,
+        bundleDigest: lot.bundleDigest,
+        c1Count: 0,
+        securityActive: [],
+        source: lot.source,
+      },
+    });
+    const remoteBefore = git(remote, ["rev-parse", "refs/heads/main"]);
+    await engine.evaluateRepo({ projectId: "p1", repo, activeRepoRuns: 0, baseSha });
+    expect(git(remote, ["rev-parse", "refs/heads/main"])).toBe(remoteBefore);
+    const st = await engine.getStatus("p1");
+    const g = (st.trains[0]?.guards ?? []).find((x: { id: string }) => x.id === "auto-integration-switch");
+    expect(g?.status).toBe("failed");
+    expect(g?.ok).toBe(false);
+    expect(st.trains[0]?.pendingLotsCount ?? st.trains[0]?.pendingLots?.length ?? 1).toBeGreaterThan(0);
+  });
 });
