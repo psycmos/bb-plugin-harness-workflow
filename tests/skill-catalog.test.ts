@@ -833,4 +833,296 @@ describe("PR-CAT · loadSkillCatalog", () => {
       sha256: sha256Hex(virtualBytes),
     });
   });
+
+  describe("HAR-734 · explicit userProviderRoots allowlist with release roots", () => {
+    const RELEASE_SHA = "0123456789abcdef0123456789abcdef01234567";
+
+    async function writeTestSkill(dir: string, body: string): Promise<string> {
+      await mkdir(dir, { recursive: true });
+      const file = join(dir, "SKILL.md");
+      await writeFile(file, body, "utf8");
+      return file;
+    }
+
+    it("rejects current and SHA release skills when authorizedRoots.userProviderRoots is explicitly empty", async () => {
+      const root = await makeTempDir("har734-empty-");
+      const homeDir = join(root, "home");
+      const repoDir = join(root, "repo");
+      const releasesRoot = join(root, "releases");
+      await mkdir(repoDir, { recursive: true });
+
+      const currentSkill = await writeTestSkill(join(releasesRoot, "current", "skills", "rel-current"), "# Current release skill\n");
+      const shaSkill = await writeTestSkill(join(releasesRoot, RELEASE_SHA, "skills", "rel-sha"), "# SHA release skill\n");
+
+      const runBbJson = makeBbStub({
+        environments: {
+          "env-1": { id: "env-1", projectId: "proj-1", hostId: "host-local", path: repoDir, status: "ready" },
+        },
+        skillsByEnv: {
+          "env-1": {
+            skills: [
+              { id: "skill_rel_current", name: "rel-current", scope: "provider-user", providers: ["claude-code"], filePath: currentSkill },
+              { id: "skill_rel_sha", name: "rel-sha", scope: "provider-user", providers: ["claude-code"], filePath: shaSkill },
+            ],
+          },
+        },
+      });
+
+      const result = await loadSkillCatalog({
+        bbProjectId: "proj-1",
+        environmentId: "env-1",
+        localHostId: "host-local",
+        homeDir,
+        releasesRoot,
+        releaseSha: RELEASE_SHA,
+        authorizedRoots: { userProviderRoots: [] },
+        runBbJson,
+      });
+
+      expect(result.ok).toBe(true);
+      if (!result.ok) return;
+      expect(result.skills).toEqual([]);
+      expect(result.rejected).toEqual(
+        expect.arrayContaining([
+          expect.objectContaining({ id: "skill_rel_current", reason: "unauthorized_origin" }),
+          expect.objectContaining({ id: "skill_rel_sha", reason: "unauthorized_origin" }),
+        ]),
+      );
+    });
+
+    it("accepts only explicitly allowlisted provider root and rejects release roots not listed", async () => {
+      const root = await makeTempDir("har734-custom-");
+      const homeDir = join(root, "home");
+      const repoDir = join(root, "repo");
+      const customRoot = join(root, "custom-provider-skills");
+      const releasesRoot = join(root, "releases");
+      await mkdir(repoDir, { recursive: true });
+
+      const customSkill = await writeTestSkill(join(customRoot, "allowed"), "# Allowed custom skill\n");
+      const currentSkill = await writeTestSkill(join(releasesRoot, "current", "skills", "rel-current"), "# Current release skill\n");
+      const shaSkill = await writeTestSkill(join(releasesRoot, RELEASE_SHA, "skills", "rel-sha"), "# SHA release skill\n");
+
+      const runBbJson = makeBbStub({
+        environments: {
+          "env-1": { id: "env-1", projectId: "proj-1", hostId: "host-local", path: repoDir, status: "ready" },
+        },
+        skillsByEnv: {
+          "env-1": {
+            skills: [
+              { id: "skill_custom", name: "allowed", scope: "provider-user", providers: ["claude-code"], filePath: customSkill },
+              { id: "skill_rel_current", name: "rel-current", scope: "provider-user", providers: ["claude-code"], filePath: currentSkill },
+              { id: "skill_rel_sha", name: "rel-sha", scope: "provider-user", providers: ["claude-code"], filePath: shaSkill },
+            ],
+          },
+        },
+      });
+
+      const result = await loadSkillCatalog({
+        bbProjectId: "proj-1",
+        environmentId: "env-1",
+        localHostId: "host-local",
+        homeDir,
+        releasesRoot,
+        releaseSha: RELEASE_SHA,
+        authorizedRoots: { userProviderRoots: [customRoot] },
+        runBbJson,
+      });
+
+      expect(result.ok).toBe(true);
+      if (!result.ok) return;
+      expect(result.skills.map((s) => s.id)).toEqual(["skill_custom"]);
+      expect(result.rejected).toEqual(
+        expect.arrayContaining([
+          expect.objectContaining({ id: "skill_rel_current", reason: "unauthorized_origin" }),
+          expect.objectContaining({ id: "skill_rel_sha", reason: "unauthorized_origin" }),
+        ]),
+      );
+    });
+
+    it("authorizes release roots by default when userProviderRoots is omitted", async () => {
+      const root = await makeTempDir("har734-default-");
+      const homeDir = join(root, "home");
+      const repoDir = join(root, "repo");
+      const releasesRoot = join(root, "releases");
+      await mkdir(repoDir, { recursive: true });
+
+      const claudeSkill = await writeTestSkill(join(homeDir, ".claude", "skills", "local"), "# Local skill\n");
+      const shaSkill = await writeTestSkill(join(releasesRoot, RELEASE_SHA, "skills", "rel-sha"), "# SHA release skill\n");
+      await symlink(join(releasesRoot, RELEASE_SHA), join(releasesRoot, "current"));
+      const currentAliasSkill = join(releasesRoot, "current", "skills", "rel-sha", "SKILL.md");
+
+      const runBbJson = makeBbStub({
+        environments: {
+          "env-1": { id: "env-1", projectId: "proj-1", hostId: "host-local", path: repoDir, status: "ready" },
+        },
+        skillsByEnv: {
+          "env-1": {
+            skills: [
+              { id: "skill_claude", name: "local", scope: "provider-user", providers: ["claude-code"], filePath: claudeSkill },
+              { id: "skill_rel_current", name: "rel-current", scope: "provider-user", providers: ["claude-code"], filePath: currentAliasSkill },
+              { id: "skill_rel_sha", name: "rel-sha", scope: "provider-user", providers: ["claude-code"], filePath: shaSkill },
+            ],
+          },
+        },
+      });
+
+      const result = await loadSkillCatalog({
+        bbProjectId: "proj-1",
+        environmentId: "env-1",
+        localHostId: "host-local",
+        homeDir,
+        releasesRoot,
+        releaseSha: RELEASE_SHA,
+        runBbJson,
+      });
+
+      expect(result.ok).toBe(true);
+      if (!result.ok) return;
+      expect(result.skills.map((s) => s.id).sort()).toEqual(["skill_claude", "skill_rel_current", "skill_rel_sha"]);
+    });
+
+    it("allows an explicitly allowlisted release root with legitimate symlink and rejects other unlisted release roots", async () => {
+      const root = await makeTempDir("har734-explicit-release-");
+      const homeDir = join(root, "home");
+      const repoDir = join(root, "repo");
+      const releasesRoot = join(root, "releases");
+      const currentTargetSha = "fedcba9876543210fedcba9876543210fedcba98";
+      await mkdir(repoDir, { recursive: true });
+
+      await writeTestSkill(join(releasesRoot, currentTargetSha, "skills", "rel-current"), "# Current release skill\n");
+      const shaSkill = await writeTestSkill(join(releasesRoot, RELEASE_SHA, "skills", "rel-sha"), "# SHA release skill\n");
+      await symlink(join(releasesRoot, currentTargetSha), join(releasesRoot, "current"));
+      const currentAliasSkill = join(releasesRoot, "current", "skills", "rel-current", "SKILL.md");
+
+      const runBbJson = makeBbStub({
+        environments: {
+          "env-1": { id: "env-1", projectId: "proj-1", hostId: "host-local", path: repoDir, status: "ready" },
+        },
+        skillsByEnv: {
+          "env-1": {
+            skills: [
+              { id: "skill_rel_current", name: "rel-current", scope: "provider-user", providers: ["claude-code"], filePath: currentAliasSkill },
+              { id: "skill_rel_sha", name: "rel-sha", scope: "provider-user", providers: ["claude-code"], filePath: shaSkill },
+            ],
+          },
+        },
+      });
+
+      const onlyCurrent = await loadSkillCatalog({
+        bbProjectId: "proj-1",
+        environmentId: "env-1",
+        localHostId: "host-local",
+        homeDir,
+        releasesRoot,
+        releaseSha: RELEASE_SHA,
+        authorizedRoots: { userProviderRoots: [join(releasesRoot, "current", "skills")] },
+        runBbJson,
+      });
+
+      expect(onlyCurrent.ok).toBe(true);
+      if (!onlyCurrent.ok) return;
+      expect(onlyCurrent.skills.map((s) => s.id)).toEqual(["skill_rel_current"]);
+      expect(onlyCurrent.rejected).toEqual(
+        expect.arrayContaining([
+          expect.objectContaining({ id: "skill_rel_sha", reason: "unauthorized_origin" }),
+        ]),
+      );
+
+      const onlySha = await loadSkillCatalog({
+        bbProjectId: "proj-1",
+        environmentId: "env-1",
+        localHostId: "host-local",
+        homeDir,
+        releasesRoot,
+        releaseSha: RELEASE_SHA,
+        authorizedRoots: { userProviderRoots: [join(releasesRoot, RELEASE_SHA, "skills")] },
+        runBbJson,
+      });
+
+      expect(onlySha.ok).toBe(true);
+      if (!onlySha.ok) return;
+      expect(onlySha.skills.map((s) => s.id)).toEqual(["skill_rel_sha"]);
+      expect(onlySha.rejected).toEqual(
+        expect.arrayContaining([
+          expect.objectContaining({ id: "skill_rel_current", reason: "unauthorized_origin" }),
+        ]),
+      );
+    });
+
+    it("enforces realpath confinement on an explicitly allowlisted release root when symlinks escape releasesRoot", async () => {
+      const root = await makeTempDir("har734-escape-");
+      const homeDir = join(root, "home");
+      const repoDir = join(root, "repo");
+      const releasesRoot = join(root, "releases");
+      const outsideRoot = join(root, "outside");
+      await mkdir(repoDir, { recursive: true });
+
+      const outsideSkill = await writeTestSkill(join(outsideRoot, "escaped"), "# Escaped skill\n");
+      await mkdir(join(releasesRoot, "current"), { recursive: true });
+      await symlink(outsideRoot, join(releasesRoot, "current", "skills"));
+
+      const validShaRoot = join(releasesRoot, RELEASE_SHA, "skills");
+      const validShaSkill = await writeTestSkill(join(validShaRoot, "legit"), "# Legit skill\n");
+      const escapingFileDir = join(validShaRoot, "file-escape");
+      await mkdir(escapingFileDir, { recursive: true });
+      const escapingFileLink = join(escapingFileDir, "SKILL.md");
+      await symlink(outsideSkill, escapingFileLink);
+
+      const runBbJson = makeBbStub({
+        environments: {
+          "env-1": { id: "env-1", projectId: "proj-1", hostId: "host-local", path: repoDir, status: "ready" },
+        },
+        skillsByEnv: {
+          "env-1": {
+            skills: [
+              {
+                id: "skill_current_escape",
+                name: "escaped",
+                scope: "provider-user",
+                providers: ["claude-code"],
+                filePath: join(releasesRoot, "current", "skills", "escaped", "SKILL.md"),
+              },
+              {
+                id: "skill_sha_legit",
+                name: "legit",
+                scope: "provider-user",
+                providers: ["claude-code"],
+                filePath: validShaSkill,
+              },
+              {
+                id: "skill_sha_file_escape",
+                name: "file-escape",
+                scope: "provider-user",
+                providers: ["claude-code"],
+                filePath: escapingFileLink,
+              },
+            ],
+          },
+        },
+      });
+
+      const result = await loadSkillCatalog({
+        bbProjectId: "proj-1",
+        environmentId: "env-1",
+        localHostId: "host-local",
+        homeDir,
+        releasesRoot,
+        releaseSha: RELEASE_SHA,
+        authorizedRoots: {
+          userProviderRoots: [join(releasesRoot, "current", "skills"), validShaRoot],
+        },
+        runBbJson,
+      });
+
+      expect(result.ok).toBe(true);
+      if (!result.ok) return;
+      expect(result.skills.map((s) => s.id)).toEqual(["skill_sha_legit"]);
+      expect(result.rejected).toEqual(
+        expect.arrayContaining([
+          expect.objectContaining({ id: "skill_current_escape", reason: "symlink_escape" }),
+          expect.objectContaining({ id: "skill_sha_file_escape", reason: "symlink_escape" }),
+        ]),
+      );
+    });
+  });
 });

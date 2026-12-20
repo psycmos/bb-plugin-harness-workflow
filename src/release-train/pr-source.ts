@@ -3,6 +3,7 @@ import type { GitRunner } from "./git-ops";
 import type { IngestLotInput } from "./queue";
 import {
   isDirectPushIntegrationStrategy,
+  resolveWaitCiTimeoutMinutes,
   type PrAuthorAssociation,
   type ReleaseTrainPrSourceConfig,
   type ReleaseTrainRepoConfig,
@@ -125,6 +126,7 @@ export interface PrUpdateState {
   status: PrUpdateStatus;
   detail: string;
   firstWaitingAtMs: number;
+  ciExpired?: boolean;
 }
 
 export interface PrUpdateAlert {
@@ -218,6 +220,7 @@ export interface CollectPrLotsParams {
   repo: string;
   config: ReleaseTrainRepoConfig;
   existingPendingLots?: readonly ExistingPendingPrLot[];
+  existingWaitingOutdated?: readonly WaitingOutdatedPr[];
   existingUpdateStates?: readonly PrUpdateState[];
   deps: CollectPrLotsDeps;
 }
@@ -228,6 +231,7 @@ export interface WaitingOutdatedPr {
   headSha: string;
   phase?: "outdated" | "waiting-ci" | "conflict" | "attempts-exhausted";
   firstWaitingAtMs?: number;
+  ciExpired?: boolean;
   detail: string;
 }
 
@@ -769,7 +773,11 @@ export async function collectPrLots(params: CollectPrLotsParams): Promise<Collec
   const outdatedCandidates: Array<{ pr: OpenPullRequest; headSha: string; targetSha: string }> = [];
   const supersedesLotIds: string[] = [];
   const stalePendingLotIds = new Set<string>();
+  const seenPrNumbers = new Set<number>();
   const seenPendingPrNumbers = new Set<number>();
+  const supersededWaitingPrNumbers = new Set<number>();
+  const waitCiTimeoutMinutes = resolveWaitCiTimeoutMinutes(prSource);
+  const waitCiTimeoutMs = waitCiTimeoutMinutes * 60_000;
   let remoteTargetFetched = false;
   let remoteTargetSha: string | null = null;
 
@@ -826,6 +834,7 @@ export async function collectPrLots(params: CollectPrLotsParams): Promise<Collec
     status: PrUpdateStatus;
     phase: NonNullable<WaitingOutdatedPr["phase"]>;
     detail: string;
+    ciExpired?: boolean;
   }) => {
     nextUpdateByPr.set(entry.prNumber, {
       prNumber: entry.prNumber,
@@ -837,6 +846,7 @@ export async function collectPrLots(params: CollectPrLotsParams): Promise<Collec
       status: entry.status,
       detail: entry.detail,
       firstWaitingAtMs: entry.firstWaitingAtMs,
+      ...(entry.ciExpired === true ? { ciExpired: true } : {}),
     });
     waitingOutdated.push({
       prNumber: entry.prNumber,
@@ -844,11 +854,13 @@ export async function collectPrLots(params: CollectPrLotsParams): Promise<Collec
       headSha: entry.headSha,
       phase: entry.phase,
       firstWaitingAtMs: entry.firstWaitingAtMs,
+      ...(entry.ciExpired === true ? { ciExpired: true } : {}),
       detail: entry.detail,
     });
   };
 
   for (const pr of openPrs) {
+    seenPrNumbers.add(pr.number);
     if (pendingByPrNumber.has(pr.number)) {
       seenPendingPrNumbers.add(pr.number);
     }
@@ -965,10 +977,14 @@ export async function collectPrLots(params: CollectPrLotsParams): Promise<Collec
       { requireSources },
     );
     const prevUpdate = prevUpdateByPr.get(pr.number);
+    const isSameTrackedHead =
+      prevUpdate !== undefined &&
+      (prevUpdate.newHeadSha === null || prevUpdate.newHeadSha.toLowerCase() === pr.headRefOid.toLowerCase());
     const isRecentlyUpdatedWaitingCi =
       prSource.onOutdated === "update" &&
       prevUpdate !== undefined &&
-      (prevUpdate.status === "waiting-ci" || prevUpdate.status === "updating");
+      (prevUpdate.status === "waiting-ci" || prevUpdate.status === "updating") &&
+      isSameTrackedHead;
     if (
       requiredStatusState === "pending" ||
       (requiredStatusState !== "green" &&
@@ -979,20 +995,34 @@ export async function collectPrLots(params: CollectPrLotsParams): Promise<Collec
     ) {
       markStaleIfPending(pr.number);
       if (isRecentlyUpdatedWaitingCi && prevUpdate) {
-        const detail = `à espera do ${prSource.requiredStatus} no PR #${pr.number} depois de actualizar o ramo`;
+        const isCiExpired =
+          prevUpdate.ciExpired === true || nowMs - prevUpdate.lastAttemptAtMs >= waitCiTimeoutMs;
+        const detail = isCiExpired
+          ? `PR #${pr.number} excedeu o prazo de espera (${waitCiTimeoutMinutes} min) pelo check obrigatório "${prSource.requiredStatus}" sem sucesso na ponta exacta ${pr.headRefOid.slice(0, 12)}`
+          : `à espera do ${prSource.requiredStatus} no PR #${pr.number} depois de actualizar o ramo`;
         recordPrWaitState({
           prNumber: pr.number,
           headSha: pr.headRefOid,
           targetSha: prevUpdate.lastTargetSha,
           baseHeadSha: prevUpdate.baseHeadSha,
-          newHeadSha: pr.headRefOid,
+          newHeadSha:
+            pr.headRefOid.toLowerCase() === prevUpdate.baseHeadSha.toLowerCase()
+              ? prevUpdate.newHeadSha
+              : pr.headRefOid,
           attempts: prevUpdate.attempts,
           lastAttemptAtMs: prevUpdate.lastAttemptAtMs,
           firstWaitingAtMs: prevUpdate.firstWaitingAtMs,
           status: "waiting-ci",
           phase: "waiting-ci",
           detail,
+          ciExpired: isCiExpired,
         });
+      } else if (prevUpdate && !isSameTrackedHead && requiredStatusState === "pending") {
+        // Ponta nova em execução de CI: preserva contagem de tentativas sem herdar ciExpired nem ocupar slot da ponta antiga.
+        supersededWaitingPrNumbers.add(pr.number);
+        const preserved: PrUpdateState = { ...prevUpdate };
+        delete preserved.ciExpired;
+        nextUpdateByPr.set(pr.number, preserved);
       }
       continue;
     }
@@ -1249,6 +1279,24 @@ export async function collectPrLots(params: CollectPrLotsParams): Promise<Collec
     });
   }
 
+  // HAR-633: numa leitura parcial (scanComplete === false), preservar integralmente
+  // prUpdateStates e waitingOutdated dos PRs não vistos ANTES de calcular o orçamento
+  // de slots de actualização (activeUpdates).
+  if (!scanComplete) {
+    for (const prev of params.existingUpdateStates ?? []) {
+      if (!seenPrNumbers.has(prev.prNumber) && !nextUpdateByPr.has(prev.prNumber)) {
+        nextUpdateByPr.set(prev.prNumber, { ...prev });
+      }
+    }
+    const recordedWaitingPrNumbers = new Set(waitingOutdated.map((w) => w.prNumber));
+    for (const prevWait of params.existingWaitingOutdated ?? []) {
+      if (!seenPrNumbers.has(prevWait.prNumber) && !recordedWaitingPrNumbers.has(prevWait.prNumber)) {
+        waitingOutdated.push({ ...prevWait });
+        recordedWaitingPrNumbers.add(prevWait.prNumber);
+      }
+    }
+  }
+
   // HAR-632: onOutdated === "update" — actualiza apenas os PRs atrasados mais antigos,
   // respeitando maxConcurrentUpdates (omissão 1) e maxUpdateAttemptsPerPr (omissão 3),
   // sem desperdiçar CI quando já há um lote actualizado pronto a fundir.
@@ -1265,7 +1313,11 @@ export async function collectPrLots(params: CollectPrLotsParams): Promise<Collec
     const cooldownMs = (prSource.updateCooldownSec ?? 120) * 1000;
     let activeUpdates = 0;
     for (const st of nextUpdateByPr.values()) {
-      if (st.status === "waiting-ci" || st.status === "updating") {
+      if (
+        (st.status === "waiting-ci" || st.status === "updating") &&
+        st.ciExpired !== true &&
+        !supersededWaitingPrNumbers.has(st.prNumber)
+      ) {
         activeUpdates += 1;
       }
     }
@@ -1313,8 +1365,13 @@ export async function collectPrLots(params: CollectPrLotsParams): Promise<Collec
         (prev.baseHeadSha === headSha || prev.lastTargetSha === targetSha) &&
         nowMs - prev.lastAttemptAtMs < cooldownMs
       ) {
-        activeUpdates += 1;
-        const detail = `à espera do ${prSource.requiredStatus} no PR #${pr.number} depois de actualizar o ramo`;
+        const isCiExpired = prev.ciExpired === true || nowMs - prev.lastAttemptAtMs >= waitCiTimeoutMs;
+        if (!isCiExpired) {
+          activeUpdates += 1;
+        }
+        const detail = isCiExpired
+          ? `PR #${pr.number} excedeu o prazo de espera (${waitCiTimeoutMinutes} min) pelo check obrigatório "${prSource.requiredStatus}" sem sucesso na ponta exacta ${headSha.slice(0, 12)}`
+          : `à espera do ${prSource.requiredStatus} no PR #${pr.number} depois de actualizar o ramo`;
         recordPrWaitState({
           prNumber: pr.number,
           headSha,
@@ -1327,6 +1384,7 @@ export async function collectPrLots(params: CollectPrLotsParams): Promise<Collec
           status: "waiting-ci",
           phase: "waiting-ci",
           detail,
+          ciExpired: isCiExpired,
         });
         continue;
       }
