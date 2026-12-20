@@ -966,7 +966,21 @@ process.exit(rc);
         ],
       },
     ]);
+    const expectedSendArgs = (trainId: string) => [
+      "crew",
+      "send",
+      liveMemberAddress,
+      `Fusão concluída no comboio ${trainId} [mergeKey: ${trainId}; compositeSha: n/a] (manifesto: ${manifestPath}). Avançar publicação/verificação segundo o mandato do domínio (idempotente se repetido).`,
+      "--crew",
+      liveCrew,
+      "--subject",
+      `Porta de fusão: ${trainId}`,
+      "--project",
+      liveProjectId,
+      "--json",
+    ];
     const expectedPsArgs = ["crew", "ps", liveCrew, "--project", liveProjectId, "--json"];
+    let currentTrainId = "";
     const makeRunBb = (calls: string[][], sendResponse: { status: number; stdout: string; stderr: string }) =>
       async (args: readonly string[]) => {
         calls.push([...args]);
@@ -974,7 +988,10 @@ process.exit(rc);
           expect([...args]).toEqual(expectedPsArgs);
           return { status: 0, stdout: psStdout, stderr: "" };
         }
-        if (args[0] === "crew" && args[1] === "send") return sendResponse;
+        if (args[0] === "crew" && args[1] === "send") {
+          expect([...args]).toEqual(expectedSendArgs(currentTrainId));
+          return sendResponse;
+        }
         throw new Error(`chamada bb inesperada: ${args.join(" ")}`);
       };
 
@@ -996,6 +1013,7 @@ process.exit(rc);
     expect(resolveCalls).toEqual([expectedPsArgs]);
 
     // Envio válido simulado
+    currentTrainId = "tr-c2b-sim";
     const okCalls: string[][] = [];
     const sendOk = await createValidatedSendCrew({
       runBb: makeRunBb(okCalls, {
@@ -1014,13 +1032,10 @@ process.exit(rc);
     expect(sendOk).toEqual({ ok: true, messageId: "msg_sim_920" });
     expect(okCalls).toHaveLength(2);
     expect(okCalls[0]).toEqual(expectedPsArgs);
-    expect(okCalls[1]![0]).toBe("crew");
-    expect(okCalls[1]![1]).toBe("send");
-    expect(okCalls[1]).toContain(liveMemberAddress);
-    expect(okCalls[1]).toContain(liveProjectId);
-    expect(okCalls[1]).toContain(liveCrew);
+    expect(okCalls[1]).toEqual(expectedSendArgs("tr-c2b-sim"));
 
     // rc=0 com JSON inválido → falha fechado
+    currentTrainId = "tr-c2b-bad";
     const badCalls: string[][] = [];
     const badRes = await createValidatedSendCrew({
       runBb: makeRunBb(badCalls, { status: 0, stdout: "not-json", stderr: "" }),
@@ -1034,8 +1049,10 @@ process.exit(rc);
     });
     expect(badRes.ok).toBe(false);
     expect(badCalls).toHaveLength(2);
+    expect(badCalls[1]).toEqual(expectedSendArgs("tr-c2b-bad"));
 
     // rc=0 com ok:false → falha fechado
+    currentTrainId = "tr-c2b-notok";
     const notOkCalls: string[][] = [];
     const notOkRes = await createValidatedSendCrew({
       runBb: makeRunBb(notOkCalls, {
@@ -1053,6 +1070,7 @@ process.exit(rc);
     });
     expect(notOkRes).toEqual({ ok: false, error: "recusado" });
     expect(notOkCalls).toHaveLength(2);
+    expect(notOkCalls[1]).toEqual(expectedSendArgs("tr-c2b-notok"));
 
     // Se a crew não existir no projecto, falha fechado (nunca envia)
     let sendCalledWhenMissing = false;
