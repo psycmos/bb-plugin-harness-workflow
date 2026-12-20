@@ -264,6 +264,20 @@ export const CommandSpecSchema = z
     }
   });
 
+/** BBP-204: igualdade estrutural de CommandSpec (program, args por elemento, timeoutMs). */
+export function commandSpecsEqual(
+  a: { program: string; args: readonly string[]; timeoutMs: number } | null | undefined,
+  b: { program: string; args: readonly string[]; timeoutMs: number } | null | undefined,
+): boolean {
+  if (!a || !b) return a === b;
+  return (
+    a.program === b.program &&
+    a.timeoutMs === b.timeoutMs &&
+    a.args.length === b.args.length &&
+    a.args.every((arg, i) => arg === b.args[i])
+  );
+}
+
 export const PreMergeCommandSpecSchema = CommandSpecSchema.refine(
   (cmd) => cmd.program.startsWith("/"),
   {
@@ -1238,13 +1252,13 @@ export function resolveEffectiveRepoConfig(
     refusedOverrides.push("pendingPostMergeNoticesMaxQueue: owner-only setting ignored from repo config");
   }
   // BBP-188: quando o dono definiu preMergeCommand/verifyCommand/publishCommand, o ficheiro do repositório não os substitui.
-  if (owner.preMergeCommand !== null && repo.preMergeCommand !== undefined) {
+  if (owner.preMergeCommand !== null && repo.preMergeCommand !== undefined && !commandSpecsEqual(owner.preMergeCommand, repo.preMergeCommand)) {
     refusedOverrides.push("preMergeCommand: owner setting takes precedence over repo config");
   }
-  if (owner.verifyCommand !== null && repo.verifyCommand !== undefined) {
+  if (owner.verifyCommand !== null && repo.verifyCommand !== undefined && !commandSpecsEqual(owner.verifyCommand, repo.verifyCommand)) {
     refusedOverrides.push("verifyCommand: owner setting takes precedence over repo config");
   }
-  if (owner.publishCommand !== null && repo.publishCommand !== undefined) {
+  if (owner.publishCommand !== null && repo.publishCommand !== undefined && !commandSpecsEqual(owner.publishCommand, repo.publishCommand)) {
     refusedOverrides.push("publishCommand: owner setting takes precedence over repo config");
   }
 
