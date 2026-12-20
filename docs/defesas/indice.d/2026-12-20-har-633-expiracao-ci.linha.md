@@ -1,0 +1,1 @@
+| 2026-12-20 | HAR-633 | Expiração fechada de `waiting-ci` (`prSource.waitCiTimeoutMinutes`) e preservação de estado/Atenções em scans parciais | [2026-12-20-har-633-expiracao-ci.md](../2026-12-20-har-633-expiracao-ci.md) |

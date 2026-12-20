@@ -1617,19 +1617,22 @@ export function createReleaseTrainEngine(options: ReleaseTrainEngineOptions) {
       if (!options.attentionSink) continue;
       const since = w.firstWaitingAtMs ?? now;
       const elapsedMs = now - since;
-      if (elapsedMs >= thresholdMs) {
+      if (elapsedMs >= thresholdMs || w.ciExpired === true) {
         const elapsedMin = Math.floor(elapsedMs / 60_000);
         await publishAttentionOnce(state, lock, {
           dedupeKey: key,
           projectId,
           repo,
           trainId: `wait-pr-${w.prNumber}`,
-          title: `PR #${w.prNumber} em espera há ${elapsedMin} min`,
+          title:
+            w.ciExpired === true
+              ? `PR #${w.prNumber} bloqueado: prazo de CI expirado (${elapsedMin} min)`
+              : `PR #${w.prNumber} em espera há ${elapsedMin} min`,
           summary: `${w.detail} (limite: ${limitMinutes} min)`,
           lotIds: [w.lotId],
           options: [],
-          kind: "finding",
-          severity: "medium",
+          kind: w.ciExpired === true ? "blocker" : "finding",
+          severity: w.ciExpired === true ? "high" : "medium",
         });
       }
     }
@@ -3666,6 +3669,7 @@ export function createReleaseTrainEngine(options: ReleaseTrainEngineOptions) {
         const primaryWait =
           waitingOutdatedPrs.find((w) => w.phase === "conflict") ??
           waitingOutdatedPrs.find((w) => w.phase === "attempts-exhausted") ??
+          waitingOutdatedPrs.find((w) => w.phase === "waiting-ci" && w.ciExpired === true) ??
           waitingOutdatedPrs.find((w) => w.phase === "waiting-ci") ??
           waitingOutdatedPrs[0]!;
         statusSummary = primaryWait.detail;

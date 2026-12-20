@@ -1077,3 +1077,610 @@ describe("HAR-632 · rework revisão cega (C1/C2/C3/C4 negativos obrigatórios)"
     expect(res.credentialHelper).toBeNull();
   });
 });
+
+describe("HAR-633 · expiração fechada de waiting-ci e preservação em scans parciais", () => {
+  it("RED/GREEN: após exceder waitCiTimeoutMinutes (omissão 2x waitAlertAfterMinutes = 60 min) com check ausente, NEUTRAL, SKIPPED ou STALE na mesma ponta, assinala ciExpired:true e liberta slot de actualização", async () => {
+    const cases: Array<{
+      label: string;
+      statusChecks: OpenPullRequest["statusChecks"];
+      statusRollupState: string | null;
+    }> = [
+      { label: "ausente", statusChecks: [], statusRollupState: null },
+      {
+        label: "NEUTRAL",
+        statusChecks: [{ name: "pr-verde", state: "COMPLETED", conclusion: "NEUTRAL", appSlug: "github-actions" }],
+        statusRollupState: "SUCCESS",
+      },
+      {
+        label: "SKIPPED",
+        statusChecks: [{ name: "pr-verde", state: "COMPLETED", conclusion: "SKIPPED", appSlug: "github-actions" }],
+        statusRollupState: "SUCCESS",
+      },
+      {
+        label: "STALE",
+        statusChecks: [{ name: "pr-verde", state: "COMPLETED", conclusion: "STALE", appSlug: "github-actions" }],
+        statusRollupState: "SUCCESS",
+      },
+    ];
+
+    for (const [idx, tc] of cases.entries()) {
+      const { repo, baseSha } = createRepo();
+      const prA = 1001 + idx * 2;
+      const prB = 1002 + idx * 2;
+      const cA = branchCommit(repo, baseSha, `pr-${prA}`, { [`a-${idx}.txt`]: "1\n" });
+      const cB = branchCommit(repo, baseSha, `pr-${prB}`, { [`b-${idx}.txt`]: "2\n" });
+      pushPr(repo, cA.headSha, prA);
+      pushPr(repo, cB.headSha, prB);
+
+      git(repo, ["checkout", "main"]);
+      writeFileSync(join(repo, `m-${idx}.txt`), "m\n", "utf8");
+      git(repo, ["add", `m-${idx}.txt`]);
+      git(repo, ["commit", "-m", `main m-${idx}`]);
+      git(repo, ["push", "origin", "main"]);
+      const mainNew = git(repo, ["rev-parse", "HEAD"]);
+
+      const cfg = unitConfig({}, { onOutdated: "update", maxConcurrentUpdates: 1 });
+      let updatedHeadA = "";
+      const updatedPrs: number[] = [];
+
+      const t0 = 50_000_000;
+      const scan1 = await collectPrLots({
+        projectId: "p1",
+        repo,
+        config: cfg,
+        deps: {
+          fetchOpenPrs: () => [openPr(prA, cA.headSha, baseSha), openPr(prB, cB.headSha, baseSha)],
+          getPrChangedFiles: ({ prNumber }) => [{ filename: prNumber === prA ? `a-${idx}.txt` : `b-${idx}.txt`, status: "added" }],
+          gitRunner: defaultGitRunner,
+          nowMs: () => t0,
+          updatePrBranch: ({ prNumber }) => {
+            updatedPrs.push(prNumber);
+            git(repo, ["checkout", `pr-${prNumber}`]);
+            git(repo, ["merge", "--no-edit", "main"]);
+            const newHead = git(repo, ["rev-parse", "HEAD"]);
+            if (prNumber === prA) updatedHeadA = newHead;
+            git(repo, ["checkout", "main"]);
+            pushPr(repo, newHead, prNumber);
+            return { ok: true, newHeadSha: newHead };
+          },
+        },
+      });
+      expect(updatedPrs).toEqual([prA]);
+
+      // Avança 61 min (> 60 min por omissão = 2 * 30 min) na mesma ponta com check não-verde não-terminal
+      const scanExpired = await collectPrLots({
+        projectId: "p1",
+        repo,
+        config: cfg,
+        existingWaitingOutdated: scan1.waitingOutdated,
+        existingUpdateStates: scan1.prUpdateStates,
+        deps: {
+          fetchOpenPrs: () => [
+            openPr(prA, updatedHeadA, mainNew, {
+              statusRollupHeadOid: tc.statusRollupState ? updatedHeadA : null,
+              statusRollupState: tc.statusRollupState,
+              statusChecks: tc.statusChecks,
+            }),
+            openPr(prB, cB.headSha, baseSha),
+          ],
+          getPrChangedFiles: ({ prNumber }) => [{ filename: prNumber === prA ? `a-${idx}.txt` : `b-${idx}.txt`, status: "added" }],
+          gitRunner: defaultGitRunner,
+          nowMs: () => t0 + 61 * 60_000,
+          updatePrBranch: ({ prNumber }) => {
+            updatedPrs.push(prNumber);
+            return { ok: true };
+          },
+        },
+      });
+
+      const waitA = scanExpired.waitingOutdated.find((w) => w.prNumber === prA);
+      const stateA = scanExpired.prUpdateStates.find((s) => s.prNumber === prA);
+      expect(waitA?.phase, `case ${tc.label}`).toBe("waiting-ci");
+      expect(waitA?.ciExpired, `case ${tc.label}`).toBe(true);
+      expect(stateA?.ciExpired, `case ${tc.label}`).toBe(true);
+      expect(stateA?.attempts, `case ${tc.label}`).toBe(1);
+      expect(scanExpired.evictions, `case ${tc.label}`).toHaveLength(0);
+      // Slot libertado: PR B pode agora ser actualizado, PR A não dispara novo updatePrBranch
+      expect(updatedPrs, `case ${tc.label}`).toEqual([prA, prB]);
+    }
+  });
+
+  it("RED/GREEN: handler real de scan com hasNextPage:true preserva waitingOutdatedPrs, prUpdateStates (tentativas/cooldown) e não chama dismiss da Atenção activa", async () => {
+    const { repo, baseSha } = createRepo();
+    const storageDir = tmp("rt-h633-partial-scan-");
+    const c1 = branchCommit(repo, baseSha, "pr-1101", { "p1.txt": "1\n" });
+    pushPr(repo, c1.headSha, 1101);
+
+    git(repo, ["checkout", "main"]);
+    writeFileSync(join(repo, "m1101.txt"), "m\n", "utf8");
+    git(repo, ["add", "m1101.txt"]);
+    git(repo, ["commit", "-m", "main m1101"]);
+    git(repo, ["push", "origin", "main"]);
+    const mainNew = git(repo, ["rev-parse", "HEAD"]);
+
+    const kvMap = new Map<string, unknown>();
+    const store = createHarnessStore({
+      async get<T>(k: string) { return kvMap.get(k) as T | undefined; },
+      async set(k: string, v: unknown) { kvMap.set(k, v); },
+    });
+
+    let currentNow = 60_000_000;
+    let c1Upd = "";
+    let scanMode: "initial" | "waiting-open" | "partial-omit" | "complete-omit" = "initial";
+
+    const service = createHarnessService({
+      store,
+      now: () => currentNow,
+      releaseTrainStorageDir: storageDir,
+      prSourceDeps: {
+        fetchOpenPrs: () => {
+          if (scanMode === "initial") {
+            return { prs: [openPr(1101, c1.headSha, baseSha)], hasNextPage: false, scanComplete: true };
+          }
+          if (scanMode === "waiting-open") {
+            return {
+              prs: [
+                openPr(1101, c1Upd, mainNew, {
+                  statusRollupHeadOid: c1Upd,
+                  statusRollupState: "PENDING",
+                  statusChecks: [{ name: "pr-verde", state: "IN_PROGRESS", conclusion: null, appSlug: "github-actions" }],
+                }),
+              ],
+              hasNextPage: false,
+              scanComplete: true,
+            };
+          }
+          if (scanMode === "partial-omit") {
+            return { prs: [], hasNextPage: true, scanComplete: false };
+          }
+          return { prs: [], hasNextPage: false, scanComplete: true };
+        },
+        getPrChangedFiles: () => [{ filename: "p1.txt", status: "added" }],
+        updatePrBranch: () => {
+          git(repo, ["checkout", "pr-1101"]);
+          git(repo, ["merge", "--no-edit", "main"]);
+          c1Upd = git(repo, ["rev-parse", "HEAD"]);
+          git(repo, ["checkout", "main"]);
+          pushPr(repo, c1Upd, 1101);
+          return { ok: true, newHeadSha: c1Upd };
+        },
+      },
+    });
+
+    await service.release_train_config_upsert({
+      projectId: "p1",
+      repo,
+      projectName: "Projeto Exemplo",
+      config: unitConfig({}, { onOutdated: "update", maxConcurrentUpdates: 1, waitAlertAfterMinutes: 10 }),
+    });
+
+    // Scan 1: actualiza PR #1101 → entra em waiting-ci com attempts=1
+    await service.scanPrSourcesOnce({ projectId: "p1", force: true });
+
+    // Scan 2: 11 min depois → cria Atenção aberta de espera
+    currentNow += 11 * 60_000;
+    scanMode = "waiting-open";
+    await service.scanPrSourcesOnce({ projectId: "p1", force: true });
+
+    const attentionBefore = (await store.getAttentionItems()).filter((i) => i.dedupeKey?.includes("pr-1101"));
+    expect(attentionBefore).toHaveLength(1);
+    expect(attentionBefore[0]?.status).toBe("open");
+
+    // Scan 3: leitura parcial (hasNextPage: true) omite PR #1101 → DEVE preservar espera, tentativas e Atenção aberta (sem dismiss)
+    currentNow += 60_000;
+    scanMode = "partial-omit";
+    await service.scanPrSourcesOnce({ projectId: "p1", force: true });
+
+    const statusPartial = await service.release_train_status({ projectId: "p1" });
+    expect(statusPartial.trains[0]?.waitingOutdatedPrs?.some((w) => w.prNumber === 1101)).toBe(true);
+    const attentionAfterPartial = (await store.getAttentionItems()).filter((i) => i.dedupeKey?.includes("pr-1101"));
+    expect(attentionAfterPartial).toHaveLength(1);
+    expect(attentionAfterPartial[0]?.status).toBe("open");
+
+    // Scan 4: leitura completa (hasNextPage: false) omite PR #1101 → reconcilia por ausência e dispensa Atenção
+    currentNow += 60_000;
+    scanMode = "complete-omit";
+    await service.scanPrSourcesOnce({ projectId: "p1", force: true });
+
+    const statusComplete = await service.release_train_status({ projectId: "p1" });
+    expect(statusComplete.trains[0]?.waitingOutdatedPrs ?? []).toHaveLength(0);
+    const attentionAfterComplete = (await store.getAttentionItems()).filter((i) => i.dedupeKey?.includes("pr-1101"));
+    expect(attentionAfterComplete).toHaveLength(1);
+    expect(attentionAfterComplete[0]?.status).toBe("dismissed");
+
+    service.stopPrSourceScanner();
+  });
+
+  it("fronteira temporal exacta, deduplicação de Atenção após expiração, recuperação com SUCCESS exacto e leitura de estado legado sem ciExpired", async () => {
+    const { repo, baseSha } = createRepo();
+    const storageDir = tmp("rt-h633-boundary-");
+    const c1 = branchCommit(repo, baseSha, "pr-1201", { "b1.txt": "1\n" });
+    const c2 = branchCommit(repo, baseSha, "pr-1202", { "b2.txt": "2\n" });
+    pushPr(repo, c1.headSha, 1201);
+    pushPr(repo, c2.headSha, 1202);
+
+    git(repo, ["checkout", "main"]);
+    writeFileSync(join(repo, "m1201.txt"), "m\n", "utf8");
+    git(repo, ["add", "m1201.txt"]);
+    git(repo, ["commit", "-m", "main m1201"]);
+    git(repo, ["push", "origin", "main"]);
+    const mainNew = git(repo, ["rev-parse", "HEAD"]);
+
+    // Actualiza ramo de #1201 para simular ponta já actualizada
+    git(repo, ["checkout", "pr-1201"]);
+    git(repo, ["merge", "--no-edit", "main"]);
+    const head1Upd = git(repo, ["rev-parse", "HEAD"]);
+    git(repo, ["checkout", "main"]);
+    pushPr(repo, head1Upd, 1201);
+
+    const cfg = unitConfig({}, { onOutdated: "update", maxConcurrentUpdates: 1, waitAlertAfterMinutes: 10, waitCiTimeoutMinutes: 20 });
+    const store: ReleaseTrainStore = { version: 1, configRevision: 1, projects: { p1: cfg } };
+    const t0 = 70_000_000;
+    let currentNow = t0;
+    const published: AttentionProposalEvent[] = [];
+    const dismissed: string[] = [];
+
+    const engine = createReleaseTrainEngine({
+      storageDir,
+      getConfig: () => store,
+      nowMs: () => currentNow,
+      attentionSink: {
+        publish: (ev) => { published.push(ev); },
+        dismiss: (key) => { dismissed.push(key); },
+      },
+    });
+
+    // Estado legado sem campo ciExpired
+    await engine.evaluateRepo({ projectId: "p1", repo, activeRepoRuns: 0 });
+    await engine.setWaitingOutdatedPrs(
+      "p1",
+      [{ prNumber: 1201, lotId: "pr-1201", headSha: head1Upd, phase: "waiting-ci", firstWaitingAtMs: t0, detail: "à espera do pr-verde no PR #1201" }],
+      repo,
+      [{
+        prNumber: 1201,
+        attempts: 1,
+        lastAttemptAtMs: t0,
+        lastTargetSha: mainNew,
+        baseHeadSha: c1.headSha,
+        newHeadSha: head1Upd,
+        status: "waiting-ci",
+        detail: "à espera",
+        firstWaitingAtMs: t0,
+      }],
+    );
+
+    const legacyStatus = await engine.getStatus("p1");
+    expect(legacyStatus.trains[0]?.waitingOutdatedPrs?.[0]?.ciExpired).toBeUndefined();
+
+    // Fronteira: timeoutMs - 1 ms (19 min 59.999 s) → NÃO expira e ocupa o slot (PR #1202 não actualiza)
+    const updatedCalls: number[] = [];
+    currentNow = t0 + 20 * 60_000 - 1;
+    const scanBefore = await collectPrLots({
+      projectId: "p1",
+      repo,
+      config: cfg,
+      existingWaitingOutdated: legacyStatus.trains[0]?.waitingOutdatedPrs,
+      existingUpdateStates: legacyStatus.trains[0]?.prUpdateStates,
+      deps: {
+        fetchOpenPrs: () => [
+          openPr(1201, head1Upd, mainNew, { statusRollupHeadOid: head1Upd, statusRollupState: "PENDING", statusChecks: [] }),
+          openPr(1202, c2.headSha, baseSha),
+        ],
+        getPrChangedFiles: ({ prNumber }) => [{ filename: prNumber === 1201 ? "b1.txt" : "b2.txt", status: "added" }],
+        gitRunner: defaultGitRunner,
+        nowMs: () => currentNow,
+        updatePrBranch: ({ prNumber }) => { updatedCalls.push(prNumber); return { ok: true }; },
+      },
+    });
+    expect(scanBefore.waitingOutdated.find((w) => w.prNumber === 1201)?.ciExpired).toBeUndefined();
+    expect(updatedCalls).toEqual([]);
+
+    // Gera 1 Atenção de espera aos 19m59s (> waitAlertAfterMinutes=10)
+    await engine.setWaitingOutdatedPrs("p1", scanBefore.waitingOutdated, repo, scanBefore.prUpdateStates);
+    await engine.evaluateRepo({ projectId: "p1", repo, activeRepoRuns: 0 });
+    expect(published).toHaveLength(1);
+    const waitKey = published[0]!.dedupeKey;
+
+    // Fronteira exacta: t0 + 20 min → expira (ciExpired: true), liberta slot para #1202, mantém mesma chave de Atenção sem duplicar
+    currentNow = t0 + 20 * 60_000;
+    const scanAt = await collectPrLots({
+      projectId: "p1",
+      repo,
+      config: cfg,
+      existingWaitingOutdated: scanBefore.waitingOutdated,
+      existingUpdateStates: scanBefore.prUpdateStates,
+      deps: {
+        fetchOpenPrs: () => [
+          openPr(1201, head1Upd, mainNew, { statusRollupHeadOid: head1Upd, statusRollupState: "PENDING", statusChecks: [] }),
+          openPr(1202, c2.headSha, baseSha),
+        ],
+        getPrChangedFiles: ({ prNumber }) => [{ filename: prNumber === 1201 ? "b1.txt" : "b2.txt", status: "added" }],
+        gitRunner: defaultGitRunner,
+        nowMs: () => currentNow,
+        updatePrBranch: ({ prNumber }) => { updatedCalls.push(prNumber); return { ok: true }; },
+      },
+    });
+    expect(scanAt.waitingOutdated.find((w) => w.prNumber === 1201)?.ciExpired).toBe(true);
+    expect(scanAt.prUpdateStates.find((s) => s.prNumber === 1201)?.ciExpired).toBe(true);
+    expect(updatedCalls).toEqual([1202]);
+
+    await engine.setWaitingOutdatedPrs("p1", scanAt.waitingOutdated, repo, scanAt.prUpdateStates);
+    await engine.evaluateRepo({ projectId: "p1", repo, activeRepoRuns: 0 });
+    expect(published).toHaveLength(1); // deduplicada na mesma chave
+    expect(dismissed).toHaveLength(0);
+
+    const expiredStatus = await engine.getStatus("p1");
+    expect(expiredStatus.trains[0]?.statusSummary).toContain("pr-verde");
+    expect(expiredStatus.trains[0]?.statusSummary).toContain("#1201");
+    expect(expiredStatus.trains[0]?.waitingOutdatedPrs?.find((w) => w.prNumber === 1201)?.ciExpired).toBe(true);
+
+    // Recuperação: check autorizado SUCCESS na ponta exacta volta a permitir avaliação pelas guardas normais e dispensa Atenção
+    currentNow = t0 + 25 * 60_000;
+    const scanRecovered = await collectPrLots({
+      projectId: "p1",
+      repo,
+      config: cfg,
+      existingWaitingOutdated: scanAt.waitingOutdated,
+      existingUpdateStates: scanAt.prUpdateStates,
+      deps: {
+        fetchOpenPrs: () => [openPr(1201, head1Upd, mainNew)],
+        getPrChangedFiles: () => [{ filename: "b1.txt", status: "added" }],
+        gitRunner: defaultGitRunner,
+        nowMs: () => currentNow,
+      },
+    });
+    expect(scanRecovered.lots.map((l) => l.lot.id)).toEqual(["pr-1201"]);
+    expect(scanRecovered.waitingOutdated.some((w) => w.prNumber === 1201)).toBe(false);
+
+    await engine.setWaitingOutdatedPrs("p1", scanRecovered.waitingOutdated, repo, scanRecovered.prUpdateStates);
+    await engine.evaluateRepo({ projectId: "p1", repo, activeRepoRuns: 0 });
+    expect(dismissed).toContain(waitKey);
+  });
+
+  it("ponta nova após expiração revalida identidade e origem, rejeita sinais da ponta antiga e preserva attempts; falha terminal mantém expulsão", async () => {
+    const { repo, baseSha } = createRepo();
+    const c1 = branchCommit(repo, baseSha, "pr-1301", { "n1.txt": "1\n" });
+    pushPr(repo, c1.headSha, 1301);
+
+    git(repo, ["checkout", "main"]);
+    writeFileSync(join(repo, "m1301.txt"), "m\n", "utf8");
+    git(repo, ["add", "m1301.txt"]);
+    git(repo, ["commit", "-m", "main m1301"]);
+    git(repo, ["push", "origin", "main"]);
+    const mainNew = git(repo, ["rev-parse", "HEAD"]);
+
+    // Ponta nova #2 ainda atrás da main (sem merge de mainNew)
+    const c1NewPush = branchCommit(repo, c1.headSha, "pr-1301-new", { "n1.txt": "2\n" });
+    pushPr(repo, c1NewPush.headSha, 1301);
+
+    const cfg = unitConfig({}, { onOutdated: "update", maxConcurrentUpdates: 1, maxUpdateAttemptsPerPr: 2, waitCiTimeoutMinutes: 10 });
+    const t0 = 80_000_000;
+    const expiredState = [{
+      prNumber: 1301,
+      attempts: 1,
+      lastAttemptAtMs: t0,
+      lastTargetSha: mainNew,
+      baseHeadSha: c1.headSha,
+      newHeadSha: c1.headSha,
+      status: "waiting-ci" as const,
+      detail: "expirado",
+      firstWaitingAtMs: t0,
+      ciExpired: true,
+    }];
+
+    // 1. Ponta nova com rollup da ponta antiga → rejeitada (não aceita sinal da ponta antiga)
+    const scanOldSignal = await collectPrLots({
+      projectId: "p1",
+      repo,
+      config: cfg,
+      existingUpdateStates: expiredState,
+      deps: {
+        fetchOpenPrs: () => [
+          openPr(1301, c1NewPush.headSha, baseSha, {
+            statusRollupHeadOid: c1.headSha, // ponta antiga!
+            statusRollupState: "SUCCESS",
+            statusChecks: [{ name: "pr-verde", state: "COMPLETED", conclusion: "SUCCESS", appSlug: "github-actions" }],
+          }),
+        ],
+        getPrChangedFiles: () => [{ filename: "n1.txt", status: "added" }],
+        gitRunner: defaultGitRunner,
+        nowMs: () => t0 + 15 * 60_000,
+      },
+    });
+    expect(scanOldSignal.lots).toHaveLength(0);
+    expect(scanOldSignal.evictions.some((e) => e.prNumber === 1301 && e.reason === "status-not-success")).toBe(true);
+
+    // 2. Ponta nova com origem não autorizada → rejeitada
+    const scanBadOrigin = await collectPrLots({
+      projectId: "p1",
+      repo,
+      config: cfg,
+      existingUpdateStates: expiredState,
+      deps: {
+        fetchOpenPrs: () => [
+          openPr(1301, c1NewPush.headSha, baseSha, {
+            statusRollupHeadOid: c1NewPush.headSha,
+            statusRollupState: "SUCCESS",
+            statusChecks: [{ name: "pr-verde", state: "COMPLETED", conclusion: "SUCCESS", appSlug: "evil-app" }],
+          }),
+        ],
+        getPrChangedFiles: () => [{ filename: "n1.txt", status: "added" }],
+        gitRunner: defaultGitRunner,
+        nowMs: () => t0 + 15 * 60_000,
+      },
+    });
+    expect(scanBadOrigin.evictions.some((e) => e.prNumber === 1301 && e.reason === "status-not-success")).toBe(true);
+
+    // 3. Ponta nova com PENDING preserva attempts sem herdar ciExpired, e quando fica GREEN atrás da main usa attempts=2 (não reinicia em 1)
+    const scanPendingNew = await collectPrLots({
+      projectId: "p1",
+      repo,
+      config: cfg,
+      existingUpdateStates: expiredState,
+      deps: {
+        fetchOpenPrs: () => [
+          openPr(1301, c1NewPush.headSha, baseSha, {
+            statusRollupHeadOid: c1NewPush.headSha,
+            statusRollupState: "PENDING",
+            statusChecks: [{ name: "pr-verde", state: "IN_PROGRESS", conclusion: null, appSlug: "github-actions" }],
+          }),
+        ],
+        getPrChangedFiles: () => [{ filename: "n1.txt", status: "added" }],
+        gitRunner: defaultGitRunner,
+        nowMs: () => t0 + 15 * 60_000,
+      },
+    });
+    expect(scanPendingNew.evictions).toHaveLength(0);
+    expect(scanPendingNew.prUpdateStates[0]?.attempts).toBe(1);
+    expect(scanPendingNew.prUpdateStates[0]?.ciExpired).toBeUndefined();
+
+    const scanGreenBehind = await collectPrLots({
+      projectId: "p1",
+      repo,
+      config: cfg,
+      existingUpdateStates: scanPendingNew.prUpdateStates,
+      deps: {
+        fetchOpenPrs: () => [openPr(1301, c1NewPush.headSha, baseSha)],
+        getPrChangedFiles: () => [{ filename: "n1.txt", status: "added" }],
+        gitRunner: defaultGitRunner,
+        nowMs: () => t0 + 16 * 60_000,
+        updatePrBranch: () => ({ ok: true }),
+      },
+    });
+    expect(scanGreenBehind.prUpdateStates[0]?.attempts).toBe(2);
+
+    // 4. Falha terminal reconhecida (FAILURE) na mesma ponta mantém expulsão existente
+    const scanTerminalFail = await collectPrLots({
+      projectId: "p1",
+      repo,
+      config: cfg,
+      existingUpdateStates: expiredState,
+      deps: {
+        fetchOpenPrs: () => [
+          openPr(1301, c1.headSha, mainNew, {
+            statusRollupHeadOid: c1.headSha,
+            statusRollupState: "FAILURE",
+            statusChecks: [{ name: "pr-verde", state: "COMPLETED", conclusion: "FAILURE", appSlug: "github-actions" }],
+          }),
+        ],
+        getPrChangedFiles: () => [{ filename: "n1.txt", status: "added" }],
+        gitRunner: defaultGitRunner,
+        nowMs: () => t0 + 15 * 60_000,
+      },
+    });
+    expect(scanTerminalFail.evictions.some((e) => e.prNumber === 1301 && e.reason === "status-not-success")).toBe(true);
+  });
+
+  it("leitura parcial preserva orçamento de slots, cooldown de PR invisível, repetição idempotente e reconcilia PR visto e resolvido", async () => {
+    const { repo, baseSha } = createRepo();
+    const c1 = branchCommit(repo, baseSha, "pr-1401", { "s1.txt": "1\n" });
+    const c2 = branchCommit(repo, baseSha, "pr-1402", { "s2.txt": "2\n" });
+    const c3 = branchCommit(repo, baseSha, "pr-1403", { "s3.txt": "3\n" });
+    pushPr(repo, c1.headSha, 1401);
+    pushPr(repo, c2.headSha, 1402);
+    pushPr(repo, c3.headSha, 1403);
+
+    git(repo, ["checkout", "main"]);
+    writeFileSync(join(repo, "m1401.txt"), "m\n", "utf8");
+    git(repo, ["add", "m1401.txt"]);
+    git(repo, ["commit", "-m", "main m1401"]);
+    git(repo, ["push", "origin", "main"]);
+    const mainNew = git(repo, ["rev-parse", "HEAD"]);
+
+    // PR #1402 já actualizado e pronto para resolver numa leitura parcial
+    git(repo, ["checkout", "pr-1402"]);
+    git(repo, ["merge", "--no-edit", "main"]);
+    const c2Upd = git(repo, ["rev-parse", "HEAD"]);
+    git(repo, ["checkout", "main"]);
+    pushPr(repo, c2Upd, 1402);
+
+    const cfg = unitConfig({}, { onOutdated: "update", maxConcurrentUpdates: 1, updateCooldownSec: 120 });
+    const t0 = 90_000_000;
+
+    // Estado inicial: #1401 em waiting-ci (ocupa 1 slot, com cooldown activo) e #1402 em waiting-ci
+    const initialWaiting = [
+      { prNumber: 1401, lotId: "pr-1401", headSha: c1.headSha, phase: "waiting-ci" as const, firstWaitingAtMs: t0, detail: "à espera #1401" },
+      { prNumber: 1402, lotId: "pr-1402", headSha: c2Upd, phase: "waiting-ci" as const, firstWaitingAtMs: t0, detail: "à espera #1402" },
+    ];
+    const initialStates = [
+      { prNumber: 1401, attempts: 1, lastAttemptAtMs: t0, lastTargetSha: mainNew, baseHeadSha: c1.headSha, newHeadSha: null, status: "waiting-ci" as const, detail: "à espera #1401", firstWaitingAtMs: t0 },
+      { prNumber: 1402, attempts: 1, lastAttemptAtMs: t0, lastTargetSha: mainNew, baseHeadSha: c2.headSha, newHeadSha: c2Upd, status: "waiting-ci" as const, detail: "à espera #1402", firstWaitingAtMs: t0 },
+    ];
+
+    const updatedCalls: number[] = [];
+
+    // Leitura parcial 1: vê #1402 resolvido (SUCCESS) e #1403 atrasado; #1401 invisível!
+    // #1401 tem de continuar preservado E ocupar o único slot (maxConcurrentUpdates=1) → #1403 NÃO é actualizado!
+    // #1402 foi visto e resolvido → entra em lots e sai de waitingOutdated/prUpdateStates!
+    const partial1 = await collectPrLots({
+      projectId: "p1",
+      repo,
+      config: cfg,
+      existingWaitingOutdated: initialWaiting,
+      existingUpdateStates: initialStates,
+      deps: {
+        fetchOpenPrs: () => ({
+          prs: [openPr(1402, c2Upd, mainNew), openPr(1403, c3.headSha, baseSha)],
+          hasNextPage: true,
+          scanComplete: false,
+        }),
+        getPrChangedFiles: ({ prNumber }) => [{ filename: `s${prNumber - 1400}.txt`, status: "added" }],
+        gitRunner: defaultGitRunner,
+        nowMs: () => t0 + 30_000,
+        updatePrBranch: ({ prNumber }) => { updatedCalls.push(prNumber); return { ok: true }; },
+      },
+    });
+
+    expect(partial1.lots.map((l) => l.lot.id)).toEqual(["pr-1402"]);
+    expect(partial1.waitingOutdated.some((w) => w.prNumber === 1402)).toBe(false);
+    expect(partial1.prUpdateStates.some((s) => s.prNumber === 1402)).toBe(false);
+    expect(partial1.waitingOutdated.filter((w) => w.prNumber === 1401)).toHaveLength(1);
+    expect(partial1.prUpdateStates.filter((s) => s.prNumber === 1401)).toHaveLength(1);
+    expect(updatedCalls).toEqual([]); // slot ocupado por #1401 invisível
+
+    // Repetição idempotente de leitura parcial sem #1401 nem #1402, só #1403
+    const partial2 = await collectPrLots({
+      projectId: "p1",
+      repo,
+      config: cfg,
+      existingWaitingOutdated: partial1.waitingOutdated,
+      existingUpdateStates: partial1.prUpdateStates,
+      deps: {
+        fetchOpenPrs: () => ({
+          prs: [openPr(1403, c3.headSha, baseSha)],
+          hasNextPage: true,
+          scanComplete: false,
+        }),
+        getPrChangedFiles: () => [{ filename: "s3.txt", status: "added" }],
+        gitRunner: defaultGitRunner,
+        nowMs: () => t0 + 45_000,
+        updatePrBranch: ({ prNumber }) => { updatedCalls.push(prNumber); return { ok: true }; },
+      },
+    });
+    expect(partial2.waitingOutdated.filter((w) => w.prNumber === 1401)).toHaveLength(1);
+    expect(partial2.prUpdateStates.filter((s) => s.prNumber === 1401)).toHaveLength(1);
+    expect(updatedCalls).toEqual([]); // #1401 continua a ocupar o slot
+
+    // Quando #1401 reaparece dentro do cooldown (60s < 120s), o cooldown preservado impede nova chamada e mantém attempts=1
+    const scanReappear = await collectPrLots({
+      projectId: "p1",
+      repo,
+      config: cfg,
+      existingWaitingOutdated: partial2.waitingOutdated,
+      existingUpdateStates: partial2.prUpdateStates,
+      deps: {
+        fetchOpenPrs: () => ({
+          prs: [openPr(1401, c1.headSha, baseSha)],
+          hasNextPage: false,
+          scanComplete: true,
+        }),
+        getPrChangedFiles: () => [{ filename: "s1.txt", status: "added" }],
+        gitRunner: defaultGitRunner,
+        nowMs: () => t0 + 60_000,
+        updatePrBranch: ({ prNumber }) => { updatedCalls.push(prNumber); return { ok: true }; },
+      },
+    });
+    expect(updatedCalls).toEqual([]);
+    expect(scanReappear.prUpdateStates.find((s) => s.prNumber === 1401)?.attempts).toBe(1);
+  });
+});
