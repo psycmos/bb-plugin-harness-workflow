@@ -87,7 +87,7 @@ import {
   type SkillCatalogV1, type SkillPolicyV1, type SkillsRequestV1,
 } from "./src/engine/skill-policy";
 import {
-  loadSkillCatalog, toPublicSkillCatalog,
+  loadSkillCatalog, resolveHarnessReleasesRoot, toPublicSkillCatalog,
   type AuthorizedSkillRoots, type PublicSkillEntry, type SkillCatalogFs,
 } from "./src/server/skill-catalog";
 import {
@@ -2540,10 +2540,41 @@ type RoleCatalogReadResult =
 export function resolveDefaultRoleCatalogPath(env: NodeJS.ProcessEnv = process.env, home: string = homedir()): string | null {
   if (env.BB_ROLE_CATALOG_PATH !== undefined) return env.BB_ROLE_CATALOG_PATH;
   if (env.VITEST) return null;
-  const releasesRoot = env.HARNESS_RELEASES_ROOT ?? join(home, ".bb-main", "harness-releases");
+  const releasesRoot = resolveHarnessReleasesRoot(undefined, env, home);
   const current = join(releasesRoot, "current", "locais", "fluxo", "model-catalog.json");
   if (existsSync(current)) return current;
   return join(home, ".agents", "locais", "fluxo", "model-catalog.json");
+}
+
+function parseExplicitSkillRoots(value: string): string[] {
+  return value
+    .split(delimiter)
+    .map((r) => r.trim())
+    .filter((r) => r.length > 0 && isAbsolute(r))
+    .map((r) => resolve(r));
+}
+
+/** HAR-734: raízes de skills sempre explícitas em produção; env definida restringe, fail-closed. */
+export function resolveDefaultSkillCatalogAuthorizedRoots(
+  env: NodeJS.ProcessEnv = process.env,
+  homeDir: string = homedir(),
+): AuthorizedSkillRoots {
+  const releasesRoot = resolveHarnessReleasesRoot(undefined, env, homeDir);
+  const provider = env.BB_HARNESS_SKILL_USER_PROVIDER_ROOTS;
+  const bb = env.BB_HARNESS_SKILL_USER_BB_ROOTS;
+  const plugin = env.BB_HARNESS_SKILL_PLUGIN_ROOTS;
+  return {
+    userProviderRoots: provider !== undefined
+      ? parseExplicitSkillRoots(provider)
+      : [
+        resolve(homeDir, ".claude", "skills"),
+        resolve(homeDir, ".agents", "skills"),
+        resolve(homeDir, ".codex", "skills"),
+        join(releasesRoot, "current", "skills"),
+      ],
+    ...(bb !== undefined ? { userBbRoots: parseExplicitSkillRoots(bb) } : {}),
+    ...(plugin !== undefined ? { pluginRoots: parseExplicitSkillRoots(plugin) } : {}),
+  };
 }
 
 function isValidPromptPath(value: unknown): value is string {
@@ -8645,6 +8676,7 @@ export default async function plugin(bb: BbPluginApi) {
     listGraphStudioGraphs: cacheGraphStudioReader(readBbGraphStudioGraphs),
     listDiscoveredProjects: process.env.VITEST ? async () => ({ projects: [], warnings: [] }) : readBbDiscoveredProjects,
     roleCatalogPath,
+    skillCatalogAuthorizedRoots: resolveDefaultSkillCatalogAuthorizedRoots(process.env),
     storageDir: resolveDefaultReleaseTrainStorageDir(process.env),
     releaseTrainTimerScheduler,
     capacityDeps: createProductionCapacityDeps({

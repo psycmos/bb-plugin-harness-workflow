@@ -10,9 +10,10 @@ import plugin, {
   createHarnessService as rawCreateHarnessService,
   createProductionCapacityDeps,
   parseGraphStudioGraphs, readBbGraphStudioGraphs, readBbThreadContext,
-  resolveDefaultReleaseTrainStorageDir, resolveDefaultRoleCatalogPath,
+  resolveDefaultReleaseTrainStorageDir, resolveDefaultRoleCatalogPath, resolveDefaultSkillCatalogAuthorizedRoots,
   ROUND_MARKER, rpcContract, writeSafeHarvestFile,
 } from "../server";
+import { resolveHarnessReleasesRoot } from "../src/server/skill-catalog";
 import { runHarnessCli } from "../src/cli";
 import {
   createDeliveryRoutingService,
@@ -7623,4 +7624,153 @@ it("serializes an RPC routing upsert racing a CLI routing set on the shared serv
   const failures = results.filter((r) => r instanceof Error).length;
   expect(keys.length + failures).toBeGreaterThanOrEqual(2);
   expect(typeof runRoutingCli).toBe("function");
+});
+
+describe("HAR-734 r2 · skillCatalogAuthorizedRoots no bootstrap e normalização HARNESS_RELEASES_ROOT", () => {
+  const home = "/fixture/home";
+
+  it("sem env devolve raízes canónicas explícitas, incluindo current/skills", () => {
+    const roots = resolveDefaultSkillCatalogAuthorizedRoots({}, home);
+    expect(roots.userProviderRoots).toEqual([
+      "/fixture/home/.claude/skills",
+      "/fixture/home/.agents/skills",
+      "/fixture/home/.codex/skills",
+      "/fixture/home/.bb-main/harness-releases/current/skills",
+    ]);
+  });
+
+  it("concorda com resolveHarnessReleasesRoot para normal, espaços, vazio e relativo (fail-closed)", () => {
+    const fallback = "/fixture/home/.bb-main/harness-releases";
+    for (const [envVal, expected] of [
+      ["/rel", "/rel"],
+      [" /rel ", "/rel"],
+      ["", fallback],
+      ["   ", fallback],
+      ["rel/path", fallback],
+    ] as const) {
+      const env: NodeJS.ProcessEnv = { HARNESS_RELEASES_ROOT: envVal };
+      expect(resolveHarnessReleasesRoot(undefined, env, home)).toBe(expected);
+      expect(resolveDefaultSkillCatalogAuthorizedRoots(env, home).userProviderRoots?.at(-1)).toBe(
+        join(expected, "current", "skills"),
+      );
+    }
+  });
+
+  it("lista explícita restringe estritamente sem alargar a releases, aceita delimiter e falha fechada com []", () => {
+    expect(
+      resolveDefaultSkillCatalogAuthorizedRoots({ BB_HARNESS_SKILL_USER_PROVIDER_ROOTS: "/custom/skills" }, home)
+        .userProviderRoots,
+    ).toEqual(["/custom/skills"]);
+    expect(
+      resolveDefaultSkillCatalogAuthorizedRoots({ BB_HARNESS_SKILL_USER_PROVIDER_ROOTS: "/a:rel/b: :/c" }, home)
+        .userProviderRoots,
+    ).toEqual(["/a", "/c"]);
+    expect(
+      resolveDefaultSkillCatalogAuthorizedRoots({ BB_HARNESS_SKILL_USER_PROVIDER_ROOTS: "" }, home).userProviderRoots,
+    ).toEqual([]);
+    expect(
+      resolveDefaultSkillCatalogAuthorizedRoots({ BB_HARNESS_SKILL_USER_PROVIDER_ROOTS: "   " }, home).userProviderRoots,
+    ).toEqual([]);
+    expect(
+      resolveDefaultSkillCatalogAuthorizedRoots({ BB_HARNESS_SKILL_USER_PROVIDER_ROOTS: "rel/x" }, home)
+        .userProviderRoots,
+    ).toEqual([]);
+  });
+
+  it("userBbRoots e pluginRoots só aparecem quando definidas, com a mesma semântica fail-closed", () => {
+    expect(resolveDefaultSkillCatalogAuthorizedRoots({}, home)).not.toHaveProperty("userBbRoots");
+    expect(resolveDefaultSkillCatalogAuthorizedRoots({}, home)).not.toHaveProperty("pluginRoots");
+    const roots = resolveDefaultSkillCatalogAuthorizedRoots(
+      {
+        BB_HARNESS_SKILL_USER_BB_ROOTS: "/bb/skills",
+        BB_HARNESS_SKILL_PLUGIN_ROOTS: "",
+      },
+      home,
+    );
+    expect(roots.userBbRoots).toEqual(["/bb/skills"]);
+    expect(roots.pluginRoots).toEqual([]);
+  });
+
+  it("resolveDefaultRoleCatalogPath usa a mesma normalização de HARNESS_RELEASES_ROOT", async () => {
+    const tmp = await mkdtemp(join(tmpdir(), "har734-role-catalog-"));
+    try {
+      const catalogPath = join(tmp, "current", "locais", "fluxo", "model-catalog.json");
+      await mkdir(join(tmp, "current", "locais", "fluxo"), { recursive: true });
+      await writeFile(catalogPath, "{}");
+      expect(resolveDefaultRoleCatalogPath({ HARNESS_RELEASES_ROOT: ` ${tmp} ` }, home)).toBe(catalogPath);
+      expect(resolveDefaultRoleCatalogPath({ HARNESS_RELEASES_ROOT: "rel/path" }, home)).toBe(
+        join(home, ".agents", "locais", "fluxo", "model-catalog.json"),
+      );
+    } finally {
+      await rm(tmp, { recursive: true, force: true });
+    }
+  });
+
+  it("bootstrap real plugin(bb) passa skillCatalogAuthorizedRoots explícito a createHarnessService", async () => {
+    const tmp = await mkdtemp(join(tmpdir(), "har734-bootstrap-wire-"));
+    const repoDir = join(tmp, "repo");
+    const allowedRoot = join(tmp, "allowed-skills");
+    const blockedRoot = join(tmp, "blocked-skills");
+    const allowedSkill = join(allowedRoot, "ok-skill", "SKILL.md");
+    const blockedSkill = join(blockedRoot, "no-skill", "SKILL.md");
+    await mkdir(repoDir, { recursive: true });
+    await mkdir(join(allowedRoot, "ok-skill"), { recursive: true });
+    await mkdir(join(blockedRoot, "no-skill"), { recursive: true });
+    await writeFile(allowedSkill, "# Allowed\n");
+    await writeFile(blockedSkill, "# Blocked\n");
+
+    const prevProviderRoots = process.env.BB_HARNESS_SKILL_USER_PROVIDER_ROOTS;
+    const prevHostId = process.env.BB_HOST_ID;
+    process.env.BB_HARNESS_SKILL_USER_PROVIDER_ROOTS = allowedRoot;
+    process.env.BB_HOST_ID = "host-local";
+
+    const execFileMock = vi.mocked(execFile);
+    execFileMock.mockImplementation(((_file: unknown, ...rest: unknown[]) => {
+      const args = Array.isArray(rest[0]) ? (rest[0] as string[]) : [];
+      const callback = rest.at(-1) as ((err: Error | null, stdout: string, stderr: string) => void) | undefined;
+      let stdout = "{}";
+      if (args[0] === "environment" && args[1] === "show") {
+        stdout = JSON.stringify({
+          id: "env-boot",
+          projectId: "proj-boot",
+          hostId: "host-local",
+          path: repoDir,
+          status: "ready",
+        });
+      } else if (args[0] === "skill" && args[1] === "list") {
+        stdout = JSON.stringify({
+          skills: [
+            { id: "sk_ok", name: "ok-skill", scope: "provider-user", providers: ["codex"], filePath: allowedSkill },
+            { id: "sk_no", name: "no-skill", scope: "provider-user", providers: ["codex"], filePath: blockedSkill },
+          ],
+        });
+      }
+      if (typeof callback === "function") {
+        queueMicrotask(() => callback(null, stdout, ""));
+      }
+      return {} as ReturnType<typeof execFile>;
+    }) as typeof execFile);
+
+    const { bb, harness } = createFakePluginHost();
+    try {
+      await plugin(bb);
+      const res = (await harness.callRpc("profiles_get", {
+        bbProjectId: "proj-boot",
+        environmentId: "env-boot",
+      })) as {
+        availableSkills: Array<{ id: string }>;
+        catalogStatus: { ok: boolean; code?: string; message?: string };
+      };
+      expect(res.catalogStatus).toEqual({ ok: true });
+      expect(res.availableSkills.map((s) => s.id)).toEqual(["sk_ok"]);
+    } finally {
+      await harness.dispose();
+      execFileMock.mockReset();
+      if (prevProviderRoots === undefined) delete process.env.BB_HARNESS_SKILL_USER_PROVIDER_ROOTS;
+      else process.env.BB_HARNESS_SKILL_USER_PROVIDER_ROOTS = prevProviderRoots;
+      if (prevHostId === undefined) delete process.env.BB_HOST_ID;
+      else process.env.BB_HOST_ID = prevHostId;
+      await rm(tmp, { recursive: true, force: true });
+    }
+  });
 });

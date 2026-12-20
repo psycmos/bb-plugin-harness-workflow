@@ -231,6 +231,21 @@ async function resolveExistingRoots(roots: readonly string[], fs: SkillCatalogFs
   return resolved;
 }
 
+export function resolveHarnessReleasesRoot(
+  explicitRoot?: string,
+  env: NodeJS.ProcessEnv = process.env,
+  homeDir: string = homedir(),
+): string {
+  const candidate = explicitRoot ?? env.HARNESS_RELEASES_ROOT;
+  if (typeof candidate === "string") {
+    const trimmed = candidate.trim();
+    if (trimmed.length > 0 && isAbsolute(trimmed)) {
+      return resolve(trimmed);
+    }
+  }
+  return resolve(homeDir, ".bb-main", "harness-releases");
+}
+
 function normalizeAbsoluteRoots(roots: readonly string[]): string[] {
   const result: string[] = [];
   const seen = new Set<string>();
@@ -591,7 +606,7 @@ export async function loadSkillCatalog(options: LoadSkillCatalogOptions): Promis
   const userBbLexical = normalizeAbsoluteRoots(
     options.authorizedRoots?.userBbRoots ?? [join(resolvedHome, ".bb", "skills")],
   );
-  const releasesRoot = options.releasesRoot ?? process.env.HARNESS_RELEASES_ROOT ?? join(resolvedHome, ".bb-main", "harness-releases");
+  const releasesRoot = resolveHarnessReleasesRoot(options.releasesRoot, process.env, resolvedHome);
   const releaseSkillRoots = [
     join(releasesRoot, "current", "skills"),
     ...(typeof options.releaseSha === "string" && /^[0-9a-f]{40}$/.test(options.releaseSha)
