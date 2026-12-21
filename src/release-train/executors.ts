@@ -962,6 +962,40 @@ async function runPreMergeCommandOnCleanWorktree(params: {
   }
 }
 
+/**
+ * BBP-204: ensaio das guardas de pré-fusão em modo `propose`. Reutiliza exactamente as guardas
+ * do caminho de fusão, mas NUNCA funde, faz push, cria PR nem altera o remoto: o comando de
+ * pré-fusão corre numa worktree destacada temporária e as restantes guardas só lêem.
+ */
+export async function runProposeGuardsDryRun(params: {
+  repo: string;
+  trainId: string;
+  baseSha: string;
+  lots: readonly TrainLotInput[];
+  config: ReleaseTrainRepoConfig;
+  logsDir: string | null;
+  gitRunner: GitRunner;
+  nowMs: () => number;
+  deps?: Pick<ExecutorDeps, "execFile" | "revalidatePr">;
+}): Promise<{ ok: boolean; reason: string | null; guardResults: ReleaseTrainGuardExecutionResult[] }> {
+  const { lots, deps } = params;
+  const execFile = deps?.execFile ?? defaultExecFile;
+  const res = await runLocalMergePushGuards({
+    repo: params.repo,
+    trainId: params.trainId,
+    baseSha: params.baseSha,
+    activeLots: lots.map((lot) => ({ ...lot, mergeCommitSha: lot.headSha, changedPaths: [] })),
+    config: params.config,
+    unitGate: false,
+    logsDir: params.logsDir,
+    gitRunner: params.gitRunner,
+    execFile,
+    nowMs: params.nowMs,
+    revalidatePr: deps?.revalidatePr,
+  });
+  return { ok: res.ok, reason: res.ok ? null : res.reason, guardResults: res.guardResults };
+}
+
 async function runLocalMergePushGuards(params: {
   repo: string;
   trainId: string;
