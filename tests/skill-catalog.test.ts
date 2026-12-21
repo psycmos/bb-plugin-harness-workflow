@@ -5,10 +5,12 @@ import { join } from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
 import {
   loadSkillCatalog,
+  resolveHarnessReleasesRoot,
   toPublicSkillCatalog,
   verifySkillEntryIntegrity,
   type SkillCatalogFs,
 } from "../src/server/skill-catalog.js";
+import { resolveDefaultSkillCatalogAuthorizedRoots } from "../server.js";
 
 const tempDirs: string[] = [];
 
@@ -1123,6 +1125,96 @@ describe("PR-CAT · loadSkillCatalog", () => {
           expect.objectContaining({ id: "skill_sha_file_escape", reason: "symlink_escape" }),
         ]),
       );
+    });
+
+    it("normalizes HARNESS_RELEASES_ROOT identically in resolveHarnessReleasesRoot and resolveDefaultSkillCatalogAuthorizedRoots (HAR-1111)", () => {
+      const home = "/fixture/home";
+      const defaultRoot = join(home, ".bb-main", "harness-releases");
+
+      const cases: Array<{ envVal: string | undefined; expectedRoot: string }> = [
+        { envVal: undefined, expectedRoot: defaultRoot },
+        { envVal: "/rel", expectedRoot: "/rel" },
+        { envVal: " /rel ", expectedRoot: "/rel" },
+        { envVal: "", expectedRoot: defaultRoot },
+        { envVal: "   ", expectedRoot: defaultRoot },
+        { envVal: "rel/path", expectedRoot: defaultRoot },
+      ];
+
+      for (const { envVal, expectedRoot } of cases) {
+        const env: NodeJS.ProcessEnv = envVal === undefined ? {} : { HARNESS_RELEASES_ROOT: envVal };
+        const resolved = resolveHarnessReleasesRoot(undefined, env, home);
+        expect(resolved).toBe(expectedRoot);
+        const authorized = resolveDefaultSkillCatalogAuthorizedRoots(env, home);
+        expect(authorized.userProviderRoots?.at(-1)).toBe(join(expectedRoot, "current", "skills"));
+      }
+
+      expect(resolveHarnessReleasesRoot(" /explicit/rel ", { HARNESS_RELEASES_ROOT: "/ignored" }, home)).toBe("/explicit/rel");
+      expect(resolveHarnessReleasesRoot("rel/explicit", { HARNESS_RELEASES_ROOT: "/ignored" }, home)).toBe(defaultRoot);
+      expect(resolveHarnessReleasesRoot("   ", { HARNESS_RELEASES_ROOT: "/ignored" }, home)).toBe(defaultRoot);
+    });
+
+    it("preserves release confinement in loadSkillCatalog when HARNESS_RELEASES_ROOT has surrounding whitespace (HAR-1111)", async () => {
+      const root = await makeTempDir("har1111-padded-release-");
+      const homeDir = join(root, "home");
+      const repoDir = join(root, "repo");
+      const releasesRoot = join(root, "releases");
+      const outsideRoot = join(root, "outside");
+      await mkdir(repoDir, { recursive: true });
+      await mkdir(join(releasesRoot, "current"), { recursive: true });
+
+      await writeTestSkill(join(outsideRoot, "escaped"), "# Escaped skill\n");
+      await symlink(outsideRoot, join(releasesRoot, "current", "skills"));
+
+      const paddedEnv = ` ${releasesRoot} `;
+      const previousEnv = process.env.HARNESS_RELEASES_ROOT;
+      process.env.HARNESS_RELEASES_ROOT = paddedEnv;
+      try {
+        const authorizedRoots = resolveDefaultSkillCatalogAuthorizedRoots(
+          { HARNESS_RELEASES_ROOT: paddedEnv },
+          homeDir,
+        );
+        expect(authorizedRoots.userProviderRoots?.at(-1)).toBe(join(releasesRoot, "current", "skills"));
+
+        const runBbJson = makeBbStub({
+          environments: {
+            "env-1": { id: "env-1", projectId: "proj-1", hostId: "host-local", path: repoDir, status: "ready" },
+          },
+          skillsByEnv: {
+            "env-1": {
+              skills: [
+                {
+                  id: "skill_padded_escape",
+                  name: "escaped",
+                  scope: "provider-user",
+                  providers: ["claude-code"],
+                  filePath: join(releasesRoot, "current", "skills", "escaped", "SKILL.md"),
+                },
+              ],
+            },
+          },
+        });
+
+        const result = await loadSkillCatalog({
+          bbProjectId: "proj-1",
+          environmentId: "env-1",
+          localHostId: "host-local",
+          homeDir,
+          authorizedRoots,
+          runBbJson,
+        });
+
+        expect(result.ok).toBe(true);
+        if (!result.ok) return;
+        expect(result.skills).toEqual([]);
+        expect(result.rejected).toEqual(
+          expect.arrayContaining([
+            expect.objectContaining({ id: "skill_padded_escape", reason: "symlink_escape" }),
+          ]),
+        );
+      } finally {
+        if (previousEnv === undefined) delete process.env.HARNESS_RELEASES_ROOT;
+        else process.env.HARNESS_RELEASES_ROOT = previousEnv;
+      }
     });
   });
 });
