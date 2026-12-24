@@ -55,8 +55,17 @@ function pluginVariantes(mapa) {
   };
 }
 
-export async function construir({ outDir, variante, cssPath, variantesDir, dadosDir, raiz = raizPadrao } = {}) {
+export async function construir({ outDir, variante, cssPath, hostBaseCssPath, hostBaseFontesDir, variantesDir, dadosDir, raiz = raizPadrao } = {}) {
   if (!outDir) throw new Error("preview: falta outDir.");
+  const config = await lerConfig(raiz);
+  const hostCss = hostBaseCssPath ?? (config.folhaBaseHost?.css ? resolve(raiz, config.folhaBaseHost.css) : "");
+  if (!hostCss || !existsSync(hostCss)) {
+    throw new Error("preview: falta a folha de base do host (folhaBaseHost.css em preview/preview.config.json ou hostBaseCssPath inexistente).");
+  }
+  const fontesDir = hostBaseFontesDir ?? (config.folhaBaseHost?.fontesDir ? resolve(raiz, config.folhaBaseHost.fontesDir) : "");
+  if (fontesDir && !existsSync(fontesDir)) {
+    throw new Error(`preview: folhaBaseHost.fontesDir inexistente (${fontesDir}).`);
+  }
   const css = cssPath ?? join(raiz, "dist/app.css");
   if (!existsSync(css)) throw new Error(MSG_CSS);
   const mapa = variante ? await lerVariante(raiz, variantesDir ?? join(raiz, "preview/variantes"), variante) : new Map();
@@ -89,7 +98,18 @@ export async function construir({ outDir, variante, cssPath, variantesDir, dados
   await copyFile(css, join(saida, "app.css"));
   // O index.html de origem aponta a ../dist/app.css; na página construída o CSS fica ao lado (senão: 404 na consola).
   const indice = join(saida, "index.html");
-  await writeFile(indice, (await readFile(indice, "utf8")).replaceAll("../dist/app.css", "./app.css"));
+  await copyFile(hostCss, join(saida, "host-base.css"));
+  if (fontesDir) {
+    await mkdir(join(saida, "fonts"), { recursive: true });
+    for (const nome of await readdir(fontesDir)) {
+      if (nome.endsWith(".woff2")) await copyFile(join(fontesDir, nome), join(saida, "fonts", nome));
+    }
+  }
+  const ELO_APP = '<link rel="stylesheet" href="./app.css" />';
+  const html = (await readFile(indice, "utf8")).replaceAll("../dist/app.css", "./app.css");
+  const posicao = html.indexOf(ELO_APP);
+  if (posicao < 0) throw new Error("preview: o index.html construído não liga ./app.css.");
+  await writeFile(indice, html.slice(0, posicao) + '<link rel="stylesheet" href="./host-base.css" />\n    ' + html.slice(posicao));
   await copyFile(join(raiz, "preview/preview.config.json"), join(saida, "preview.config.json"));
   if (dadosDir && existsSync(dadosDir)) {
     await mkdir(join(saida, "dados"), { recursive: true });
@@ -133,7 +153,7 @@ export async function gerarCss({ raiz = raizPadrao, env = process.env } = {}) {
   await correr("bb", ["plugin", "build", "."], { cwd: raiz, env });
 }
 
-const TIPOS = { ".html": "text/html; charset=utf-8", ".js": "text/javascript; charset=utf-8", ".css": "text/css; charset=utf-8", ".json": "application/json", ".svg": "image/svg+xml" };
+const TIPOS = { ".html": "text/html; charset=utf-8", ".js": "text/javascript; charset=utf-8", ".css": "text/css; charset=utf-8", ".json": "application/json", ".svg": "image/svg+xml", ".woff2": "font/woff2" };
 
 export async function servir({ dir, porta }) {
   const base = resolve(dir);

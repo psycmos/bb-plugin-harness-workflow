@@ -202,6 +202,95 @@ describe("preview: página completa e capturas headless", () => {
     }
   }, TEMPO);
 
+  describe("folha de base do host (folhaBaseHost) no separador team", () => {
+    type Folha = { css: string; fontesDir: string; fontFamilyEsperada: string };
+    type Medidas = {
+      ulLista: string[];
+      botoesFundo: string[];
+      listDisc: string[];
+      fontFamily: string;
+      fontesCarregadas: string[];
+      ordemLinks: string[];
+    };
+    const folha = (): Folha => (config as unknown as { folhaBaseHost: Folha }).folhaBaseHost;
+
+    const medir = async (dir: string): Promise<{ m: Medidas; consola: string[]; externos: string[] }> => {
+      const req = createRequire(join(config.playwrightDir, "package.json"));
+      const browser = await req(config.playwrightDir).chromium.launch({ executablePath: config.chromiumPath, headless: true });
+      const { servidor, url } = await preview.servir({ dir, porta: 0 });
+      const origem = new URL(url).origin;
+      const consola: string[] = [];
+      const externos: string[] = [];
+      try {
+        const pagina = await browser.newPage({ viewport: { width: 1440, height: 900 } });
+        pagina.on("console", (x: { type: () => string; text: () => string }) => {
+          if (x.type() === "error") consola.push(x.text());
+        });
+        pagina.on("pageerror", (e: Error) => consola.push(String(e.message)));
+        await pagina.route("**/*", (rota: { request: () => { url: () => string }; continue: () => unknown; abort: () => unknown }) => {
+          const u = rota.request().url();
+          if (u.startsWith(origem + "/") || /^(data|blob|about):/.test(u)) return rota.continue();
+          externos.push(u);
+          return rota.abort();
+        });
+        await pagina.goto(`${url}?cenario=reserva-80&separador=team&tema=dark&locale=pt`, { waitUntil: "load" });
+        await pagina.waitForSelector('#tab-team[aria-selected="true"]');
+        await pagina.waitForLoadState("networkidle");
+        await pagina.evaluate(() => document.fonts.ready);
+        const m = (await pagina.evaluate(() => {
+          const painel = document.querySelector('[role="tabpanel"]') ?? document.body;
+          const sem = (el: Element) => !/(^|\s)(bg-|list-)/.test(el.getAttribute("class") ?? "");
+          return {
+            ulLista: Array.from(painel.querySelectorAll("ul")).filter(sem).map((u) => getComputedStyle(u).listStyleType),
+            botoesFundo: Array.from(painel.querySelectorAll("button")).filter(sem).map((b) => getComputedStyle(b).backgroundColor),
+            listDisc: Array.from(painel.querySelectorAll("ul.list-disc")).map((u) => getComputedStyle(u).listStyleType),
+            fontFamily: getComputedStyle(document.body).fontFamily,
+            fontesCarregadas: Array.from(document.fonts).filter((f) => f.status === "loaded").map((f) => f.family),
+            ordemLinks: Array.from(document.querySelectorAll('link[rel="stylesheet"]')).map((l) => l.getAttribute("href") ?? ""),
+          };
+        })) as Medidas;
+        return { m, consola, externos };
+      } finally {
+        await browser.close();
+        servidor.close();
+      }
+    };
+
+    it.each([["base", undefined], ["variante a", "a"]] as [string, string | undefined][])("%s: ul sem marca, botão transparente e Inter Variable", async (_n, variante) => {
+      const dir = join(tmp, `folha-${variante ?? "base"}`);
+      await preview.construir({ outDir: dir, cssPath: css, dadosDir: dados, ...(variante ? { variante } : {}) });
+      const { m, consola, externos } = await medir(dir);
+      expect(m.ulLista.length).toBeGreaterThan(0);
+      expect(m.ulLista.every((x) => x === "none")).toBe(true);
+      expect(m.botoesFundo.length).toBeGreaterThan(0);
+      expect(m.botoesFundo.every((x) => x === "rgba(0, 0, 0, 0)")).toBe(true);
+      expect(m.fontFamily).toContain(folha().fontFamilyEsperada);
+      expect(m.fontesCarregadas).toContain(folha().fontFamilyEsperada);
+      expect(m.ordemLinks.indexOf("./host-base.css")).toBeGreaterThanOrEqual(0);
+      expect(m.ordemLinks.indexOf("./host-base.css")).toBeLessThan(m.ordemLinks.indexOf("./app.css"));
+      expect(consola).toEqual([]);
+      expect(externos).toEqual([]);
+    }, TEMPO);
+
+    it("host-base.css e a fonte woff2 são servidos com 200 e font/woff2", async () => {
+      const { servidor, url } = await preview.servir({ dir: join(tmp, "folha-base"), porta: 0 });
+      try {
+        expect((await fetch(`${url}host-base.css`)).status).toBe(200);
+        const f = await fetch(`${url}fonts/inter-latin-wght-normal.woff2`);
+        expect(f.status).toBe(200);
+        expect(f.headers.get("content-type")).toBe("font/woff2");
+      } finally {
+        servidor.close();
+      }
+    }, TEMPO);
+
+    it("construir com hostBaseCssPath inexistente falha citando folhaBaseHost.css", async () => {
+      await expect(
+        preview.construir({ outDir: join(tmp, "sem-folha"), cssPath: css, dadosDir: dados, hostBaseCssPath: join(tmp, "nao-existe.css") }),
+      ).rejects.toThrow(/folhaBaseHost\.css/);
+    }, TEMPO);
+  });
+
   describe("entradas inválidas: rc 2 sem abrir o Chromium", () => {
     const linhas: [string, string[]][] = [
       ["cenario", ["--cenario", "inexistente"]],
