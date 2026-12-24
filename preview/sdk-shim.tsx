@@ -1,13 +1,13 @@
 // Shim do `@get-bb/plugin-sdk/app` para a pré-visualização fora do BB.
 // `useRpc` lê dados gravados; nada é escrito e nada é inventado.
-import { useEffect } from "react";
+import { useEffect, type ReactNode } from "react";
 
 interface NavPanelRegistration {
   id: string;
   title: string;
   icon?: string;
   path?: string;
-  component: (...args: never[]) => unknown;
+  component: () => ReactNode;
 }
 
 interface PreviewApp {
