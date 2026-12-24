@@ -11,6 +11,11 @@
       "nome": "movel",
       "largura": 390,
       "altura": 844
+    },
+    {
+      "nome": "grande",
+      "largura": 1920,
+      "altura": 1080
     }
   ],
   "playwrightDir": "/projects/crew-frontend-fix/node_modules/playwright",
@@ -20,7 +25,21 @@
     "chromiumPath": "PREVIEW_CHROMIUM"
   },
   "capturas": {
-    "dir": "preview/capturas"
+    "dir": "preview/capturas",
+    "limiteDiferencaPixeis": 0.02,
+    "destinosPermitidos": [
+      "docs/preview-opcoes"
+    ],
+    "zonas": {
+      "ficha": {
+        "base": "[data-testid=\"tab-team\"] table[role=\"table\"]",
+        "variante": "[data-zona=\"ficha\"]"
+      },
+      "cascata": {
+        "base": "[data-testid=\"cascade-editor\"]",
+        "variante": "[data-zona=\"cascata\"]"
+      }
+    }
   },
   "dados": {
     "dir": "preview/dados"
