@@ -65,6 +65,23 @@ describe("preview: construção da página com o shim", () => {
     await expect(preview.construir({ outDir: join(tmp, "out-semcss"), cssPath: join(tmp, "nao-existe.css") })).rejects.toThrow(/preview --css/);
   });
 
+  it("destino personalizado não vazio sem marca: recusa e preserva o ficheiro sentinela", async () => {
+    const alheio = join(tmp, "alheio");
+    await mkdir(alheio, { recursive: true });
+    await writeFile(join(alheio, "sentinela.txt"), "nao-apagar");
+    await expect(preview.construir({ outDir: alheio, cssPath: css })).rejects.toThrow(/recus/i);
+    expect(await readFile(join(alheio, "sentinela.txt"), "utf8")).toBe("nao-apagar");
+  });
+
+  it("destino dedicado construído antes é limpo e reconstruído", async () => {
+    const ded = join(tmp, "dedicado");
+    await preview.construir({ outDir: ded, cssPath: css });
+    await writeFile(join(ded, "velho.txt"), "x");
+    await preview.construir({ outDir: ded, cssPath: css });
+    expect(existsSync(join(ded, "velho.txt"))).toBe(false);
+    expect(existsSync(join(ded, "index.html"))).toBe(true);
+  }, 120_000);
+
   it("variante inexistente falha", async () => {
     const vd = join(tmp, "variantes-vazias");
     await mkdir(vd, { recursive: true });
@@ -112,6 +129,18 @@ describe("preview --css: guarda da origem do plugin instalado", () => {
     expect(log).not.toMatch(/reload/);
   });
 
+  it("origem inexistente (realpath falha): recusa e nunca chama build", async () => {
+    const t4 = await mkdtemp(join(tmpdir(), "preview-css4-"));
+    try {
+      const { bin, registo } = await bbFalso(t4, join(t4, "nao-existe"));
+      await expect(preview.gerarCss({ raiz, env: { ...process.env, PATH: `${dirname(bin)}:${process.env.PATH}` } })).rejects.toThrow(/recus/i);
+      const log = existsSync(registo) ? await readFile(registo, "utf8") : "";
+      expect(log).not.toMatch(/plugin build/);
+    } finally {
+      await rm(t4, { recursive: true, force: true });
+    }
+  });
+
   it("origem ilegível: recusa (fail-closed)", async () => {
     const t2 = await mkdtemp(join(tmpdir(), "preview-css2-"));
     try {
@@ -126,7 +155,9 @@ describe("preview --css: guarda da origem do plugin instalado", () => {
   it("origem diferente: chama build uma vez e nunca reload", async () => {
     const t3 = await mkdtemp(join(tmpdir(), "preview-css3-"));
     try {
-      const { bin, registo } = await bbFalso(t3, join(t3, "outro-checkout"));
+      const outro = join(t3, "outro-checkout");
+      await mkdir(outro, { recursive: true });
+      const { bin, registo } = await bbFalso(t3, outro);
       await preview.gerarCss({ raiz, env: { ...process.env, PATH: `${dirname(bin)}:${process.env.PATH}` } });
       const linhas = (await readFile(registo, "utf8")).split("\n").filter(Boolean);
       expect(linhas.filter((l) => l.startsWith("plugin build"))).toHaveLength(1);

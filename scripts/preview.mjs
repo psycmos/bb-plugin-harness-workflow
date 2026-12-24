@@ -1,11 +1,12 @@
 import { spawn } from "node:child_process";
 import { createServer } from "node:http";
-import { copyFile, mkdir, readFile, readdir, realpath, stat } from "node:fs/promises";
+import { copyFile, mkdir, readFile, readdir, realpath, stat, writeFile } from "node:fs/promises";
 import { existsSync } from "node:fs";
 import { dirname, extname, join, relative, resolve, sep } from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
 
 const raizPadrao = resolve(dirname(fileURLToPath(import.meta.url)), "..");
+const MARCA = ".preview-build";
 const MSG_CSS = "preview: falta dist/app.css; corre 'preview --css' (node scripts/preview.mjs --css) para o gerar no worktree.";
 
 async function lerConfig(raiz) {
@@ -66,6 +67,10 @@ export async function construir({ outDir, variante, cssPath, variantesDir, raiz 
     throw new Error("preview: o pacote 'vite' não está instalado (vem com o vitest); corre 'npm install'.");
   }
   const saida = resolve(outDir);
+  // Só se limpa uma pasta que não existe, está vazia ou foi criada por esta ferramenta (marca).
+  if (existsSync(saida) && (await readdir(saida)).length > 0 && !existsSync(join(saida, MARCA))) {
+    throw new Error(`preview: recusado, o destino '${saida}' não está vazio e não é uma pasta de pré-visualização; usa uma pasta nova ou vazia.`);
+  }
   await vite.build({
     root: join(raiz, "preview"),
     configFile: false,
@@ -82,6 +87,7 @@ export async function construir({ outDir, variante, cssPath, variantesDir, raiz 
     build: { outDir: saida, emptyOutDir: true, minify: false, sourcemap: false, rollupOptions: { input: join(raiz, "preview/index.html") } },
   });
   await copyFile(css, join(saida, "app.css"));
+  await writeFile(join(saida, MARCA), "gerado por scripts/preview.mjs\n");
   return { ficheiros: (await listar(saida)).map((f) => relative(saida, f)) };
 }
 
@@ -107,7 +113,7 @@ export async function gerarCss({ raiz = raizPadrao, env = process.env } = {}) {
     const entrada = (lista.plugins ?? []).find((p) => p.id === id || p.id === pkg.name);
     const fonte = entrada?.source;
     if (typeof fonte !== "string" || !fonte.startsWith("path:")) throw new Error("origem sem caminho");
-    origem = await realpath(fonte.slice("path:".length)).catch(() => resolve(fonte.slice("path:".length)));
+    origem = await realpath(fonte.slice("path:".length));
   } catch (e) {
     throw new Error(`preview --css: recusado, não consegui ler a origem do plugin instalado (${e.message}).`);
   }
