@@ -55,7 +55,7 @@ function pluginVariantes(mapa) {
   };
 }
 
-export async function construir({ outDir, variante, cssPath, variantesDir, raiz = raizPadrao } = {}) {
+export async function construir({ outDir, variante, cssPath, variantesDir, dadosDir, raiz = raizPadrao } = {}) {
   if (!outDir) throw new Error("preview: falta outDir.");
   const css = cssPath ?? join(raiz, "dist/app.css");
   if (!existsSync(css)) throw new Error(MSG_CSS);
@@ -87,6 +87,16 @@ export async function construir({ outDir, variante, cssPath, variantesDir, raiz 
     build: { outDir: saida, emptyOutDir: true, minify: false, sourcemap: false, rollupOptions: { input: join(raiz, "preview/index.html") } },
   });
   await copyFile(css, join(saida, "app.css"));
+  // O index.html de origem aponta a ../dist/app.css; na página construída o CSS fica ao lado (senão: 404 na consola).
+  const indice = join(saida, "index.html");
+  await writeFile(indice, (await readFile(indice, "utf8")).replaceAll("../dist/app.css", "./app.css"));
+  await copyFile(join(raiz, "preview/preview.config.json"), join(saida, "preview.config.json"));
+  if (dadosDir && existsSync(dadosDir)) {
+    await mkdir(join(saida, "dados"), { recursive: true });
+    for (const nome of await readdir(dadosDir)) {
+      if (nome.endsWith(".json")) await copyFile(join(dadosDir, nome), join(saida, "dados", nome));
+    }
+  }
   await writeFile(join(saida, MARCA), "gerado por scripts/preview.mjs\n");
   return { ficheiros: (await listar(saida)).map((f) => relative(saida, f)) };
 }
@@ -130,6 +140,10 @@ export async function servir({ dir, porta }) {
   const servidor = createServer(async (req, res) => {
     try {
       const caminho = decodeURIComponent(new URL(req.url, "http://x").pathname);
+      if (caminho === "/favicon.ico") {
+        res.writeHead(204).end();
+        return;
+      }
       let alvo = resolve(base, "." + (caminho.endsWith("/") ? caminho + "index.html" : caminho));
       if (alvo !== base && !alvo.startsWith(base + sep)) throw Object.assign(new Error("fora"), { code: "ENOENT" });
       if ((await stat(alvo)).isDirectory()) alvo = join(alvo, "index.html");
@@ -167,7 +181,7 @@ async function principal() {
   }
   const config = await lerConfig(raizPadrao);
   const outDir = resolve(raizPadrao, args.out ?? "preview/dist");
-  await construir({ outDir, variante: args.variante });
+  await construir({ outDir, variante: args.variante, dadosDir: join(raizPadrao, config.dados.dir) });
   if (args.serve) {
     const { url } = await servir({ dir: outDir, porta: config.porta });
     console.log(`Pré-visualização em ${url}`);
