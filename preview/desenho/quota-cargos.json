@@ -1,0 +1,161 @@
+{
+  "origem": "simulado",
+  "fornecedores": [
+    { "id": "forn-alfa", "nome": "Fornecedor Alfa", "origem": "simulado", "usadoPct": 42, "reservaPct": 60, "reposicaoEm": "2026-12-26T00:00:00Z", "semLeitura": false },
+    { "id": "forn-beta", "nome": "Fornecedor Beta", "origem": "simulado", "usadoPct": 82, "reservaPct": 80, "reposicaoEm": "2026-12-25T06:00:00Z", "semLeitura": false },
+    { "id": "forn-gama", "nome": "Fornecedor Gama", "origem": "simulado", "usadoPct": 15, "reservaPct": 95, "reposicaoEm": "2026-12-28T12:00:00Z", "semLeitura": false },
+    { "id": "forn-delta", "nome": "Fornecedor Delta", "origem": "simulado", "usadoPct": 0, "reservaPct": 60, "reposicaoEm": null, "semLeitura": true }
+  ],
+  "listas": [
+    {
+      "id": "autores",
+      "nome": "Autores",
+      "degrau": 2,
+      "laboratorios": 3,
+      "modelos": [
+        { "id": "modelo-a1", "fornecedor": "forn-alfa", "usadoPct": 38 },
+        { "id": "modelo-b1", "fornecedor": "forn-beta", "usadoPct": 82 },
+        { "id": "modelo-g1", "fornecedor": "forn-gama", "usadoPct": 12 }
+      ]
+    },
+    {
+      "id": "revisores",
+      "nome": "Revisores",
+      "degrau": 5,
+      "laboratorios": 2,
+      "modelos": []
+    }
+  ],
+  "cargos": [
+    {
+      "id": "director",
+      "nome": "Director",
+      "tipo": "agente",
+      "atual": "Fio de conversa do director",
+      "modelo": "modelo-a1",
+      "ordemVersao": "v12",
+      "skills": ["recolha-contexto", "plano-lote"],
+      "ultimosCasos": [
+        { "quando": "2026-12-23T10:15:00Z", "resumo": "Aprovou o plano da fatia 0" },
+        { "quando": "2026-12-22T16:40:00Z", "resumo": "Escolheu a ordem das ondas" }
+      ],
+      "ordemEditadaNaoActiva": false,
+      "threadArquivadaSemSucessora": false
+    },
+    {
+      "id": "planeador",
+      "nome": "Planeador",
+      "tipo": "agente",
+      "atual": "Fio de conversa do planeador",
+      "modelo": "modelo-b1",
+      "ordemVersao": "v7",
+      "skills": ["writing-plans", "plano-lote"],
+      "ultimosCasos": [
+        { "quando": "2026-12-24T08:00:00Z", "resumo": "Escreveu o plano da pré-visualização" }
+      ],
+      "ordemEditadaNaoActiva": true,
+      "threadArquivadaSemSucessora": false
+    },
+    {
+      "id": "first-mate",
+      "nome": "Imediato",
+      "tipo": "agente",
+      "atual": "Fio de conversa do imediato",
+      "modelo": "modelo-a1",
+      "ordemVersao": "v21",
+      "skills": ["firstmate-intake", "dispatch-wave"],
+      "ultimosCasos": [
+        { "quando": "2026-12-24T09:30:00Z", "resumo": "Despachou a onda 1" },
+        { "quando": "2026-12-23T18:05:00Z", "resumo": "Recolheu achados da onda anterior" },
+        { "quando": "2026-12-23T11:20:00Z", "resumo": "Respondeu ao dono sobre capacidade" }
+      ],
+      "ordemEditadaNaoActiva": false,
+      "threadArquivadaSemSucessora": false
+    },
+    {
+      "id": "coordinator",
+      "nome": "Coordenador",
+      "tipo": "agente",
+      "atual": "Fio de conversa do coordenador",
+      "modelo": "modelo-g1",
+      "ordemVersao": "v9",
+      "skills": ["dispatch-wave"],
+      "ultimosCasos": [
+        { "quando": "2026-12-24T09:45:00Z", "resumo": "Lançou 2 trabalhadores e ficou inactivo" }
+      ],
+      "ordemEditadaNaoActiva": false,
+      "threadArquivadaSemSucessora": false
+    },
+    {
+      "id": "integrator",
+      "nome": "Integrador",
+      "tipo": "agente",
+      "atual": null,
+      "modelo": "modelo-a1",
+      "ordemVersao": "v15",
+      "skills": ["finishing-a-development-branch"],
+      "ultimosCasos": [
+        { "quando": "2026-12-22T14:00:00Z", "resumo": "Fundiu o lote 3 depois do portão" }
+      ],
+      "ordemEditadaNaoActiva": false,
+      "threadArquivadaSemSucessora": true
+    },
+    {
+      "id": "reviewer",
+      "nome": "Revisor",
+      "tipo": "agente",
+      "atual": "Fio de conversa do revisor",
+      "modelo": null,
+      "ordemVersao": "v11",
+      "skills": ["cross-review"],
+      "ultimosCasos": [
+        { "quando": "2026-12-24T07:10:00Z", "resumo": "Revisão cega aprovada sem bloqueios" },
+        { "quando": "2026-12-23T15:25:00Z", "resumo": "Pediu correcção de uma causa-raiz" }
+      ],
+      "ordemEditadaNaoActiva": false,
+      "threadArquivadaSemSucessora": false
+    },
+    {
+      "id": "worker",
+      "nome": "Trabalhador",
+      "tipo": "agente",
+      "atual": "Fio de conversa do trabalhador",
+      "modelo": "modelo-g1",
+      "ordemVersao": "v18",
+      "skills": ["tdd", "verification-before-completion"],
+      "ultimosCasos": [
+        { "quando": "2026-12-24T10:00:00Z", "resumo": "Entregou a unidade com testes verdes" },
+        { "quando": "2026-12-24T09:10:00Z", "resumo": "Reproduziu a falha antes de corrigir" }
+      ],
+      "ordemEditadaNaoActiva": false,
+      "threadArquivadaSemSucessora": false
+    },
+    {
+      "id": "triager",
+      "nome": "Triador",
+      "tipo": "agente",
+      "atual": "Fio de conversa do triador",
+      "modelo": "modelo-b1",
+      "ordemVersao": null,
+      "skills": [],
+      "ultimosCasos": [],
+      "ordemEditadaNaoActiva": false,
+      "threadArquivadaSemSucessora": false
+    },
+    {
+      "id": "arbiter",
+      "nome": "Árbitro de capacidade",
+      "tipo": "codigo",
+      "atual": null,
+      "modelo": null,
+      "ordemVersao": null,
+      "skills": [],
+      "ultimosCasos": [
+        { "quando": "2026-12-24T09:50:00Z", "resumo": "Reteve uma unidade por falta de reserva" }
+      ],
+      "ordemEditadaNaoActiva": false,
+      "threadArquivadaSemSucessora": false
+    }
+  ],
+  "ensaioRevisor": { "autor": "worker", "tier": "T2", "revisor": "reviewer", "degrau": 5 }
+}
