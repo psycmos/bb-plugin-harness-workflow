@@ -3,6 +3,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
+import { z } from "zod";
 import { rpcContract } from "../server";
 
 const raiz = fileURLToPath(new URL("..", import.meta.url));
@@ -101,7 +102,7 @@ describe("preview-gravar: gravador de dados da pré-visualização", () => {
     for (const nome of cenarios) {
       const dados = JSON.parse(await readFile(join(dirA, `${nome}.json`), "utf8"));
       for (const m of c.metodosLeitura) {
-        const input = m.semInput ? undefined : m.input;
+        const input = m.semInput ? null : m.input;
         const entrada = dados.metodos[m.metodo][chave(input)];
         if (contrato[m.metodo].input.safeParse(input).success) {
           expect(contrato[m.metodo].output.safeParse(entrada).success, `${nome}/${m.metodo}`).toBe(true);
@@ -112,9 +113,75 @@ describe("preview-gravar: gravador de dados da pré-visualização", () => {
     }
   });
 
-  it("get_overview sem input é recusado pelo contrato e gravado como inputRecusado (sem esconder)", async () => {
+  it("as 5 leituras sem entrada gravam resposta válida, sem inputRecusado", async () => {
+    const contrato = rpcContract as unknown as Record<string, { output: { safeParse(v: unknown): { success: boolean } } }>;
+    let recusadas = 0;
+    for (const nome of cenarios) {
+      const dados = JSON.parse(await readFile(join(dirA, `${nome}.json`), "utf8"));
+      for (const m of ["get_overview", "watchdog_get", "team_get", "decisor_list", "guard_get"]) {
+        const entrada = dados.metodos[m][chave(null)];
+        expect(contrato[m].output.safeParse(entrada).success, `${nome}/${m}`).toBe(true);
+        if (entrada && "inputRecusado" in entrada) recusadas += 1;
+      }
+    }
+    expect(recusadas).toBe(0);
+  });
+
+  it("gravarLeitura: tabela fechada com contrato sintético", async () => {
+    const { gravarLeitura } = (await import("../scripts/preview-gravar.mjs")) as {
+      gravarLeitura: (o: { contrato: unknown; servico: unknown; leitura: unknown }) => Promise<{ chave: string; resposta: any }>;
+    };
+    let chamadas = 0;
+    const contrato = {
+      sintetico: { input: z.object({ a: z.string() }), output: z.object({ ok: z.boolean() }) },
+      nulo: { input: z.null(), output: z.object({ ok: z.boolean() }) },
+      mau: { input: z.null(), output: z.object({ ok: z.boolean() }) },
+    };
+    const servico = {
+      sintetico: async () => { chamadas += 1; return { ok: true }; },
+      nulo: async () => { chamadas += 1; return { ok: true }; },
+      mau: async () => ({ invalido: 1 }),
+    };
+    const recusa = await gravarLeitura({ contrato, servico, leitura: { metodo: "sintetico", input: {} } });
+    expect(typeof recusa.resposta.inputRecusado).toBe("string");
+    expect(chamadas).toBe(0);
+    const ok = await gravarLeitura({ contrato, servico, leitura: { metodo: "sintetico", input: { a: "x" } } });
+    expect(ok.resposta).toEqual({ ok: true });
+    expect(chamadas).toBe(1);
+    const semInput = await gravarLeitura({ contrato, servico, leitura: { metodo: "nulo", semInput: true } });
+    expect(semInput).toEqual({ chave: "null", resposta: { ok: true } });
+    const omitido = await gravarLeitura({ contrato, servico, leitura: { metodo: "nulo" } });
+    expect(omitido.resposta).toEqual({ ok: true });
+    await expect(gravarLeitura({ contrato, servico, leitura: { metodo: "mau", semInput: true } })).rejects.toThrow(/fora do contrato/);
+  });
+
+  it("lista real de rpc.call sem entrada: o contrato aceita null e o config cobre cada método", async () => {
+    const c = await lerConfig();
+    const contrato = rpcContract as unknown as Record<string, { input: { safeParse(v: unknown): { success: boolean } }; output: { safeParse(v: unknown): { success: boolean } } }>;
+    const ficheiros = [join(raiz, "app.tsx")];
+    for (const f of await readdir(join(raiz, "src/ui"))) if (f.endsWith(".tsx")) ficheiros.push(join(raiz, "src/ui", f));
+    const semEntrada = new Set<string>();
+    let ocorrencias = 0;
+    for (const f of ficheiros) {
+      const texto = await readFile(f, "utf8");
+      for (const m of texto.matchAll(/rpc\.call\(\s*"([a-z_]+)"\s*\)/g)) {
+        semEntrada.add(m[1]);
+        ocorrencias += 1;
+      }
+    }
+    expect(ocorrencias).toBeGreaterThanOrEqual(11);
     const dados = JSON.parse(await readFile(join(dirA, "normal.json"), "utf8"));
-    expect(typeof dados.metodos.get_overview[chave(undefined)].inputRecusado).toBe("string");
+    for (const m of semEntrada) {
+      expect(contrato[m], m).toBeDefined();
+      expect(contrato[m].input.safeParse(null).success, `${m} aceita null`).toBe(true);
+      const leitura = c.metodosLeitura.find((l) => l.metodo === m);
+      if (leitura) {
+        expect(leitura.semInput, `${m} semInput`).toBe(true);
+        expect(contrato[m].output.safeParse(dados.metodos[m][chave(null)]).success, `${m} saída`).toBe(true);
+      } else {
+        expect(c.metodosEscrita, `${m} em metodosEscrita`).toContain(m);
+      }
+    }
   });
 
   it("o cenário reserva-80 mostra a pool a 80 % e o normal não", async () => {
