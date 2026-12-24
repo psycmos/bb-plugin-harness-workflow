@@ -1,2 +1,5 @@
 dist/
 node_modules
+preview/dados/
+preview/capturas/
+preview/dist/
