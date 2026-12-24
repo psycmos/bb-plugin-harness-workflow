@@ -123,7 +123,7 @@ describe("preview --css: guarda da origem do plugin instalado", () => {
   it("origem igual à pasta de build: recusa e nunca chama build", async () => {
     const real = await realpath(raiz);
     const { bin, registo } = await bbFalso(tmp, real);
-    await expect(preview.gerarCss({ raiz, env: { ...process.env, PATH: `${dirname(bin)}:${process.env.PATH}` } })).rejects.toThrow(/recus/i);
+    await expect(preview.gerarCss({ raiz, env: { ...process.env, PATH: `${dirname(bin)}:${process.env.PATH}`, BB_CLI: bin } })).rejects.toThrow(/^(?!.*guarda-escritas-vivas)(?=[\s\S]*recus)/is);
     const log = existsSync(registo) ? await readFile(registo, "utf8") : "";
     expect(log).not.toMatch(/plugin build/);
     expect(log).not.toMatch(/reload/);
@@ -133,7 +133,7 @@ describe("preview --css: guarda da origem do plugin instalado", () => {
     const t4 = await mkdtemp(join(tmpdir(), "preview-css4-"));
     try {
       const { bin, registo } = await bbFalso(t4, join(t4, "nao-existe"));
-      await expect(preview.gerarCss({ raiz, env: { ...process.env, PATH: `${dirname(bin)}:${process.env.PATH}` } })).rejects.toThrow(/recus/i);
+      await expect(preview.gerarCss({ raiz, env: { ...process.env, PATH: `${dirname(bin)}:${process.env.PATH}`, BB_CLI: bin } })).rejects.toThrow(/^(?!.*guarda-escritas-vivas)(?=[\s\S]*recus)/is);
       const log = existsSync(registo) ? await readFile(registo, "utf8") : "";
       expect(log).not.toMatch(/plugin build/);
     } finally {
@@ -146,7 +146,7 @@ describe("preview --css: guarda da origem do plugin instalado", () => {
     try {
       await writeFile(join(t2, "bb"), "#!/bin/sh\necho nao-json\n");
       await chmod(join(t2, "bb"), 0o755);
-      await expect(preview.gerarCss({ raiz, env: { ...process.env, PATH: `${t2}:${process.env.PATH}` } })).rejects.toThrow(/recus/i);
+      await expect(preview.gerarCss({ raiz, env: { ...process.env, PATH: `${t2}:${process.env.PATH}`, BB_CLI: join(t2, "bb") } })).rejects.toThrow(/^(?!.*guarda-escritas-vivas)(?=[\s\S]*recus)/is);
     } finally {
       await rm(t2, { recursive: true, force: true });
     }
@@ -158,7 +158,7 @@ describe("preview --css: guarda da origem do plugin instalado", () => {
       const outro = join(t3, "outro-checkout");
       await mkdir(outro, { recursive: true });
       const { bin, registo } = await bbFalso(t3, outro);
-      await preview.gerarCss({ raiz, env: { ...process.env, PATH: `${dirname(bin)}:${process.env.PATH}` } });
+      await preview.gerarCss({ raiz, env: { ...process.env, PATH: `${dirname(bin)}:${process.env.PATH}`, BB_CLI: bin } });
       const linhas = (await readFile(registo, "utf8")).split("\n").filter(Boolean);
       expect(linhas.filter((l) => l.startsWith("plugin build"))).toHaveLength(1);
       expect(linhas.join("\n")).not.toMatch(/reload|install/);
