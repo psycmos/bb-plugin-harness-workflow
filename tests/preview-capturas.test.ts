@@ -2,7 +2,7 @@ import { spawnSync } from "node:child_process";
 import { crc32, deflateSync } from "node:zlib";
 import { existsSync } from "node:fs";
 import { createRequire } from "node:module";
-import { mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
+import { cp, mkdir, mkdtemp, readFile, rm, symlink, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -288,6 +288,94 @@ describe("preview: página completa e capturas headless", () => {
       await expect(
         preview.construir({ outDir: join(tmp, "sem-folha"), cssPath: css, dadosDir: dados, hostBaseCssPath: join(tmp, "nao-existe.css") }),
       ).rejects.toThrow(/folhaBaseHost\.css/);
+    }, TEMPO);
+  });
+
+  describe("contrato único ./host-base.css + ./app.css com ou sem dist/app.css na raiz", () => {
+    const SENT_RAIZ = "--sentinela:raiz";
+    const SENT_CSS = "--sentinela:cssPath";
+
+    // Raiz temporária: preview/ copiado (o index.html aponta a ../dist/app.css, relativo a ela) e o resto ligado por symlink.
+    const raizTemporaria = async (nome: string, distCss: string | null): Promise<string> => {
+      const r = join(tmp, nome);
+      await mkdir(r, { recursive: true });
+      await cp(join(raiz, "preview"), join(r, "preview"), { recursive: true });
+      for (const n of ["app.tsx", "src", "components", "hooks", "lib", "assets", "node_modules", "package.json", "tsconfig.json"]) {
+        if (existsSync(join(raiz, n))) await symlink(join(raiz, n), join(r, n));
+      }
+      if (distCss !== null) {
+        await mkdir(join(r, "dist"), { recursive: true });
+        await writeFile(join(r, "dist/app.css"), distCss);
+      }
+      return r;
+    };
+
+    const medir = async (dir: string): Promise<{ sentinela: string; links: string[]; consola: string[]; externos: string[] }> => {
+      const req = createRequire(join(config.playwrightDir, "package.json"));
+      const browser = await req(config.playwrightDir).chromium.launch({ executablePath: config.chromiumPath, headless: true });
+      const { servidor, url } = await preview.servir({ dir, porta: 0 });
+      const origem = new URL(url).origin;
+      const consola: string[] = [];
+      const externos: string[] = [];
+      try {
+        const pagina = await browser.newPage();
+        pagina.on("console", (x: { type: () => string; text: () => string }) => {
+          if (x.type() === "error") consola.push(x.text());
+        });
+        pagina.on("pageerror", (e: Error) => consola.push(String(e.message)));
+        await pagina.route("**/*", (rota: { request: () => { url: () => string }; continue: () => unknown; abort: () => unknown }) => {
+          const u = rota.request().url();
+          if (u.startsWith(origem + "/") || /^(data|blob|about):/.test(u)) return rota.continue();
+          externos.push(u);
+          return rota.abort();
+        });
+        await pagina.goto(`${url}?cenario=normal&separador=overview&tema=dark&locale=pt`, { waitUntil: "load" });
+        await pagina.waitForLoadState("networkidle");
+        const r = (await pagina.evaluate(() => ({
+          sentinela: getComputedStyle(document.documentElement).getPropertyValue("--sentinela").trim(),
+          links: Array.from(document.querySelectorAll('link[rel="stylesheet"]')).map((l) => l.getAttribute("href") ?? ""),
+        }))) as { sentinela: string; links: string[] };
+        return { ...r, consola, externos };
+      } finally {
+        await browser.close();
+        servidor.close();
+      }
+    };
+
+    const casos: [string, boolean, boolean][] = [
+      ["dist presente + cssPath explícito", true, true],
+      ["dist presente + cssPath por omissão", true, false],
+      ["dist ausente + cssPath explícito", false, true],
+    ];
+    it.each(casos)("%s", async (nome, presente, explicito) => {
+      const r = await raizTemporaria(`contrato-${nome.replace(/\W+/g, "-")}`, presente ? `:root{${SENT_RAIZ}}\n` : null);
+      const cssExplicito = join(r, "explicito.css");
+      await writeFile(cssExplicito, `:root{${SENT_CSS}}\n`);
+      const out = join(r, "site");
+      await preview.construir({ outDir: out, raiz: r, dadosDir: dados, ...(explicito ? { cssPath: cssExplicito } : {}) });
+      const esperado = explicito ? await readFile(cssExplicito, "utf8") : await readFile(join(r, "dist/app.css"), "utf8");
+      expect(await readFile(join(out, "app.css"), "utf8")).toBe(esperado);
+      const html = await readFile(join(out, "index.html"), "utf8");
+      expect(html).not.toMatch(/<link[^>]*rel="stylesheet"[^>]*href="\.\/assets\//);
+      const m = await medir(out);
+      expect(m.links.indexOf("./host-base.css")).toBeGreaterThanOrEqual(0);
+      expect(m.links.indexOf("./host-base.css")).toBeLessThan(m.links.indexOf("./app.css"));
+      expect(m.links.some((h) => h.startsWith("./assets/") && h.endsWith(".css"))).toBe(false);
+      expect(m.sentinela).toBe(explicito ? "cssPath" : "raiz");
+      expect(m.consola).toEqual([]);
+      expect(m.externos).toEqual([]);
+    }, TEMPO);
+
+    it("dist ausente + cssPath por omissão: falha fechada a pedir 'preview --css'", async () => {
+      const r = await raizTemporaria("contrato-sem-nada", null);
+      await expect(preview.construir({ outDir: join(r, "site"), raiz: r, dadosDir: dados })).rejects.toThrow(/dist\/app\.css/);
+    }, TEMPO);
+
+    it("sem o ponto de inserção da folha da app no index.html: falha fechada", async () => {
+      const r = await raizTemporaria("contrato-sem-link", `:root{${SENT_RAIZ}}\n`);
+      const idx = join(r, "preview/index.html");
+      await writeFile(idx, (await readFile(idx, "utf8")).replace(/<link[^>]*dist\/app\.css[^>]*>/, ""));
+      await expect(preview.construir({ outDir: join(r, "site"), raiz: r, dadosDir: dados })).rejects.toThrow(/app\.css/);
     }, TEMPO);
   });
 

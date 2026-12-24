@@ -55,6 +55,23 @@ function pluginVariantes(mapa) {
   };
 }
 
+const MARCADOR_APP = "<!--preview-folha-app-->";
+const LIGACAO_APP = /<link\b[^>]*\bhref=["']\.\.\/dist\/app\.css["'][^>]*>/;
+
+/** Tira a folha da app do alcance do Vite (senão empacota o dist/app.css da raiz e ignora o cssPath): deixa só um marcador. */
+function pluginFolhaApp() {
+  return {
+    name: "preview-folha-app",
+    transformIndexHtml: {
+      order: "pre",
+      handler(html) {
+        if (!LIGACAO_APP.test(html)) throw new Error("preview: o index.html de origem não liga ../dist/app.css.");
+        return html.replace(LIGACAO_APP, MARCADOR_APP);
+      },
+    },
+  };
+}
+
 export async function construir({ outDir, variante, cssPath, hostBaseCssPath, hostBaseFontesDir, variantesDir, dadosDir, raiz = raizPadrao } = {}) {
   if (!outDir) throw new Error("preview: falta outDir.");
   const config = await lerConfig(raiz);
@@ -85,7 +102,7 @@ export async function construir({ outDir, variante, cssPath, hostBaseCssPath, ho
     configFile: false,
     logLevel: "silent",
     base: "./",
-    plugins: [pluginVariantes(mapa)],
+    plugins: [pluginVariantes(mapa), pluginFolhaApp()],
     resolve: {
       alias: [
         { find: /^@get-bb\/plugin-sdk\/app$/, replacement: join(raiz, "preview/sdk-shim.tsx") },
@@ -96,7 +113,7 @@ export async function construir({ outDir, variante, cssPath, hostBaseCssPath, ho
     build: { outDir: saida, emptyOutDir: true, minify: false, sourcemap: false, rollupOptions: { input: join(raiz, "preview/index.html") } },
   });
   await copyFile(css, join(saida, "app.css"));
-  // O index.html de origem aponta a ../dist/app.css; na página construída o CSS fica ao lado (senão: 404 na consola).
+  // O index.html de origem aponta a ../dist/app.css; na página construída o CSS (cssPath) fica ao lado (senão: 404 na consola).
   const indice = join(saida, "index.html");
   await copyFile(hostCss, join(saida, "host-base.css"));
   if (fontesDir) {
@@ -105,11 +122,11 @@ export async function construir({ outDir, variante, cssPath, hostBaseCssPath, ho
       if (nome.endsWith(".woff2")) await copyFile(join(fontesDir, nome), join(saida, "fonts", nome));
     }
   }
-  const ELO_APP = '<link rel="stylesheet" href="./app.css" />';
-  const html = (await readFile(indice, "utf8")).replaceAll("../dist/app.css", "./app.css");
-  const posicao = html.indexOf(ELO_APP);
+  const html = await readFile(indice, "utf8");
+  const posicao = html.indexOf(MARCADOR_APP);
   if (posicao < 0) throw new Error("preview: o index.html construído não liga ./app.css.");
-  await writeFile(indice, html.slice(0, posicao) + '<link rel="stylesheet" href="./host-base.css" />\n    ' + html.slice(posicao));
+  const ligacoes = '<link rel="stylesheet" href="./host-base.css" />\n    <link rel="stylesheet" href="./app.css" />';
+  await writeFile(indice, html.slice(0, posicao) + ligacoes + html.slice(posicao + MARCADOR_APP.length));
   await copyFile(join(raiz, "preview/preview.config.json"), join(saida, "preview.config.json"));
   if (dadosDir && existsSync(dadosDir)) {
     await mkdir(join(saida, "dados"), { recursive: true });
