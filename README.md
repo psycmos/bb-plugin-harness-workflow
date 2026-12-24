@@ -111,3 +111,34 @@ bb plugin install git:https://github.com/psycmos/bb-plugin-harness-workflow.git@
 - [Architecture guide (EN)](docs/HOW-IT-WORKS.md) and [Guia de arquitectura (PT)](docs/HOW-IT-WORKS.pt.md).
 - [Plugin overview](PLUGIN_OVERVIEW.md) and [security and portability](docs/DEFESA.md).
 - [MIT license](LICENSE) and [third-party notices](THIRD_PARTY_NOTICES.md).
+
+## Pré-visualização
+
+Ver a barra lateral fora do BB, com dados gravados, num worktree que não seja o do plugin instalado (o `--css` recusa a pasta instalada).
+
+```sh
+node scripts/preview.mjs --css   # gera dist/app.css a partir do código do worktree
+npm run preview:gravar           # grava os cenários em preview/dados/ (um JSON por cenário)
+npm run preview                  # serve a página em http://localhost:<porta>
+```
+
+Para capturas sem browser aberto: `npm run preview:capturar -- --cenario reserva-80 --separador team --viewport grande [--variante <a|b|c|d>] --zona <ficha|cascata|pagina> --tema <dark|light> --out docs/preview-opcoes`. As opções de desenho capturadas e os seus `sha256` estão em [docs/preview-opcoes.md](docs/preview-opcoes.md).
+
+Parâmetros em `preview/preview.config.json`:
+
+| Chave | Para que serve |
+| --- | --- |
+| `porta` | Porta local do `npm run preview` |
+| `viewports` | Larguras e alturas com nome (`desktop`, `movel`, `grande`) |
+| `playwrightDir`, `chromiumPath` | Onde estão o Playwright e o Chromium; sobrepõem-se com `PREVIEW_PLAYWRIGHT_DIR` e `PREVIEW_CHROMIUM` (`variaveisAmbiente`) |
+| `capturas` | Pasta por omissão, `limiteDiferencaPixeis` do `--comparar`, `destinosPermitidos` do `--out` e selectores de cada `zonas` |
+| `dados.dir` | Pasta dos cenários gravados |
+| `cenarios` | Cenários disponíveis (por exemplo `normal` e `reserva-80`) |
+| `gravacao` | Relógio, host, idioma e amostra de capacidade fixos usados pelo `preview:gravar` |
+| `metodosLeitura`, `metodosEscrita` | Métodos RPC gravados e métodos de escrita recusados |
+| `folhaBaseHost` | Folha de estilos base do host e fontes usadas para a página parecer a do BB |
+
+O que o shim não faz:
+
+- **Escritas:** todos os métodos em `metodosEscrita` falham com «Pré-visualização: gravações desligadas»; nada é gravado e nenhum dado é inventado (um pedido sem gravação falha com mensagem).
+- **Tempo real:** `useRealtime` não recebe eventos; a página mostra só o instante gravado, sem actualizações.
