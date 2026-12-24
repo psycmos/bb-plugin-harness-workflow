@@ -28,8 +28,8 @@ export function TeamTemplatesTab() {
   const cargo = dados.cargos.find((c) => c.id === sel) ?? dados.cargos[0];
   return (
     <div data-testid="variante-a" className="grid gap-4 p-2 text-sm">
-      <Panel title="Cargos" className="" bodyClassName="grid gap-3 @3xl:grid-cols-[14rem_1fr]">
-      <div data-zona="ficha" aria-label="Cargos" className="contents">
+      <Panel title="Cargos" className="">
+      <div data-zona="ficha" aria-label="Cargos" className="grid gap-3 @3xl:grid-cols-[14rem_1fr]">
         <ul role="list" className="grid content-start gap-1">
           {dados.cargos.map((c) => (
             <li key={c.id}>

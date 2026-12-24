@@ -55,6 +55,29 @@ describe("preview: variante A (lista à esquerda, ficha à direita, quota em bar
     expect(r.ficheiro.endsWith(`a-${zona}-dark.png`)).toBe(true);
   }, TEMPO);
 
+  it("zona ficha captura-se com a regra CSS de contents activa (a zona tem caixa própria)", async () => {
+    const cssContents = join(tmp, "app-contents.css");
+    await writeFile(cssContents, ".contents{display:contents}\n.grid{display:grid}\n");
+    const r = await capturar({
+      variante: "a",
+      separador: "team",
+      zona: "ficha",
+      cenario: "normal",
+      tema: "dark",
+      locale: "pt",
+      viewport: "desktop",
+      outDir: join(tmp, "png-contents"),
+      cssPath: cssContents,
+      dadosDir: dados,
+    });
+    expect(r.consola).toEqual([]);
+    expect(r.pedidosExternos).toEqual([]);
+    expect(r.desvioPadrao).toBeGreaterThan(0);
+    expect(r.ficheiro.endsWith("a-ficha-dark.png")).toBe(true);
+    const src = await readFile(join(raiz, "preview/variantes/a/src/ui/TeamTemplatesTab.tsx"), "utf8");
+    expect(src).not.toMatch(/data-zona="ficha"[^>]*\bcontents\b/);
+  }, TEMPO);
+
   it("o elemento da variante e as duas zonas ficam visíveis", async () => {
     type Pagina = {
       goto: (u: string) => Promise<unknown>;
