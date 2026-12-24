@@ -2,8 +2,16 @@
   "versao": 1,
   "porta": 4783,
   "viewports": [
-    { "nome": "desktop", "largura": 1440, "altura": 900 },
-    { "nome": "movel", "largura": 390, "altura": 844 }
+    {
+      "nome": "desktop",
+      "largura": 1440,
+      "altura": 900
+    },
+    {
+      "nome": "movel",
+      "largura": 390,
+      "altura": 844
+    }
   ],
   "playwrightDir": "/projects/crew-frontend-fix/node_modules/playwright",
   "chromiumPath": "/usr/bin/chromium",
@@ -11,32 +19,130 @@
     "playwrightDir": "PREVIEW_PLAYWRIGHT_DIR",
     "chromiumPath": "PREVIEW_CHROMIUM"
   },
-  "capturas": { "dir": "preview/capturas" },
-  "dados": { "dir": "preview/dados" },
+  "capturas": {
+    "dir": "preview/capturas"
+  },
+  "dados": {
+    "dir": "preview/dados"
+  },
   "buildCssComando": "npm run build",
   "gravacao": {
     "agoraMs": 1760000200000,
     "gravadoEm": "2026-01-01T00:00:00.000Z",
     "hostId": "host-preview",
-    "idioma": "en"
+    "idioma": "en",
+    "amostraCapacidade": {
+      "cpu": {
+        "load1": 1.2,
+        "cores": 8,
+        "ratio": 0.15
+      },
+      "ram": {
+        "available": 10737418240,
+        "total": 17179869184
+      },
+      "volumes": [
+        {
+          "id": "vol_preview",
+          "free": 128849018880,
+          "total": 274877906944
+        }
+      ],
+      "pids": {
+        "current": null,
+        "max": null
+      },
+      "bb": {
+        "globalLimit": 22,
+        "hostLimit": 12,
+        "globalUsed": 2,
+        "hostUsed": 1
+      },
+      "readyCount": 2,
+      "quality": {
+        "host": "ok",
+        "cpu": "ok",
+        "ram": "ok",
+        "volumes": "ok",
+        "pids": "unsupported",
+        "bb": "ok",
+        "pools": "ok",
+        "cgroup": "unsupported",
+        "overall": "degraded"
+      },
+      "blocked": false,
+      "blockingReasons": []
+    }
   },
   "metodosLeitura": [
-    { "metodo": "get_overview", "semInput": true },
-    { "metodo": "get_overview_runtime", "input": null },
-    { "metodo": "get_overview_runtime", "input": { "refresh": true } },
-    { "metodo": "watchdog_get", "semInput": true },
-    { "metodo": "team_get", "semInput": true },
-    { "metodo": "team_list_discovery_projects", "input": null },
-    { "metodo": "team_list_discovery_projects", "input": { "refresh": true } },
-    { "metodo": "decisor_list", "semInput": true },
-    { "metodo": "guard_get", "semInput": true },
-    { "metodo": "attention_list", "input": null },
-    { "metodo": "capacity_status", "input": null },
-    { "metodo": "nodes_status", "input": null },
-    { "metodo": "release_train_status", "input": null },
-    { "metodo": "release_train_config_get", "input": null },
-    { "metodo": "routing_config_get", "input": null },
-    { "metodo": "profiles_get", "input": null },
+    {
+      "metodo": "get_overview",
+      "semInput": true
+    },
+    {
+      "metodo": "get_overview_runtime",
+      "input": null
+    },
+    {
+      "metodo": "get_overview_runtime",
+      "input": {
+        "refresh": true
+      }
+    },
+    {
+      "metodo": "watchdog_get",
+      "semInput": true
+    },
+    {
+      "metodo": "team_get",
+      "semInput": true
+    },
+    {
+      "metodo": "team_list_discovery_projects",
+      "input": null
+    },
+    {
+      "metodo": "team_list_discovery_projects",
+      "input": {
+        "refresh": true
+      }
+    },
+    {
+      "metodo": "decisor_list",
+      "semInput": true
+    },
+    {
+      "metodo": "guard_get",
+      "semInput": true
+    },
+    {
+      "metodo": "attention_list",
+      "input": null
+    },
+    {
+      "metodo": "capacity_status",
+      "input": null
+    },
+    {
+      "metodo": "nodes_status",
+      "input": null
+    },
+    {
+      "metodo": "release_train_status",
+      "input": null
+    },
+    {
+      "metodo": "release_train_config_get",
+      "input": null
+    },
+    {
+      "metodo": "routing_config_get",
+      "input": null
+    },
+    {
+      "metodo": "profiles_get",
+      "input": null
+    },
     {
       "metodo": "skills_preview",
       "input": {
@@ -44,10 +150,46 @@
         "bbProjectId": "portable-package",
         "environmentId": "portable-package",
         "units": [
-          { "unitKey": "preview:worker", "role": "worker", "kind": "code", "tier": "T2", "domain": "general", "providerId": "generic", "isBug": false, "extraSkills": [] },
-          { "unitKey": "preview:reviewer", "role": "reviewer", "kind": "code", "tier": "T2", "domain": "general", "providerId": "generic", "isBug": false, "extraSkills": [] },
-          { "unitKey": "preview:integrator", "role": "integrator", "kind": "code", "tier": "T2", "domain": "general", "providerId": "generic", "isBug": false, "extraSkills": [] },
-          { "unitKey": "preview:planner", "role": "planner", "kind": "code", "tier": "T2", "domain": "general", "providerId": "generic", "isBug": false, "extraSkills": [] }
+          {
+            "unitKey": "preview:worker",
+            "role": "worker",
+            "kind": "code",
+            "tier": "T2",
+            "domain": "general",
+            "providerId": "generic",
+            "isBug": false,
+            "extraSkills": []
+          },
+          {
+            "unitKey": "preview:reviewer",
+            "role": "reviewer",
+            "kind": "code",
+            "tier": "T2",
+            "domain": "general",
+            "providerId": "generic",
+            "isBug": false,
+            "extraSkills": []
+          },
+          {
+            "unitKey": "preview:integrator",
+            "role": "integrator",
+            "kind": "code",
+            "tier": "T2",
+            "domain": "general",
+            "providerId": "generic",
+            "isBug": false,
+            "extraSkills": []
+          },
+          {
+            "unitKey": "preview:planner",
+            "role": "planner",
+            "kind": "code",
+            "tier": "T2",
+            "domain": "general",
+            "providerId": "generic",
+            "isBug": false,
+            "extraSkills": []
+          }
         ]
       }
     }
@@ -79,10 +221,18 @@
   ],
   "cenarios": {
     "normal": {
-      "capacidade": { "poolKey": "pool-codex", "usedPercent": 30, "state": "green" }
+      "capacidade": {
+        "poolKey": "pool-codex",
+        "usedPercent": 30,
+        "state": "green"
+      }
     },
     "reserva-80": {
-      "capacidade": { "poolKey": "pool-codex", "usedPercent": 80, "state": "yellow" }
+      "capacidade": {
+        "poolKey": "pool-codex",
+        "usedPercent": 80,
+        "state": "yellow"
+      }
     }
   }
 }

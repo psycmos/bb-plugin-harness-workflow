@@ -17,24 +17,26 @@ export function chaveDoInput(input) {
   return JSON.stringify(ordenar(input ?? null));
 }
 
+/** Amostra = base comum (config.gravacao.amostraCapacidade) + sobreposições do cenário + pool do cenário. */
 function amostraCapacidade(config, cenario, hostId, agoraMs) {
+  const base = config.gravacao.amostraCapacidade;
+  if (!base) throw new Error("preview-gravar: falta gravacao.amostraCapacidade no config.");
+  const { readyCount, ...resto } = base;
+  const sobrepor = cenario.amostra ?? {};
   const pool = cenario.capacidade;
   return {
+    ...structuredClone(resto),
+    ...structuredClone(sobrepor),
     sampleId: `smp_preview_${pool.poolKey}_${pool.usedPercent}`,
     hostId,
     observedAtMs: agoraMs,
-    cpu: { load1: 1.2, cores: 8, ratio: 0.15 },
-    ram: { available: 10 * 1024 ** 3, total: 16 * 1024 ** 3 },
-    volumes: [{ id: "vol_preview", free: 120 * 1024 ** 3, total: 256 * 1024 ** 3 }],
-    pids: { current: null, max: null },
-    bb: { globalLimit: 22, hostLimit: 12, globalUsed: 2, hostUsed: 1 },
-    pools: [{ poolKey: pool.poolKey, state: pool.state, usedPercent: pool.usedPercent, readyCount: 2, exhausted: false }],
-    quality: {
-      host: "ok", cpu: "ok", ram: "ok", volumes: "ok", pids: "unsupported",
-      bb: "ok", pools: "ok", cgroup: "unsupported", overall: "degraded",
-    },
-    blocked: false,
-    blockingReasons: [],
+    pools: [{
+      poolKey: pool.poolKey,
+      state: pool.state,
+      usedPercent: pool.usedPercent,
+      readyCount: pool.readyCount ?? readyCount,
+      exhausted: pool.exhausted ?? false,
+    }],
   };
 }
 

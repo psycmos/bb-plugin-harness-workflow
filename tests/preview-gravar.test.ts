@@ -1,4 +1,4 @@
-import { mkdtemp, readFile, readdir, rm } from "node:fs/promises";
+import { mkdtemp, readFile, readdir, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -133,4 +133,25 @@ describe("preview-gravar: gravador de dados da pré-visualização", () => {
       expect(a).toBe(b);
     }
   });
+  it("a amostra de capacidade vem do config: alterar o limite muda o que é gravado", async () => {
+    const { gravar } = (await import("../scripts/preview-gravar.mjs")) as {
+      gravar: (o: { outDir: string; configPath?: string }) => Promise<{ ficheiros: string[] }>;
+    };
+    const c = JSON.parse(await readFile(configPath, "utf8"));
+    expect(c.gravacao.amostraCapacidade.bb.globalLimit).toBeGreaterThan(0);
+    c.gravacao.amostraCapacidade.bb.globalLimit = 7;
+    c.gravacao.amostraCapacidade.bb.hostLimit = 5;
+    const dir = await mkdtemp(join(tmpdir(), "preview-c-"));
+    const cfg = join(dir, "config.json");
+    await writeFile(cfg, JSON.stringify(c));
+    try {
+      await gravar({ outDir: dir, configPath: cfg });
+      const alterado = await readFile(join(dir, "normal.json"), "utf8");
+      const original = await readFile(join(dirA, "normal.json"), "utf8");
+      expect(alterado).not.toBe(original);
+      expect(alterado).toContain("7");
+    } finally {
+      await rm(dir, { recursive: true, force: true });
+    }
+  }, 120_000);
 });
