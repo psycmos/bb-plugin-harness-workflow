@@ -81,6 +81,10 @@ describe("preview: opção B (cartões por cargo em grelha, quota em anel)", () 
       expect(await pagina.locator('[data-zona="ficha"] [data-cartao-cargo]').count()).toBeGreaterThanOrEqual(9);
       expect(await pagina.locator('[data-zona="ficha"] [data-anel]').count()).toBeGreaterThan(0);
       expect(texto).toContain("Quem revê?");
+      // Fornecedor sem leitura de uso: o aviso aparece e a reserva configurada continua visível.
+      const delta = (await pagina.locator('[data-zona="cascata"] [data-fornecedor="forn-delta"]').textContent()) ?? "";
+      expect(delta, "aviso Sem leitura").toContain("Sem leitura");
+      expect(delta, "reserva configurada").toMatch(/Reserva\s+60\s*%/);
     } finally {
       await browser.close();
       await new Promise((ok) => servidor.close(ok));

@@ -70,18 +70,16 @@ export function CascataVarianteB() {
               {f.semLeitura ? (
                 <div className="text-sm text-amber-600">Sem leitura</div>
               ) : (
-                <>
-                  <Anel pct={f.usadoPct} rotulo={f.nome} />
-                  <div className="text-xs text-muted-foreground">
-                    Reserva {f.reservaPct} %
-                  </div>
-                  {f.reposicaoEm !== null ? (
-                    <div className="text-xs text-muted-foreground">
-                      Reposição {dataPt(f.reposicaoEm)}
-                    </div>
-                  ) : null}
-                </>
+                <Anel pct={f.usadoPct} rotulo={f.nome} />
               )}
+              <div className="text-xs text-muted-foreground">
+                Reserva {f.reservaPct} %
+              </div>
+              {f.reposicaoEm !== null ? (
+                <div className="text-xs text-muted-foreground">
+                  Reposição {dataPt(f.reposicaoEm)}
+                </div>
+              ) : null}
             </div>
           ))}
         </div>
