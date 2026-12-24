@@ -71,6 +71,25 @@ function kvEmMemoria() {
   };
 }
 
+/** Grava uma leitura como o host a chamaria: entrada omitida/undefined vira null (`e.input ?? null`). */
+export async function gravarLeitura({ contrato, servico, leitura }) {
+  const def = contrato[leitura.metodo];
+  if (!def) throw new Error(`preview-gravar: método fora do contrato: ${leitura.metodo}`);
+  const input = leitura.semInput ? null : (leitura.input ?? null);
+  const chave = chaveDoInput(input);
+  const validacao = def.input.safeParse(input);
+  if (!validacao.success) return { chave, resposta: { inputRecusado: validacao.error.message } };
+  if (typeof servico[leitura.metodo] !== "function") {
+    throw new Error(`preview-gravar: o serviço não implementa ${leitura.metodo}`);
+  }
+  const resposta = await servico[leitura.metodo](validacao.data);
+  const saida = def.output.safeParse(resposta);
+  if (!saida.success) {
+    throw new Error(`preview-gravar: ${leitura.metodo} devolveu fora do contrato: ${saida.error.message}`);
+  }
+  return { chave, resposta };
+}
+
 async function gravarCenario({ mod, armazem, config, nome }) {
   const { agoraMs, gravadoEm, hostId } = config.gravacao;
   const cenario = config.cenarios[nome];
@@ -85,24 +104,7 @@ async function gravarCenario({ mod, armazem, config, nome }) {
   const metodos = {};
   try {
     for (const leitura of config.metodosLeitura) {
-      const def = contrato[leitura.metodo];
-      if (!def) throw new Error(`preview-gravar: método fora do contrato: ${leitura.metodo}`);
-      const input = leitura.semInput ? undefined : leitura.input;
-      const chave = chaveDoInput(input);
-      const validacao = def.input.safeParse(input);
-      let resposta;
-      if (!validacao.success) {
-        resposta = { inputRecusado: validacao.error.message };
-      } else {
-        if (typeof servico[leitura.metodo] !== "function") {
-          throw new Error(`preview-gravar: o serviço não implementa ${leitura.metodo}`);
-        }
-        resposta = await servico[leitura.metodo](validacao.data);
-        const saida = def.output.safeParse(resposta);
-        if (!saida.success) {
-          throw new Error(`preview-gravar: ${leitura.metodo} devolveu fora do contrato: ${saida.error.message}`);
-        }
-      }
+      const { chave, resposta } = await gravarLeitura({ contrato, servico, leitura });
       (metodos[leitura.metodo] ??= {})[chave] = resposta;
     }
   } finally {
