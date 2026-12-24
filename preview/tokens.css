@@ -9,7 +9,7 @@
  *   --foreground, --muted-foreground, --destructive, --state-hover, --state-active,
  *   --input, --ring, --radius e os pares *-foreground do tema claro.
  */
-.dark {
+:root.dark {
   --background: #14161b;
   --foreground: #e6e8ee;
   --card: #1a1d24;
