@@ -1,5 +1,7 @@
 import { spawnSync } from "node:child_process";
+import { crc32, deflateSync } from "node:zlib";
 import { existsSync } from "node:fs";
+import { createRequire } from "node:module";
 import { mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -149,6 +151,55 @@ describe("preview: página completa e capturas headless", () => {
     const light = await capturar(base({ tema: "light", outDir: join(tmp, "ref-light") }));
     const diferente = await capturar(base({ comparar: light.ficheiro }));
     expect(diferente.diferenca).toBeGreaterThan(0);
+  }, TEMPO);
+
+  it("--comparar no mesmo destino: a referência é lida antes de ser substituída", async () => {
+    const dest = join(tmp, "colisao");
+    const ref = await capturar(base({ outDir: dest, tema: "light" }));
+    const antes = await readFile(ref.ficheiro);
+    const r = await capturar(base({ outDir: dest, tema: "light", viewport: "grande", comparar: ref.ficheiro }));
+    expect(r.ficheiro).toBe(ref.ficheiro);
+    expect(r.diferenca).toBeGreaterThan(0);
+    const d = await capturar(base({ outDir: dest, tema: "dark" }));
+    const mesmo = await capturar(base({ outDir: dest, tema: "dark", comparar: d.ficheiro }));
+    expect(mesmo.diferenca).toBe(0);
+    expect((await readFile(ref.ficheiro)).equals(antes)).toBe(true);
+  }, TEMPO);
+
+  it("pixeis: uma diferença de um nível em toda a faixa é contada", async () => {
+    const png = (v: number) => {
+      const w = 8;
+      const h = 8;
+      const raw = Buffer.alloc((w * 4 + 1) * h);
+      for (let y = 0; y < h; y++) for (let x = 0; x < w; x++) raw.set([v, v, v, 255], y * (w * 4 + 1) + 1 + x * 4);
+      const chunk = (t: string, d: Buffer) => {
+        const b = Buffer.concat([Buffer.from(t), d]);
+        const c = Buffer.alloc(4);
+        c.writeUInt32BE(crc32(b));
+        const l = Buffer.alloc(4);
+        l.writeUInt32BE(d.length);
+        return Buffer.concat([l, b, c]);
+      };
+      const ih = Buffer.alloc(13);
+      ih.writeUInt32BE(w, 0);
+      ih.writeUInt32BE(h, 4);
+      ih.set([8, 6, 0, 0, 0], 8);
+      return Buffer.concat([Buffer.from([137, 80, 78, 71, 13, 10, 26, 10]), chunk("IHDR", ih), chunk("IDAT", deflateSync(raw)), chunk("IEND", Buffer.alloc(0))]);
+    };
+    const { pixeis } = (await import("../scripts/preview-capturar.mjs")) as unknown as {
+      pixeis: (b: unknown, o: { png: Buffer; outro: Buffer; faixaAltura: number }) => Promise<{ diferenca: number }>;
+    };
+    const req = createRequire(join(config.playwrightDir, "package.json"));
+    const browser = await req(config.playwrightDir).chromium.launch({ executablePath: config.chromiumPath, headless: true });
+    try {
+      for (const d of [1, 2]) {
+        const r = await pixeis(browser, { png: png(100), outro: png(100 + d), faixaAltura: 8 });
+        expect(r.diferenca).toBe(1);
+      }
+      expect((await pixeis(browser, { png: png(100), outro: png(100), faixaAltura: 8 })).diferenca).toBe(0);
+    } finally {
+      await browser.close();
+    }
   }, TEMPO);
 
   describe("entradas inválidas: rc 2 sem abrir o Chromium", () => {

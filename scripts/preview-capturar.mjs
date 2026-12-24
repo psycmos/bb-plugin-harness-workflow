@@ -95,7 +95,7 @@ function dimensoes(png) {
 }
 
 /** Desvio-padrão (luminância) e fracção de pixéis diferentes, calculados no Chromium sem dependências. */
-async function pixeis(browser, { png, outro, faixaAltura }) {
+export async function pixeis(browser, { png, outro, faixaAltura }) {
   const pagina = await browser.newPage();
   try {
     await pagina.goto("about:blank");
@@ -130,7 +130,7 @@ async function pixeis(browser, { png, outro, faixaAltura }) {
           for (let x = 0; x < A.w; x++) {
             const i = (y * A.w + x) * 4;
             const j = (y * B.w + x) * 4;
-            if (Math.abs(A.d[i] - B.d[j]) > 2 || Math.abs(A.d[i + 1] - B.d[j + 1]) > 2 || Math.abs(A.d[i + 2] - B.d[j + 2]) > 2) difer++;
+            if (A.d[i] !== B.d[j] || A.d[i + 1] !== B.d[j + 1] || A.d[i + 2] !== B.d[j + 2]) difer++;
           }
         }
         return { desvioPadrao, diferenca: difer / (A.w * alt) };
@@ -190,6 +190,7 @@ export async function capturar(opcoes = {}) {
     const textoSeparadorTeam = (await pagina.locator("#tab-team").textContent())?.trim() ?? "";
     const htmlDark = await pagina.evaluate(() => document.documentElement.classList.contains("dark"));
     const fundoTablist = await pagina.evaluate(() => Math.ceil(document.querySelector('[role="tablist"]').getBoundingClientRect().bottom));
+    const outro = opcoes.comparar ? await readFile(resolve(opcoes.comparar)) : null;
     await mkdir(v.out, { recursive: true });
     const ficheiro = join(v.out, `${v.variante ?? "base"}-${v.zona}-${v.tema}.png`);
     let png;
@@ -202,8 +203,7 @@ export async function capturar(opcoes = {}) {
       await alvo.scrollIntoViewIfNeeded();
       png = await alvo.screenshot();
     }
-    await writeFile(ficheiro, png);
-    const outro = opcoes.comparar ? await readFile(resolve(opcoes.comparar)) : null;
+    if (!opcoes.comparar || resolve(opcoes.comparar) !== resolve(ficheiro)) await writeFile(ficheiro, png);
     const medidas = await pixeis(browser, { png, outro, faixaAltura: fundoTablist });
     const { largura, altura } = dimensoes(png);
     return { ficheiro, largura, altura, consola, pedidosExternos, desvioPadrao: medidas.desvioPadrao, ...(outro ? { diferenca: medidas.diferenca } : {}), separadores, textoSeparadorTeam, htmlDark };
