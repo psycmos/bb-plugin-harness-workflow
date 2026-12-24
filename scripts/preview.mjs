@@ -1,0 +1,178 @@
+import { spawn } from "node:child_process";
+import { createServer } from "node:http";
+import { copyFile, mkdir, readFile, readdir, realpath, stat } from "node:fs/promises";
+import { existsSync } from "node:fs";
+import { dirname, extname, join, relative, resolve, sep } from "node:path";
+import { fileURLToPath, pathToFileURL } from "node:url";
+
+const raizPadrao = resolve(dirname(fileURLToPath(import.meta.url)), "..");
+const MSG_CSS = "preview: falta dist/app.css; corre 'preview --css' (node scripts/preview.mjs --css) para o gerar no worktree.";
+
+async function lerConfig(raiz) {
+  return JSON.parse(await readFile(join(raiz, "preview/preview.config.json"), "utf8"));
+}
+
+async function listar(dir) {
+  const saida = [];
+  for (const e of await readdir(dir, { withFileTypes: true })) {
+    const p = join(dir, e.name);
+    if (e.isDirectory()) saida.push(...(await listar(p)));
+    else saida.push(p);
+  }
+  return saida;
+}
+
+/** Mapa «módulo de produto → ficheiro da variante». Falha se a variante ou um dos ficheiros não corresponder. */
+async function lerVariante(raiz, variantesDir, nome) {
+  const dir = join(variantesDir, nome);
+  if (!existsSync(dir)) throw new Error(`preview: variante '${nome}' inexistente (${dir}).`);
+  const mapa = new Map();
+  for (const ficheiro of await listar(dir)) {
+    const rel = relative(dir, ficheiro);
+    const produto = join(raiz, rel);
+    if (!existsSync(produto)) {
+      throw new Error(`preview: o ficheiro '${rel}' da variante '${nome}' não corresponde a nenhum módulo de produto.`);
+    }
+    mapa.set(produto, ficheiro);
+  }
+  return mapa;
+}
+
+function pluginVariantes(mapa) {
+  return {
+    name: "preview-variantes",
+    enforce: "pre",
+    async resolveId(origem, importador, opcoes) {
+      if (!importador || mapa.size === 0) return null;
+      const resolvido = await this.resolve(origem, importador, { ...opcoes, skipSelf: true });
+      if (!resolvido) return null;
+      const alvo = mapa.get(resolvido.id.split("?")[0]);
+      // A variante pode reexportar o original por @orig/...: o próprio ficheiro da variante não se substitui.
+      if (alvo && importador.split("?")[0] !== alvo) return alvo;
+      return null;
+    },
+  };
+}
+
+export async function construir({ outDir, variante, cssPath, variantesDir, raiz = raizPadrao } = {}) {
+  if (!outDir) throw new Error("preview: falta outDir.");
+  const css = cssPath ?? join(raiz, "dist/app.css");
+  if (!existsSync(css)) throw new Error(MSG_CSS);
+  const mapa = variante ? await lerVariante(raiz, variantesDir ?? join(raiz, "preview/variantes"), variante) : new Map();
+  let vite;
+  try {
+    vite = await import("vite");
+  } catch {
+    throw new Error("preview: o pacote 'vite' não está instalado (vem com o vitest); corre 'npm install'.");
+  }
+  const saida = resolve(outDir);
+  await vite.build({
+    root: join(raiz, "preview"),
+    configFile: false,
+    logLevel: "silent",
+    base: "./",
+    plugins: [pluginVariantes(mapa)],
+    resolve: {
+      alias: [
+        { find: /^@get-bb\/plugin-sdk\/app$/, replacement: join(raiz, "preview/sdk-shim.tsx") },
+        { find: /^@orig(?=\/|$)/, replacement: raiz },
+        { find: /^@(?=\/)/, replacement: raiz },
+      ],
+    },
+    build: { outDir: saida, emptyOutDir: true, minify: false, sourcemap: false, rollupOptions: { input: join(raiz, "preview/index.html") } },
+  });
+  await copyFile(css, join(saida, "app.css"));
+  return { ficheiros: (await listar(saida)).map((f) => relative(saida, f)) };
+}
+
+function correr(cmd, args, opcoes) {
+  return new Promise((ok, falha) => {
+    const filho = spawn(cmd, args, { ...opcoes, stdio: ["ignore", "pipe", "pipe"] });
+    let out = "";
+    let err = "";
+    filho.stdout.on("data", (d) => (out += d));
+    filho.stderr.on("data", (d) => (err += d));
+    filho.on("error", falha);
+    filho.on("close", (code) => (code === 0 ? ok(out) : falha(new Error(`preview: '${cmd} ${args.join(" ")}' saiu com ${code}: ${err.trim()}`))));
+  });
+}
+
+/** Gera dist/app.css com `bb plugin build .` só se a pasta não for a do plugin instalado (fail-closed). Nunca chama reload/install. */
+export async function gerarCss({ raiz = raizPadrao, env = process.env } = {}) {
+  const pkg = JSON.parse(await readFile(join(raiz, "package.json"), "utf8"));
+  const id = String(pkg.name).replace(/^bb-plugin-/, "");
+  let origem;
+  try {
+    const lista = JSON.parse(await correr("bb", ["plugin", "list", "--json"], { cwd: raiz, env }));
+    const entrada = (lista.plugins ?? []).find((p) => p.id === id || p.id === pkg.name);
+    const fonte = entrada?.source;
+    if (typeof fonte !== "string" || !fonte.startsWith("path:")) throw new Error("origem sem caminho");
+    origem = await realpath(fonte.slice("path:".length)).catch(() => resolve(fonte.slice("path:".length)));
+  } catch (e) {
+    throw new Error(`preview --css: recusado, não consegui ler a origem do plugin instalado (${e.message}).`);
+  }
+  if (origem === (await realpath(raiz))) {
+    throw new Error("preview --css: recusado, esta pasta é a do plugin instalado; corre num worktree separado.");
+  }
+  await correr("bb", ["plugin", "build", "."], { cwd: raiz, env });
+}
+
+const TIPOS = { ".html": "text/html; charset=utf-8", ".js": "text/javascript; charset=utf-8", ".css": "text/css; charset=utf-8", ".json": "application/json", ".svg": "image/svg+xml" };
+
+export async function servir({ dir, porta }) {
+  const base = resolve(dir);
+  const servidor = createServer(async (req, res) => {
+    try {
+      const caminho = decodeURIComponent(new URL(req.url, "http://x").pathname);
+      let alvo = resolve(base, "." + (caminho.endsWith("/") ? caminho + "index.html" : caminho));
+      if (alvo !== base && !alvo.startsWith(base + sep)) throw Object.assign(new Error("fora"), { code: "ENOENT" });
+      if ((await stat(alvo)).isDirectory()) alvo = join(alvo, "index.html");
+      res.writeHead(200, { "content-type": TIPOS[extname(alvo)] ?? "application/octet-stream" });
+      res.end(await readFile(alvo));
+    } catch {
+      res.writeHead(404).end("não encontrado");
+    }
+  });
+  await new Promise((ok, falha) => {
+    servidor.once("error", falha);
+    servidor.listen(porta, "127.0.0.1", ok);
+  });
+  return { servidor, url: `http://127.0.0.1:${servidor.address().port}/` };
+}
+
+function lerArgs(argv) {
+  const o = { serve: false, css: false };
+  for (let i = 0; i < argv.length; i++) {
+    const a = argv[i];
+    if (a === "--serve") o.serve = true;
+    else if (a === "--css") o.css = true;
+    else if (a === "--variante") o.variante = argv[++i];
+    else if (a === "--out") o.out = argv[++i];
+    else throw new Error(`preview: argumento desconhecido '${a}'.`);
+  }
+  return o;
+}
+
+async function principal() {
+  const args = lerArgs(process.argv.slice(2));
+  if (args.css) {
+    await gerarCss({});
+    if (!args.serve && !args.out && !args.variante) return;
+  }
+  const config = await lerConfig(raizPadrao);
+  const outDir = resolve(raizPadrao, args.out ?? "preview/dist");
+  await construir({ outDir, variante: args.variante });
+  if (args.serve) {
+    const { url } = await servir({ dir: outDir, porta: config.porta });
+    console.log(`Pré-visualização em ${url}`);
+  } else {
+    console.log(`Pré-visualização construída em ${outDir}`);
+  }
+}
+
+if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) {
+  principal().catch((e) => {
+    console.error(e.message);
+    process.exit(1);
+  });
+}
