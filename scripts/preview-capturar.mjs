@@ -5,6 +5,7 @@ import { tmpdir } from "node:os";
 import { dirname, isAbsolute, join, relative, resolve } from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import { construir, servir } from "./preview.mjs";
+import { dadosDirPadrao } from "./preview-dados.mjs";
 
 const raizPadrao = resolve(dirname(fileURLToPath(import.meta.url)), "..");
 const SEPARADORES = ["overview", "cockpit", "projects", "team", "decider", "guard", "parameters"];
@@ -160,7 +161,7 @@ export async function capturar(opcoes = {}) {
       outDir: dir,
       variante: v.variante,
       cssPath: opcoes.cssPath,
-      dadosDir: opcoes.dadosDir ?? join(raiz, config.dados.dir),
+      dadosDir: opcoes.dadosDir ?? dadosDirPadrao(raiz, config),
       raiz,
     });
   }

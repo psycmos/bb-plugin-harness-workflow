@@ -1,6 +1,7 @@
 import { mkdir, readFile, writeFile } from "node:fs/promises";
 import { dirname, join, resolve } from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
+import { dadosDirPadrao } from "./preview-dados.mjs";
 
 const raiz = resolve(dirname(fileURLToPath(import.meta.url)), "..");
 const configPadrao = join(raiz, "preview/preview.config.json");
@@ -113,10 +114,10 @@ async function gravarCenario({ mod, armazem, config, nome }) {
   return { cenario: nome, gravadoEm, metodos };
 }
 
-/** Grava preview/dados/<cenario>.json (ou outDir) a partir do serviço real em memória. */
+/** Grava <cenario>.json em dadosDirPadrao (fora da árvore) ou em outDir a partir do serviço real em memória. */
 export async function gravar({ outDir, configPath = configPadrao } = {}) {
   const config = JSON.parse(await readFile(configPath, "utf8"));
-  const destino = resolve(raiz, outDir ?? config.dados.dir);
+  const destino = outDir ? resolve(raiz, outDir) : dadosDirPadrao(raiz, config);
   await mkdir(destino, { recursive: true });
   const { servidor, mod, armazem } = await carregarServidor();
   const ficheiros = [];

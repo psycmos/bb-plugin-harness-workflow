@@ -4,6 +4,7 @@ import { copyFile, mkdir, readFile, readdir, realpath, stat, writeFile } from "n
 import { existsSync } from "node:fs";
 import { dirname, extname, join, relative, resolve, sep } from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
+import { dadosDirPadrao } from "./preview-dados.mjs";
 
 const raizPadrao = resolve(dirname(fileURLToPath(import.meta.url)), "..");
 const MARCA = ".preview-build";
@@ -218,7 +219,7 @@ async function principal() {
   }
   const config = await lerConfig(raizPadrao);
   const outDir = resolve(raizPadrao, args.out ?? "preview/dist");
-  await construir({ outDir, variante: args.variante, dadosDir: join(raizPadrao, config.dados.dir) });
+  await construir({ outDir, variante: args.variante, dadosDir: dadosDirPadrao(raizPadrao, config) });
   if (args.serve) {
     const { url } = await servir({ dir: outDir, porta: config.porta });
     console.log(`Pré-visualização em ${url}`);

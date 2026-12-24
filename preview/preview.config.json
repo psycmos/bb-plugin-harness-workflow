@@ -42,7 +42,8 @@
     }
   },
   "dados": {
-    "dir": "preview/dados"
+    "dir": "dados",
+    "prefixoTmp": "bb-plugin-harness-workflow-preview"
   },
   "buildCssComando": "npm run build",
   "gravacao": {
