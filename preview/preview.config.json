@@ -1,0 +1,238 @@
+{
+  "versao": 1,
+  "porta": 4783,
+  "viewports": [
+    {
+      "nome": "desktop",
+      "largura": 1440,
+      "altura": 900
+    },
+    {
+      "nome": "movel",
+      "largura": 390,
+      "altura": 844
+    }
+  ],
+  "playwrightDir": "/projects/crew-frontend-fix/node_modules/playwright",
+  "chromiumPath": "/usr/bin/chromium",
+  "variaveisAmbiente": {
+    "playwrightDir": "PREVIEW_PLAYWRIGHT_DIR",
+    "chromiumPath": "PREVIEW_CHROMIUM"
+  },
+  "capturas": {
+    "dir": "preview/capturas"
+  },
+  "dados": {
+    "dir": "preview/dados"
+  },
+  "buildCssComando": "npm run build",
+  "gravacao": {
+    "agoraMs": 1760000200000,
+    "gravadoEm": "2026-01-01T00:00:00.000Z",
+    "hostId": "host-preview",
+    "idioma": "en",
+    "amostraCapacidade": {
+      "cpu": {
+        "load1": 1.2,
+        "cores": 8,
+        "ratio": 0.15
+      },
+      "ram": {
+        "available": 10737418240,
+        "total": 17179869184
+      },
+      "volumes": [
+        {
+          "id": "vol_preview",
+          "free": 128849018880,
+          "total": 274877906944
+        }
+      ],
+      "pids": {
+        "current": null,
+        "max": null
+      },
+      "bb": {
+        "globalLimit": 22,
+        "hostLimit": 12,
+        "globalUsed": 2,
+        "hostUsed": 1
+      },
+      "readyCount": 2,
+      "quality": {
+        "host": "ok",
+        "cpu": "ok",
+        "ram": "ok",
+        "volumes": "ok",
+        "pids": "unsupported",
+        "bb": "ok",
+        "pools": "ok",
+        "cgroup": "unsupported",
+        "overall": "degraded"
+      },
+      "blocked": false,
+      "blockingReasons": []
+    }
+  },
+  "metodosLeitura": [
+    {
+      "metodo": "get_overview",
+      "semInput": true
+    },
+    {
+      "metodo": "get_overview_runtime",
+      "input": null
+    },
+    {
+      "metodo": "get_overview_runtime",
+      "input": {
+        "refresh": true
+      }
+    },
+    {
+      "metodo": "watchdog_get",
+      "semInput": true
+    },
+    {
+      "metodo": "team_get",
+      "semInput": true
+    },
+    {
+      "metodo": "team_list_discovery_projects",
+      "input": null
+    },
+    {
+      "metodo": "team_list_discovery_projects",
+      "input": {
+        "refresh": true
+      }
+    },
+    {
+      "metodo": "decisor_list",
+      "semInput": true
+    },
+    {
+      "metodo": "guard_get",
+      "semInput": true
+    },
+    {
+      "metodo": "attention_list",
+      "input": null
+    },
+    {
+      "metodo": "capacity_status",
+      "input": null
+    },
+    {
+      "metodo": "nodes_status",
+      "input": null
+    },
+    {
+      "metodo": "release_train_status",
+      "input": null
+    },
+    {
+      "metodo": "release_train_config_get",
+      "input": null
+    },
+    {
+      "metodo": "routing_config_get",
+      "input": null
+    },
+    {
+      "metodo": "profiles_get",
+      "input": null
+    },
+    {
+      "metodo": "skills_preview",
+      "input": {
+        "version": 1,
+        "bbProjectId": "portable-package",
+        "environmentId": "portable-package",
+        "units": [
+          {
+            "unitKey": "preview:worker",
+            "role": "worker",
+            "kind": "code",
+            "tier": "T2",
+            "domain": "general",
+            "providerId": "generic",
+            "isBug": false,
+            "extraSkills": []
+          },
+          {
+            "unitKey": "preview:reviewer",
+            "role": "reviewer",
+            "kind": "code",
+            "tier": "T2",
+            "domain": "general",
+            "providerId": "generic",
+            "isBug": false,
+            "extraSkills": []
+          },
+          {
+            "unitKey": "preview:integrator",
+            "role": "integrator",
+            "kind": "code",
+            "tier": "T2",
+            "domain": "general",
+            "providerId": "generic",
+            "isBug": false,
+            "extraSkills": []
+          },
+          {
+            "unitKey": "preview:planner",
+            "role": "planner",
+            "kind": "code",
+            "tier": "T2",
+            "domain": "general",
+            "providerId": "generic",
+            "isBug": false,
+            "extraSkills": []
+          }
+        ]
+      }
+    }
+  ],
+  "metodosEscrita": [
+    "attention_add",
+    "attention_resolve",
+    "attention_clear_resolved",
+    "watchdog_update_config",
+    "guard_update_config",
+    "guard_dry_run",
+    "guard_clear_audit",
+    "decisor_triage",
+    "decisor_clear",
+    "team_apply_template",
+    "team_set_override",
+    "team_set_execution_policy",
+    "team_upsert_discovery_project",
+    "team_delete_discovery_project",
+    "team_reset_discovery_projects",
+    "set_locale",
+    "capacity_update",
+    "capacity_control",
+    "release_train_action",
+    "release_train_config_upsert",
+    "release_train_config_reset",
+    "routing_config_upsert",
+    "profiles_update"
+  ],
+  "cenarios": {
+    "normal": {
+      "capacidade": {
+        "poolKey": "pool-codex",
+        "usedPercent": 30,
+        "state": "green"
+      }
+    },
+    "reserva-80": {
+      "capacidade": {
+        "poolKey": "pool-codex",
+        "usedPercent": 80,
+        "state": "yellow"
+      }
+    }
+  }
+}

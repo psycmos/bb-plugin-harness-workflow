@@ -1,0 +1,48 @@
+/*
+ * Tokens do tema para a pré-visualização. É o ÚNICO ficheiro com valores de cor:
+ * substituir por valores reais do BB sem tocar em mais nada.
+ * MEDIDOS (pixels de assets/screenshots/shadow-decider.png, tema claro):
+ *   --background #f7f8fb, --card #ffffff, --border #d8deea, --primary #1b2537,
+ *   --muted #edf0f7, --secondary #e3e7f5.
+ * ESTIMADOS (sem medição directa): todo o bloco .dark (a captura real do dono,
+ *   tema escuro, não foi fornecida a esta unidade; calibrar pelo Director),
+ *   --foreground, --muted-foreground, --destructive, --state-hover, --state-active,
+ *   --input, --ring, --radius e os pares *-foreground do tema claro.
+ */
+:root.dark {
+  --background: #14161b;
+  --foreground: #e6e8ee;
+  --card: #1a1d24;
+  --border: #2a2e38;
+  --input: #2a2e38;
+  --ring: #6b7a99;
+  --muted: #21252d;
+  --muted-foreground: #9aa1ae;
+  --primary: #e6e8ee;
+  --primary-foreground: #14161b;
+  --secondary: #242936;
+  --destructive: #e5484d;
+  --state-hover: #21252d;
+  --state-active: #2a2f3a;
+  --radius: 0.5rem;
+  color-scheme: dark;
+}
+
+:root {
+  --background: #f7f8fb;
+  --foreground: #1b2537;
+  --card: #ffffff;
+  --border: #d8deea;
+  --input: #d8deea;
+  --ring: #5b6b8c;
+  --muted: #edf0f7;
+  --muted-foreground: #767c88;
+  --primary: #1b2537;
+  --primary-foreground: #ffffff;
+  --secondary: #e3e7f5;
+  --destructive: #c8344b;
+  --state-hover: #edf0f7;
+  --state-active: #e3e7f5;
+  --radius: 0.5rem;
+  color-scheme: light;
+}
