@@ -86,4 +86,14 @@ describe("preview: opção B (cartões por cargo em grelha, quota em anel)", () 
       await new Promise((ok) => servidor.close(ok));
     }
   }, TEMPO);
+
+  it("usa os componentes reais do plugin (Panel, Badge) e não etiquetas feitas à mão", async () => {
+    for (const f of ["TeamTemplatesTab.tsx", "CascadeEditor.tsx"]) {
+      const src = await readFile(join(raiz, "preview/variantes/b/src/ui", f), "utf8");
+      expect(src, f).toMatch(/import \{[^}]*\b(Panel|Badge)\b[^}]*\} from "..\/..\/..\/..\/..\/src\/ui\/shared"/);
+      expect(src, f).toMatch(/<Panel\b/);
+      expect(src, f).toMatch(/<Badge\b/);
+      expect(src, f).not.toMatch(/<span[^>]*rounded-md bg-(muted|amber-100)/);
+    }
+  });
 });
