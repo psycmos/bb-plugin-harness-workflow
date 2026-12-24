@@ -253,5 +253,12 @@
         "state": "yellow"
       }
     }
+  },
+  "folhaBaseHost": {
+    "css": "preview/host-base.css",
+    "fontesDir": "preview/fonts",
+    "origem": "bb-app@0.52.0:app/dist/assets/index-oK4R9H4p.css",
+    "versaoHost": "0.52.0",
+    "fontFamilyEsperada": "Inter Variable"
   }
 }
