@@ -1,6 +1,7 @@
 // Variante A (pré-visualização temporária, fora do pacote): lista de cargos à esquerda, ficha à direita.
 import { useState } from "react";
 import dados from "../../../../desenho/quota-cargos.json";
+import { Badge, Panel } from "../../../../../src/ui/shared";
 import { CascataVarianteA } from "./CascadeEditor";
 
 export * from "../../../../../src/ui/TeamTemplatesTab";
@@ -27,7 +28,8 @@ export function TeamTemplatesTab() {
   const cargo = dados.cargos.find((c) => c.id === sel) ?? dados.cargos[0];
   return (
     <div data-testid="variante-a" className="grid gap-4 p-2 text-sm">
-      <section data-zona="ficha" aria-label="Cargos" className="grid gap-3 rounded-md border border-border bg-card p-3 @3xl:grid-cols-[14rem_1fr]">
+      <Panel title="Cargos" className="" bodyClassName="grid gap-3 @3xl:grid-cols-[14rem_1fr]">
+      <div data-zona="ficha" aria-label="Cargos" className="contents">
         <ul role="list" className="grid content-start gap-1">
           {dados.cargos.map((c) => (
             <li key={c.id}>
@@ -46,13 +48,13 @@ export function TeamTemplatesTab() {
           <h3 className="text-base font-semibold">{cargo.nome}</h3>
           <dl className="grid grid-cols-[8rem_1fr] gap-x-2 gap-y-1">
             <dt className="text-muted-foreground">Tipo</dt>
-            <dd>{cargo.tipo === "codigo" ? "Código" : "Agente"}</dd>
+            <dd><Badge>{cargo.tipo === "codigo" ? "Código" : "Agente"}</Badge></dd>
             <dt className="text-muted-foreground">Quem é agora</dt>
             <dd>{cargo.atual}</dd>
             <dt className="text-muted-foreground">Modelo</dt>
             <dd>{cargo.modelo}</dd>
             <dt className="text-muted-foreground">Ordem</dt>
-            <dd>versão {cargo.ordemVersao}</dd>
+            <dd>{cargo.ordemVersao === null ? <Badge>Sem ordem</Badge> : <Badge tone="info">versão {cargo.ordemVersao}</Badge>}</dd>
             <dt className="text-muted-foreground">Skills</dt>
             <dd>{cargo.skills.length ? cargo.skills.join(", ") : "nenhuma"}</dd>
           </dl>
@@ -67,7 +69,8 @@ export function TeamTemplatesTab() {
             )}
           </div>
         </article>
-      </section>
+      </div>
+      </Panel>
       <CascataVarianteA />
     </div>
   );

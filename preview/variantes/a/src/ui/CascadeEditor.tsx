@@ -1,4 +1,5 @@
 // Variante A (pré-visualização temporária, fora do pacote): quota em barras por modelo.
+import { Badge, Panel } from "../../../../../src/ui/shared";
 import dados from "../../../../desenho/quota-cargos.json";
 
 export * from "../../../../../src/ui/CascadeEditor";
@@ -22,8 +23,8 @@ export function CascataVarianteA() {
   const porId = new Map<string, Fornecedor>(dados.fornecedores.map((f) => [f.id, f]));
   const e = dados.ensaioRevisor;
   return (
-    <section data-zona="cascata" aria-label="Cascata e quota" className="grid gap-4 rounded-md border border-border bg-card p-3 text-sm">
-      <h3 className="text-base font-semibold">Cascata e quota</h3>
+    <Panel title="Cascata e quota" bodyClassName="text-sm">
+    <div data-zona="cascata" aria-label="Cascata e quota" className="grid gap-4">
       <div className="grid gap-4 @3xl:grid-cols-2">
         <div className="grid gap-2">
           <h4 className="font-medium">Reserva por fornecedor</h4>
@@ -46,7 +47,7 @@ export function CascataVarianteA() {
             <div key={l.id} className="grid gap-1 rounded-md border border-border p-2" data-lista={l.id}>
               <div className="flex flex-wrap justify-between gap-2">
                 <h4 className="font-medium">{l.nome}</h4>
-                <span className="text-xs text-muted-foreground">degrau em uso: {l.degrau}</span>
+                <Badge>degrau em uso: {l.degrau}</Badge>
               </div>
               {l.laboratorios < 3 ? (
                 <p role="alert" className="rounded bg-amber-500/15 px-2 py-1 text-xs text-amber-600 dark:text-amber-400">
@@ -75,6 +76,7 @@ export function CascataVarianteA() {
           Autor «{e.autor}» ({e.tier}) é revisto por «{e.revisor}» no degrau {e.degrau}.
         </p>
       </div>
-    </section>
+    </div>
+    </Panel>
   );
 }

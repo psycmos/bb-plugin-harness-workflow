@@ -84,4 +84,44 @@ describe("preview: variante A (lista à esquerda, ficha à direita, quota em bar
       await new Promise<void>((ok) => servidor.close(() => ok()));
     }
   }, TEMPO);
+
+  it("usa Panel e Badge reais do plugin (shared) nas duas zonas", async () => {
+    for (const f of ["TeamTemplatesTab", "CascadeEditor"]) {
+      const src = await readFile(join(raiz, `preview/variantes/a/src/ui/${f}.tsx`), "utf8");
+      expect(src).toMatch(/import\s*\{[^}]*\bPanel\b[^}]*\}\s*from\s*"[./]+\/src\/ui\/shared"/);
+      expect(src).toMatch(/\bBadge\b/);
+      expect(src).toMatch(/<Panel\b/);
+    }
+  });
+
+  it("a ficha do Triador mostra «Sem ordem» quando a versão é nula", async () => {
+    type Pagina = {
+      goto: (u: string) => Promise<unknown>;
+      getByRole: (r: string, o: object) => { click: () => Promise<void> };
+      locator: (s: string) => { first: () => { waitFor: (o: object) => Promise<void>; innerText: () => Promise<string> } };
+    };
+    type Browser = { newPage: (o: object) => Promise<Pagina>; close: () => Promise<void> };
+    const config = JSON.parse(await readFile(join(raiz, "preview/preview.config.json"), "utf8")) as { playwrightDir: string; chromiumPath: string };
+    const { chromium } = createRequire(import.meta.url)(config.playwrightDir) as { chromium: { launch: (o: object) => Promise<Browser> } };
+    const preview = (await import("../scripts/preview.mjs")) as unknown as {
+      construir: (o: Record<string, unknown>) => Promise<unknown>;
+      servir: (o: { dir: string; porta: number }) => Promise<{ servidor: { close: (cb?: () => void) => void }; url: string }>;
+    };
+    const site = join(tmp, "site-a-ordem");
+    await preview.construir({ outDir: site, variante: "a", cssPath: css, dadosDir: dados });
+    const { servidor, url } = await preview.servir({ dir: site, porta: 0 });
+    const browser = await chromium.launch({ executablePath: config.chromiumPath, headless: true });
+    try {
+      const pagina = await browser.newPage({ viewport: { width: 1440, height: 900 } });
+      await pagina.goto(`${url}?separador=team&locale=pt`);
+      await pagina.locator('[data-testid="ficha-cargo"]').first().waitFor({ state: "visible", timeout: 30_000 });
+      await pagina.getByRole("button", { name: "Triador" }).click();
+      const texto = await pagina.locator('[data-testid="ficha-cargo"]').first().innerText();
+      expect(texto).toContain("Sem ordem");
+      expect(texto).not.toContain("versão null");
+    } finally {
+      await browser.close();
+      await new Promise<void>((ok) => servidor.close(() => ok()));
+    }
+  }, TEMPO);
 });
