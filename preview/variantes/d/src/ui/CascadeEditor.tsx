@@ -53,6 +53,25 @@ export function CascataColunasD() {
             </section>
           ))}
         </div>
+        <section aria-label="Reserva por fornecedor" className="mt-3 flex flex-col gap-1.5" data-testid="fornecedores">
+          <h4 className="text-sm font-semibold">Reserva por fornecedor</h4>
+          <ul className="grid gap-1.5 @3xl:grid-cols-2">
+            {dados.fornecedores.map((f) => {
+              const nModelos = dados.listas.reduce((n, l) => n + l.modelos.filter((m) => m.fornecedor === f.id).length, 0);
+              return (
+                <li key={f.id} className="rounded-md border border-border p-2 text-xs">
+                  <div className="font-medium">{f.nome}</div>
+                  <div className="text-muted-foreground">
+                    Uso {f.usadoPct}%, reserva em {f.reservaPct}%, reposição {fmt(f.reposicaoEm)}
+                    {f.semLeitura ? " · sem leitura de quota" : ""}
+                    {!f.semLeitura && f.usadoPct >= f.reservaPct ? " · reserva atingida" : ""}
+                    {nModelos === 0 ? " · sem modelos em nenhuma lista" : ""}
+                  </div>
+                </li>
+              );
+            })}
+          </ul>
+        </section>
         <p className="mt-3 text-xs text-muted-foreground" data-testid="ensaio-revisor">
           Ensaio «quem revê?»: autor {dados.ensaioRevisor.autor} ({dados.ensaioRevisor.tier}) é revisto por{" "}
           {dados.ensaioRevisor.revisor} no degrau {dados.ensaioRevisor.degrau}.

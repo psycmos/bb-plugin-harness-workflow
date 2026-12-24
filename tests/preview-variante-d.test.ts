@@ -75,4 +75,27 @@ describe("preview: variante D (ficha em gaveta, cascata em colunas)", () => {
       servidor.close();
     }
   }, TEMPO);
+
+  it("o fornecedor sem modelos (Delta) aparece na cascata com o aviso de sem leitura", async () => {
+    const config = JSON.parse(await readFile(join(process.cwd(), "preview/preview.config.json"), "utf8"));
+    const preview = (await import("../scripts/preview.mjs")) as unknown as {
+      construir: (o: Opcoes) => Promise<unknown>;
+      servir: (o: { dir: string; porta: number }) => Promise<{ servidor: { close: (cb?: () => void) => void }; url: string }>;
+    };
+    const site = join(tmp, "site-delta");
+    await preview.construir({ outDir: site, variante: "d", cssPath: css, dadosDir: dados });
+    const { servidor, url } = await preview.servir({ dir: site, porta: 0 });
+    const req = createRequire(join(config.playwrightDir, "package.json"));
+    const browser = await req(config.playwrightDir).chromium.launch({ executablePath: config.chromiumPath, headless: true });
+    try {
+      const pagina = await browser.newPage({ viewport: { width: 1440, height: 900 } });
+      await pagina.goto(`${url}?cenario=normal&separador=team&locale=pt`, { waitUntil: "load" });
+      const texto = await pagina.locator('[data-zona="cascata"]').first().innerText();
+      expect(texto).toContain("Fornecedor Delta");
+      expect(texto).toContain("sem leitura de quota");
+    } finally {
+      await browser.close();
+      servidor.close();
+    }
+  }, TEMPO);
 });
