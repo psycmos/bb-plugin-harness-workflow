@@ -3,6 +3,7 @@ import { mkdir, mkdtemp, readFile, rm, symlink, writeFile } from "node:fs/promis
 import { tmpdir } from "node:os";
 import { basename, join } from "node:path";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
+import { defaultExecFile } from "../src/release-train/executors";
 import { HARNESS_CLI_COMANDOS, correrHarnessCli, type HarnessCliComando } from "../src/server/harness-cli";
 
 const FORMA_OK = {
@@ -91,18 +92,50 @@ describe("correrHarnessCli (executor)", () => {
     expect(existsSync(m.marca)).toBe(false);
   });
 
-  it("HC-03 o ambiente do filho só tem PATH", async () => {
+  it("HC-03 o executor entrega só PATH antes da injecção e o filho real só vê a lista fechada", async () => {
+    // Lista fechada: excesso = qualquer nome observado fora de `permitidos` (PWD só se a plataforma o puser).
+    const excesso = (observados: readonly string[], permitidos: readonly string[]) =>
+      observados.filter((k) => !permitidos.includes(k) && k !== "PWD");
+    const FRONTEIRA = ["PATH"];
+    const GUARDA_W0J = ["NODE_OPTIONS", "H5_BB_MAIN_ROOT", "H5_SEM_TRANSPORTE_REAL", "H5_GUARDA_REGISTO"];
+    const comGuarda = typeof process.env.H5_GUARDA_REGISTO === "string";
+    const filhoPermitidos = comGuarda ? [...FRONTEIRA, ...GUARDA_W0J] : FRONTEIRA;
+
+    // HC-03c: controlo negativo da lista fechada (cada excesso é detectado separadamente).
+    expect(excesso(["PATH", "H5_IMPOSTOR"], filhoPermitidos)).toEqual(["H5_IMPOSTOR"]);
+    expect(excesso(["PATH", "_EXTRA"], filhoPermitidos)).toEqual(["_EXTRA"]);
+    expect(excesso(["PATH", ...GUARDA_W0J, "H5_IMPOSTOR"], [...FRONTEIRA, ...GUARDA_W0J])).toEqual(["H5_IMPOSTOR"]);
+    expect(excesso(["PATH", ...GUARDA_W0J, "_EXTRA"], [...FRONTEIRA, ...GUARDA_W0J])).toEqual(["_EXTRA"]);
+    expect(excesso(["PATH", "NODE_OPTIONS"], FRONTEIRA)).toEqual(["NODE_OPTIONS"]);
+
+    const pathPai = process.env.PATH;
+    const sentinelaAntes = process.env.SEGREDO_PROVA;
     process.env.SEGREDO_PROVA = "valor-secreto";
     try {
+      // HC-03a: fronteira antes da injecção — fotografia de nomes e booleano, nunca valores.
+      const fotos: Array<{ chaves: string[]; pathIgual: boolean }> = [];
+      const espiao: typeof defaultExecFile = (program, args, options) => {
+        const env = options?.env ?? {};
+        fotos.push({ chaves: Object.keys(env), pathIgual: env.PATH === pathPai });
+        return defaultExecFile(program, args, options);
+      };
       const m = await montar({ stdout: json(FORMA_OK) });
-      expect((await correr(m)).ok).toBe(true);
+      expect((await correr(m, { execFile: espiao })).ok).toBe(true);
+      expect(fotos).toHaveLength(1);
+      expect(fotos[0]!.chaves).toEqual(["PATH"]);
+      expect(fotos[0]!.pathIgual).toBe(true);
+
+      // HC-03b: filho real — sem a sentinela e só com a lista fechada.
       const chaves = JSON.parse(await readFile(m.env, "utf8")) as string[];
       expect(chaves).toContain("PATH");
       expect(chaves).not.toContain("SEGREDO_PROVA");
-      expect(chaves.filter((k) => k !== "PATH" && !k.startsWith("_") && k !== "PWD" && k !== "SHLVL" && k !== "OLDPWD")).toEqual([]);
+      expect(excesso(chaves, filhoPermitidos)).toEqual([]);
+      for (const k of filhoPermitidos) expect(chaves).toContain(k);
     } finally {
-      delete process.env.SEGREDO_PROVA;
+      if (sentinelaAntes === undefined) delete process.env.SEGREDO_PROVA;
+      else process.env.SEGREDO_PROVA = sentinelaAntes;
     }
+    expect(process.env.SEGREDO_PROVA).toBe(sentinelaAntes);
   });
 
   it("HC-04 sem current ou sem raiz dá sem-release", async () => {
