@@ -155,28 +155,34 @@ describe("preview-gravar: gravador de dados da pré-visualização", () => {
     await expect(gravarLeitura({ contrato, servico, leitura: { metodo: "mau", semInput: true } })).rejects.toThrow(/fora do contrato/);
   });
 
-  it("lista real de rpc.call sem entrada: o contrato aceita null e o config cobre cada método", async () => {
+  it("lista real de rpc.call sem entrada ou com null: o contrato e a gravação cobrem cada método", async () => {
     const c = await lerConfig();
     const contrato = rpcContract as unknown as Record<string, { input: { safeParse(v: unknown): { success: boolean } }; output: { safeParse(v: unknown): { success: boolean } } }>;
     const ficheiros = [join(raiz, "app.tsx")];
     for (const f of await readdir(join(raiz, "src/ui"))) if (f.endsWith(".tsx")) ficheiros.push(join(raiz, "src/ui", f));
+    const chamadasNulas = new Set<string>();
     const semEntrada = new Set<string>();
+    const nullExplicito = new Set<string>();
     let ocorrencias = 0;
     for (const f of ficheiros) {
       const texto = await readFile(f, "utf8");
-      for (const m of texto.matchAll(/rpc\.call\(\s*"([a-z_]+)"\s*\)/g)) {
-        semEntrada.add(m[1]);
+      for (const m of texto.matchAll(/rpc\.call\(\s*"([a-z_]+)"\s*(,\s*null\s*)?\)/g)) {
+        chamadasNulas.add(m[1]);
+        (m[2] ? nullExplicito : semEntrada).add(m[1]);
         ocorrencias += 1;
       }
     }
     expect(ocorrencias).toBeGreaterThanOrEqual(11);
+    expect(nullExplicito.has("get_overview")).toBe(true);
+    expect(nullExplicito.has("team_get")).toBe(true);
     const dados = JSON.parse(await readFile(join(dirA, "normal.json"), "utf8"));
-    for (const m of semEntrada) {
+    for (const m of chamadasNulas) {
       expect(contrato[m], m).toBeDefined();
       expect(contrato[m].input.safeParse(null).success, `${m} aceita null`).toBe(true);
       const leitura = c.metodosLeitura.find((l) => l.metodo === m);
       if (leitura) {
-        expect(leitura.semInput, `${m} semInput`).toBe(true);
+        if (semEntrada.has(m)) expect(leitura.semInput, `${m} semInput`).toBe(true);
+        else expect(leitura.semInput === true || leitura.input === null, `${m} grava null`).toBe(true);
         expect(contrato[m].output.safeParse(dados.metodos[m][chave(null)]).success, `${m} saída`).toBe(true);
       } else {
         expect(c.metodosEscrita, `${m} em metodosEscrita`).toContain(m);

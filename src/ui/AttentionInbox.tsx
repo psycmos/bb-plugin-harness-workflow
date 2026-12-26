@@ -361,6 +361,12 @@ export function AttentionInbox() {
     }
   };
 
+  const openGroups: Array<{ kind: AttentionKind; label: string }> = [
+    { kind: "decision", label: t("Your decision", "Decisão tua") },
+    { kind: "blocker", label: t("Blocked", "Em bloqueio") },
+    { kind: "finding", label: t("Information", "Informação") },
+  ];
+
   const action = (
     <div className="flex flex-wrap items-center gap-2">
       <div role="group" aria-label={m.attention.status} className="flex rounded-md border border-border p-0.5" data-testid="attention-filters">
@@ -418,6 +424,18 @@ export function AttentionInbox() {
         <div className="text-sm text-muted-foreground">{m.common.loading}</div>
       ) : items.length === 0 ? (
         <EmptyState>{filter === "open" ? m.attention.emptyOpen : m.attention.empty}</EmptyState>
+      ) : filter === "open" ? (
+        openGroups.map(({ kind, label }) => {
+          const group = items.filter((item) => item.kind === kind);
+          return group.length === 0 ? null : (
+            <section key={kind} aria-label={label} className="space-y-2">
+              <h3 className="text-xs font-medium text-muted-foreground">{label}</h3>
+              <ul className="space-y-2">
+                {group.map((item) => <AttentionCard key={item.id} item={item} />)}
+              </ul>
+            </section>
+          );
+        })
       ) : (
         <ul className="space-y-2">
           {items.map((item) => <AttentionCard key={item.id} item={item} />)}

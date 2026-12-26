@@ -3501,6 +3501,63 @@ export function createReleaseTrainEngine(options: ReleaseTrainEngineOptions) {
     });
   }
 
+  async function dismissInactiveAttention(
+    openKeys: ReadonlySet<string>,
+    dismiss: (keys: ReadonlySet<string>, note: string) => Promise<void>,
+  ): Promise<void> {
+    if (openKeys.size === 0) return;
+    const isOff = async ({ projectId, repo, targetBranch }: RepoRegistryEntry): Promise<boolean> => {
+      const owner = (await options.getConfig()).projects[projectId] ?? createDefaultRepoConfig();
+      if (targetBranch !== owner.targetBranch) return false;
+      // The owner's mode is a ceiling. Proving it is off does not require polling Git or the PR source.
+      if (owner.mode === "off") return true;
+      if (owner.configSource !== "worktree") return false;
+      const local = loadRepoReleaseTrainFile(repo, { configSource: owner.configSource, gitRunner });
+      return resolveEffectiveRepoConfig(owner, local).config.mode === "off";
+    };
+    const registry = readRegistry();
+    await Promise.all(Object.values(registry.entries).map(async (entry) => {
+      const { projectId, repo, targetBranch } = entry;
+      const queuePath = stateFilePath(repo, targetBranch);
+      const projectKeys = [...openKeys].filter((key) =>
+        key.startsWith(`release-train-guard-refusal:${projectId}:`)
+        || key.startsWith(`release-train-wait-timeout:${projectId}:`));
+      const matchingKeys = (state: RepoQueueState | null) => [
+        ...projectKeys,
+        ...(state?.emittedAttentionKeys ?? []).filter((key) =>
+          key.startsWith("release-train-reject:") && openKeys.has(key)),
+      ];
+      try {
+        if (matchingKeys(readJsonIfExists<RepoQueueState>(queuePath)).length === 0) return;
+        if (!(await isOff(entry))) return;
+
+        await withRepoLock(repo, targetBranch, async (lock) => {
+          const state = readJsonIfExists<RepoQueueState>(queuePath);
+          if (state?.version !== 1 || state.projectId !== projectId || state.repo !== repo
+            || state.targetBranch !== targetBranch
+            || !Array.isArray(state.pendingLots) || state.pendingLots.length !== 0
+            || (state.waitingOutdatedPrs !== undefined
+              && (!Array.isArray(state.waitingOutdatedPrs) || state.waitingOutdatedPrs.length !== 0))
+            || state.pendingDelivery || state.pendingMergeIntent || state.pendingProposal
+            || state.runtimeState === "verifying") return;
+          if (!(await isOff(entry))) return;
+          const keys = new Set(matchingKeys(state));
+          if (keys.size === 0) return;
+          lock.assertHeld();
+          await dismiss(keys, `Modo efectivo off, fila vazia (${projectId}, ${targetBranch}).`);
+          const emitted = state.emittedAttentionKeys ?? [];
+          const remaining = emitted.filter((key) => !keys.has(key));
+          if (remaining.length !== emitted.length) {
+            state.emittedAttentionKeys = remaining;
+            saveState(state, lock);
+          }
+        });
+      } catch {
+        // An unavailable configuration or queue is not proof of recovery.
+      }
+    }));
+  }
+
   async function getStatus(
     projectId?: string,
     filter?: { domain?: string },
@@ -3849,6 +3906,7 @@ export function createReleaseTrainEngine(options: ReleaseTrainEngineOptions) {
     excludeLot,
     promoteLot,
     getStatus,
+    dismissInactiveAttention,
     getMetrics,
     runPostReleaseSync,
   };

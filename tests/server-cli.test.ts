@@ -22,6 +22,7 @@ import {
   serializeRoutingService,
 } from "../src/delivery-routing";
 import { computeDispatchReceiptHash, DispatchManifestSchema, type PrepareDispatchReady } from "../src/dispatch";
+import { createDefaultRepoConfig } from "../src/release-train";
 import { DEFAULT_GUARD_CONFIG } from "../src/guard";
 import { DEFAULT_MODELS, DEFAULT_TEAM_TEMPLATES } from "../src/engine";
 import { createHarnessStore, HARNESS_CHANGED_CHANNEL, KV_VALUE_LIMIT, type KvLike } from "../src/server/storage";
@@ -396,6 +397,92 @@ it("filters local attention items without changing the full summary and sorts by
   } finally {
     vi.useRealTimers();
   }
+});
+
+it("dismisses only proven idle release-train alerts before counting Attention", async () => {
+  const storageDir = await mkdtemp(join(tmpdir(), "bb-train-attention-"));
+  const trainRoot = join(storageDir, "release-train");
+  const store = createHarnessStore(memoryKv());
+  const gitRunner = vi.fn(() => ({ status: 1, stdout: "", stderr: "" }));
+  const fixtures = [
+    { projectId: "off-empty", mode: "off", queued: false },
+    { projectId: "off-busy", mode: "off", queued: true },
+    { projectId: "auto-busy", mode: "auto", queued: true },
+    { projectId: "off-waiting", mode: "off", queued: false, waiting: true },
+  ] as const;
+  const service = rawCreateHarnessService({
+    store, storageDir, roleCatalogPath: sharedCatalogPath,
+    releaseTrainDeps: { gitRunner },
+  });
+  try {
+    const entries = Object.fromEntries(await Promise.all(fixtures.map(async (fixture) => {
+      const { projectId, queued } = fixture;
+      const repo = join(storageDir, projectId);
+      const targetBranch = "main";
+      const repoTargetHash = createHash("sha256").update(repo + "\0" + targetBranch).digest("hex").slice(0, 16);
+      const dir = join(trainRoot, repoTargetHash);
+      await mkdir(repo, { recursive: true });
+      await mkdir(dir, { recursive: true });
+      await writeFile(join(dir, "state.json"), JSON.stringify({
+        version: 1, projectId, repo, targetBranch,
+        runtimeState: queued ? "collecting" : "guard-blocked",
+        pendingLots: queued ? [{ id: "lot-1" }] : [],
+        waitingOutdatedPrs: "waiting" in fixture ? [{ prNumber: 53 }] : [],
+        emittedAttentionKeys: projectId === "off-empty" ? ["release-train-reject:tr-example:lot-1"] : [],
+      }));
+      return [projectId, { projectId, projectName: projectId, repo, targetBranch, repoTargetHash }];
+    })));
+    await writeFile(join(trainRoot, "index.json"), JSON.stringify({ version: 1, entries }));
+    for (const { projectId, mode } of fixtures) {
+      await service.release_train_config_upsert({ projectId, config: {
+        ...createDefaultRepoConfig(), mode, configSource: "target-ref",
+      } });
+      await service.attention_add({
+        kind: "blocker", title: projectId, dedupeKey: `release-train-guard-refusal:${projectId}:blocked`,
+      });
+    }
+    gitRunner.mockClear();
+    const add = (title: string, dedupeKey: string) => service.attention_add({ kind: "finding", title, dedupeKey });
+    // The rejection receipt belongs to a single queue, even though its legacy key has no project.
+    await add("Old rejection", "release-train-reject:tr-example:lot-1");
+    await add("Pending reconciliation", "release-train-reconcile-intent:off-empty:event");
+    await add("Unknown project", "release-train-guard-refusal:unknown:blocked");
+
+    const [overview, attention] = await Promise.all([
+      service.get_overview(null), service.attention_list({ status: "all" }),
+    ]);
+    expect(overview.attentionSummary.open).toBe(5);
+    expect(gitRunner).not.toHaveBeenCalled();
+    expect(attention.items.filter(({ status }) => status === "open").map(({ title }) => title).sort())
+      .toEqual(["Pending reconciliation", "Unknown project", "auto-busy", "off-busy", "off-waiting"]);
+    const closed = attention.items.filter(({ status }) => status === "dismissed");
+    expect(closed.map(({ title }) => title).sort()).toEqual(["Old rejection", "off-empty"]);
+    for (const { resolutionNote } of closed) expect(resolutionNote).toMatch(/off.*fila vazia/);
+    expect((await service.attention_list({ status: "dismissed" })).items).toEqual(closed);
+    const queuePath = join(trainRoot, entries["off-empty"].repoTargetHash, "state.json");
+    expect(JSON.parse(await readFile(queuePath, "utf8")).emittedAttentionKeys).toEqual([]);
+  } finally {
+    await rm(storageDir, { recursive: true, force: true });
+  }
+});
+
+it("reports the catalog reserve by model pool through the team RPC", async () => {
+  const catalog = buildRoleCatalogDocument();
+  const [first, second] = catalog.models.slice(0, 2) as Array<{ id: string }>;
+  const document = {
+    ...catalog,
+    models: catalog.models.map((model) => model === first ? { ...first, poolKey: "claude" }
+      : model === second ? { ...second, poolKey: "codex" } : model),
+    quotaGuard: { hardReservePercent: 77, byProvider: { codex: { hardReservePercent: 86 } } },
+  };
+  await withTempCatalog(document, async (roleCatalogPath) => {
+    const service = rawCreateHarnessService({ store: createHarnessStore(memoryKv()), roleCatalogPath });
+    const data = rpcContract.team_get.output.parse(await service.team_get(null));
+    expect(data.cascadeQuotaByModel).toEqual({
+      [first.id]: { poolKey: "claude", reservePercent: 77 },
+      [second.id]: { poolKey: "codex", reservePercent: 86 },
+    });
+  });
 });
 
 it("records an attention decision, dismisses it and clears resolution fields on reopening", async () => {

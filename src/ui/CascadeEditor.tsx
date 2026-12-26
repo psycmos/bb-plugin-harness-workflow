@@ -14,6 +14,7 @@ import { DEFAULT_REASONING_EFFORT } from "../engine/catalog-data";
 import { isCodingCatalogModel, isOrchestratorAliasModel, isUnversionedAliasModel } from "../engine/model-catalog";
 import type { CatalogModel } from "../engine/types";
 import { Badge, Panel, selectClass, type CatalogModelLike } from "./shared";
+import type { PoolCapacitySnapshot } from "../adapters/types";
 import type { Messages } from "../i18n/types";
 
 const LISTS: ReadonlyArray<{ list: CascadeList; title: "workerTitle" | "reserveTitle" | "reviewerTitle" }> = [
@@ -28,6 +29,9 @@ export interface CascadeEditorProps {
   models: readonly CatalogModelLike[];
   selectableModels?: readonly CatalogModelLike[];
   labels: Messages["teamAndTemplates"]["cascade"];
+  locale?: "pt" | "en";
+  quotaByModel?: Readonly<Record<string, { poolKey: string; reservePercent: number | null }>>;
+  poolCapacity?: PoolCapacitySnapshot;
   busy: boolean;
   onSave: (list: CascadeList, entries: CascadeEntry[]) => void;
   onReset: () => void;
@@ -92,11 +96,17 @@ function speedOptionsFor(model: CatalogModelLike | undefined, current?: string |
   return out;
 }
 
-export function CascadeEditor({ cascades, source, models, selectableModels, labels, busy, onSave, onReset }: CascadeEditorProps) {
+export function CascadeEditor({
+  cascades, source, models, selectableModels, labels, locale, quotaByModel, poolCapacity, busy, onSave, onReset,
+}: CascadeEditorProps) {
   const [chosen, setChosen] = useState<Partial<Record<CascadeList, string>>>({});
   const removeLabel = (labels as { remove?: string }).remove ?? "Remove";
   const reserveEmptyLabel = labels.reserveEmpty;
   const allModelsAddedLabel = labels.allModelsAdded;
+  const pt = locale === "pt";
+  const noReading = pt ? "sem leitura" : "no reading";
+  const usage = new Map(poolCapacity?.available
+    ? poolCapacity.pools.map(({ poolKey, usedPercent }) => [poolKey, usedPercent]) : []);
   const byId = new Map(models.map((model) => [model.id, model]));
   const pool = selectableModels ?? models;
   const hasActiveReserve = cascades.reserveCascade.some(({ enabled }) => enabled);
@@ -131,6 +141,10 @@ export function CascadeEditor({ cascades, source, models, selectableModels, labe
                 {entries.map((entry, index) => {
                   const model = byId.get(entry.modelId);
                   const name = model?.label ?? entry.modelId;
+                  const quota = quotaByModel && Object.hasOwn(quotaByModel, entry.modelId) ? quotaByModel[entry.modelId] : undefined;
+                  const usedPercent = quota ? usage.get(quota.poolKey) : undefined;
+                  const usageLabel = usedPercent == null ? noReading : `${usedPercent}%`;
+                  const reserveLabel = quota?.reservePercent == null ? noReading : `${quota.reservePercent}%`;
                   const effortOptions = effortOptionsFor(model, entry.reasoningEffort);
                   const effortValue = effectiveEffortValue(model, entry.reasoningEffort, effortOptions);
                   const speedOptions = speedOptionsFor(model, entry.serviceTier);
@@ -144,6 +158,11 @@ export function CascadeEditor({ cascades, source, models, selectableModels, labe
                       <span className="min-w-0 flex-1 break-words [overflow-wrap:anywhere]">
                         <span className="block">{name}</span>
                         {model ? <span className="block text-xs text-muted-foreground">{model.id}</span> : null}
+                        {locale ? (
+                          <span className="block text-xs text-muted-foreground">
+                            {quota ? `${quota.poolKey} · ` : ""}Quota {usageLabel} · {pt ? "Reserva" : "Reserve"} {reserveLabel}
+                          </span>
+                        ) : null}
                       </span>
                       {model ? <Badge>{model.lab}</Badge> : <Badge tone="high">{labels.unknownModel}</Badge>}
                       <select

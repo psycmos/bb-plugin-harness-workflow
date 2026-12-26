@@ -178,6 +178,54 @@ function formatGib(bytes: number | null): string {
   return `${(bytes / CAPACITY_GIB_BYTES).toFixed(1)} GiB`;
 }
 
+const CAPACITY_REASONS: Readonly<Record<string, readonly [en: string, pt: string]>> = {
+  ok: ["Capacity available", "Capacidade disponível"],
+  cpu_pressure: ["Waiting for CPU load to fall", "À espera de baixar a carga do processador"],
+  ram_pressure: ["Waiting for available RAM to recover", "À espera de recuperar memória RAM disponível"],
+  disk_pressure: ["Waiting for free disk space to recover", "À espera de recuperar espaço livre em disco"],
+  pids_pressure: ["Waiting for process slots to become free", "À espera de libertar lugares para processos"],
+  hysteresis_recovering: ["Waiting for sustained resource recovery", "À espera de recuperação sustentada dos recursos"],
+  cpu_unknown: ["Waiting for a CPU reading", "À espera de uma leitura do processador"],
+  ram_unknown: ["Waiting for a RAM reading", "À espera de uma leitura da memória RAM"],
+  disk_unknown: ["Waiting for a disk reading", "À espera de uma leitura do disco"],
+  pids_unknown: ["Waiting for process counts", "À espera da contagem de processos"],
+  bb_unknown: ["Waiting for a BB capacity reading", "À espera de uma leitura da capacidade BB"],
+  bb_limit: ["Waiting for a BB slot", "À espera de lugar no BB"],
+  invalid_sample: ["Waiting for a valid capacity reading", "À espera de uma leitura válida da capacidade"],
+  ram_floor_unrecoverable: ["Available RAM is below the minimum with no automatic recovery", "Memória RAM disponível abaixo do mínimo, sem recuperação automática"],
+  disk_floor_unrecoverable: ["Free disk space is below the minimum with no automatic recovery", "Espaço livre em disco abaixo do mínimo, sem recuperação automática"],
+  mode_paused: ["Waiting for the capacity policy to resume", "À espera de retoma da política de capacidade"],
+  mode_draining: ["Waiting for active work to drain", "À espera de terminar o trabalho em curso"],
+  granted: ["Capacity granted", "Capacidade atribuída"],
+  partial_grant: ["Capacity granted to part of the queue", "Capacidade atribuída a parte da fila"],
+  review_priority: ["Slots held for reviews", "Lugares reservados para revisão"],
+  review_priority_reserved: ["Slots held for reviews", "Lugares reservados para revisão"],
+  pool_capacity_exhausted: ["All slots in the provider pool are in use", "Todos os lugares do fornecedor estão ocupados"],
+  pool_no_ready_accounts: ["Waiting for a provider account to become ready", "À espera de uma conta disponível no fornecedor"],
+  quota_blocked: ["Waiting for provider quota to recover", "À espera de recuperar quota no fornecedor"],
+  quota_t3_reserved: ["Waiting for provider quota to leave the T3 reserve", "À espera de que a quota do fornecedor saia da reserva T3"],
+  bb_global_exhausted: ["All global BB slots are in use", "Todos os lugares globais do BB estão ocupados"],
+  bb_host_exhausted: ["All BB slots on this host are in use", "Todos os lugares BB deste servidor estão ocupados"],
+  max_workers_reached: ["The worker limit has been reached", "Foi atingido o limite de executores"],
+  max_runs_reached: ["The concurrent run limit has been reached", "Foi atingido o limite de execuções simultâneas"],
+  pesado_limit_reached: ["Waiting for a slot in pesado", "À espera de lugar no pesado"],
+  path_conflict: ["Waiting for another unit editing the same paths", "À espera de outra unidade que edita os mesmos caminhos"],
+  no_structural_route: ["No eligible route in the current cascade", "A cascata actual não tem rota elegível"],
+  dual_review_pair_unavailable: ["Waiting for two eligible reviewers from different labs", "À espera de dois revisores elegíveis de laboratórios diferentes"],
+  policy_paused: ["Waiting for the capacity policy to resume", "À espera de retoma da política de capacidade"],
+  policy_draining: ["Waiting for active work to drain", "À espera de terminar o trabalho em curso"],
+  draining: ["Waiting for active work to drain", "À espera de terminar o trabalho em curso"],
+  capacity_unknown: ["Waiting for a reliable capacity reading", "À espera de uma leitura fiável da capacidade"],
+  stale_sample: ["Waiting for a fresh capacity reading", "À espera de uma leitura recente da capacidade"],
+  host_pressure: ["Waiting for host resources to recover", "À espera de recuperar recursos no servidor"],
+  ram_floor: ["Waiting for available RAM to recover", "À espera de recuperar memória RAM disponível"],
+  no_units: ["No units to schedule", "Sem unidades para agendar"],
+};
+
+function capacityReason(reason: string, locale: Locale): string {
+  return Object.hasOwn(CAPACITY_REASONS, reason) ? CAPACITY_REASONS[reason][locale === "pt" ? 1 : 0] : reason;
+}
+
 function heldReasonEntries(status: CapacityStatusResponse, unknownLabel: string): Array<[string, number]> {
   const byReason = status.queue.heldByReason;
   if (byReason && Object.keys(byReason).length > 0) {
@@ -489,7 +537,7 @@ export function HostCapacityPanel({ adapter, locale: localeProp, messages: messa
                       <ul className="space-y-1 text-xs" data-testid="held-reasons-list">
                         {heldReasons.map(([reason, count]) => (
                           <li key={reason} className="flex items-center justify-between gap-2 rounded bg-muted/40 px-2 py-1">
-                            <span className="font-mono">{reason}</span>
+                            <span title={reason}>{capacityReason(reason, locale)}</span>
                             <Badge>{count}</Badge>
                           </li>
                         ))}
@@ -502,7 +550,7 @@ export function HostCapacityPanel({ adapter, locale: localeProp, messages: messa
                   {status.decision ? (
                     <div className="flex flex-wrap gap-x-3 gap-y-1 rounded bg-muted/30 px-2 py-1.5 text-xs text-muted-foreground">
                       <span>{labels.decisionEpoch}: <strong className="font-mono text-foreground">{status.decision.epoch}</strong></span>
-                      <span>{labels.decisionReason}: <strong className="font-mono text-foreground">{status.decision.reason ?? "–"}</strong></span>
+                      <span>{labels.decisionReason}: <strong className="font-mono text-foreground">{status.decision.reason ? capacityReason(status.decision.reason, locale) : "–"}</strong></span>
                       {status.decision.expiresAtMs ? (
                         <span>{labels.decisionExpires}: <strong className="font-mono text-foreground">{formatTime(new Date(status.decision.expiresAtMs).toISOString(), locale)}</strong></span>
                       ) : null}

@@ -111,11 +111,12 @@ interface CascadeState {
   cascadeRevision: number;
   cascadeSource: "stored" | "seed" | "invalid";
   cascadeSelectableModels?: readonly CatalogModelLike[];
+  cascadeQuotaByModel?: Parameters<typeof CascadeEditor>[0]["quotaByModel"];
 }
 type CascadeRpc = Pick<typeof rpcContract, "team_set_cascade" | "team_reset_cascades">;
 
 export function TeamTemplatesTab({ roleSkills }: { roleSkills?: RoleSkillsController } = {}) {
-  const { rpc, locale, m, team, setTeam, report } = useHarness();
+  const { rpc, locale, m, team, setTeam, report, overview } = useHarness();
   const cascadeRpc = useRpc<CascadeRpc>();
   const t = useT(locale);
   const [guideRole, setGuideRole] = useState<RoleId | null>(null);
@@ -134,7 +135,7 @@ export function TeamTemplatesTab({ roleSkills }: { roleSkills?: RoleSkillsContro
     setBusy(key);
     try {
       apply(await call);
-      if (reload) setTeam(await rpc.call("team_get"));
+      if (reload) setTeam(await rpc.call("team_get", null));
     } catch (cause) {
       report(cause);
     } finally {
@@ -345,6 +346,9 @@ export function TeamTemplatesTab({ roleSkills }: { roleSkills?: RoleSkillsContro
           models={team.models}
           selectableModels={cascadeState.cascadeSelectableModels}
           labels={m.teamAndTemplates.cascade}
+          locale={locale}
+          quotaByModel={cascadeState.cascadeQuotaByModel}
+          poolCapacity={overview?.poolCapacity}
           busy={busy !== null}
           onSave={(list, entries) => void saveCascade(list, entries)}
           onReset={() => void resetCascades()}

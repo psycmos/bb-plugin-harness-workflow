@@ -63,14 +63,12 @@ export function OverviewTab() {
     status === "connected" ? "bg-primary/15 text-primary" : "bg-muted text-muted-foreground";
   const attentionSummary = useAttentionSummary();
   const pending = pendingAttentionCount(attentionSummary);
-  const plural = (n: number, en: [string, string], pt: [string, string]) =>
-    `${n} ${t(n === 1 ? en[0] : en[1], n === 1 ? pt[0] : pt[1])}`;
-  const attentionHint = pending === 0
+  const attentionHint = attentionSummary.open + attentionSummary.crewPending === 0
     ? t("All clear", "Tudo limpo")
     : [
-        attentionSummary.openDecisions > 0 ? plural(attentionSummary.openDecisions, ["decision", "decisions"], ["decisão", "decisões"]) : null,
-        attentionSummary.openFindings > 0 ? plural(attentionSummary.openFindings, ["finding", "findings"], ["achado", "achados"]) : null,
-        attentionSummary.openBlockers > 0 ? plural(attentionSummary.openBlockers, ["blocker", "blockers"], ["bloqueio", "bloqueios"]) : null,
+        pending > 0 ? t("Your decision", "Decisão tua") : null,
+        attentionSummary.openFindings > 0 ? `${attentionSummary.openFindings} ${t("information", "de informação")}` : null,
+        attentionSummary.openBlockers > 0 ? `${attentionSummary.openBlockers} ${t("blocked", "em bloqueio")}` : null,
         attentionSummary.crewPending > 0 ? `${attentionSummary.crewPending} crew` : null,
       ].filter((part) => part !== null).join(" · ");
   const kpis = [
