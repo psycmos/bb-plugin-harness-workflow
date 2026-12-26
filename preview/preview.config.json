@@ -96,6 +96,10 @@
   },
   "metodosLeitura": [
     {
+      "metodo": "waves_get",
+      "input": null
+    },
+    {
       "metodo": "get_overview",
       "semInput": true
     },

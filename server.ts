@@ -1,4 +1,5 @@
 import { cargoProvenanceContract, cargoProvenanceHandlers } from "./src/server/cargo-provenance";
+import { readWaveDetails, waveDetailsSchema, waveRunIdSchema } from "./src/server/wave-details";
 import { createHash, randomUUID } from "node:crypto";
 import { execFile } from "node:child_process";
 import { constants, existsSync } from "node:fs";
@@ -42,7 +43,7 @@ import {
   PromptTemplateRecordV1Schema,
   PromptTemplateUpdatedBySchema,
 } from "./src/engine/prompt-templates";
-import { cascadeEntrySchema, CASCADE_LISTS, cascadesSchema, effectiveCascades, MAX_CASCADE_ENTRIES, resolveCascadeEntries, seedCascades, type CascadeList, type Cascades } from "./src/engine/cascade";
+import { cascadeEntrySchema, CASCADE_ALTERNATIVES, CASCADE_LISTS, cascadesSchema, effectiveCascades, isConfigurableRoleCascade, keepCascadeList, requiresReviewTiers, MAX_CASCADE_ENTRIES, resolveCascadeEntries, seedCascades, type CascadeList, type Cascades } from "./src/engine/cascade";
 import {
   appendAuditEvent, evaluateCommand, GuardAuditEventSchema, GuardConfigSchema, GuardModeSchema,
   GuardRulePackIdSchema, GuardSeveritySchema, GUARD_RULE_PACKS, summarizeGuardEvents,
@@ -459,7 +460,11 @@ const teamStateSchema = z.object({
   dualReview: z.boolean(),
   executionPolicy: executionPolicySchema,
   executionPolicySources: executionPolicySourcesSchema.optional(),
-  effectivePolicy: z.record(overrideRoleSchema, catalogModelSchema),
+  effectivePolicy: z.object({
+    coordinator: catalogModelSchema, integrator: catalogModelSchema, reviewer: catalogModelSchema,
+    worker: catalogModelSchema, triager: catalogModelSchema, arbiter: catalogModelSchema,
+    director: catalogModelSchema.optional(), planner: catalogModelSchema.optional(),
+  }).strict(),
   catalog: catalogStatusSchema.optional(),
   pendingCatalogOverrides: z.array(pendingCatalogOverrideSchema).optional(),
 });
@@ -472,6 +477,9 @@ const cascadeViewSchema = z.object({
   workerCascade: z.array(cascadeViewEntrySchema),
   reserveCascade: z.array(cascadeViewEntrySchema),
   reviewerCascade: z.array(cascadeViewEntrySchema),
+  director: z.array(cascadeViewEntrySchema).optional(),
+  planner: z.array(cascadeViewEntrySchema).optional(),
+  reviewerSubstitutes: z.array(cascadeViewEntrySchema).optional(),
 });
 const cascadeStateFields = {
   cascades: cascadeViewSchema.nullable(),
@@ -794,6 +802,10 @@ export const rpcContract = defineRpcContract({
       detail: z.string().optional(),
     }),
   },
+  waves_get: {
+    input: z.union([z.null(), z.object({ runId: waveRunIdSchema })]),
+    output: z.object({ available: z.boolean(), waves: z.array(waveDetailsSchema) }),
+  },
   set_locale: {
     input: z.object({ locale: localeSchema }),
     output: z.object({ locale: localeSchema }),
@@ -849,7 +861,7 @@ export const rpcContract = defineRpcContract({
   },
   team_set_cascade: {
     input: z.strictObject({
-      list: z.enum(["workerCascade", "reserveCascade", "reviewerCascade"]),
+      list: z.enum(CASCADE_LISTS),
       entries: z.array(cascadeEntrySchema).max(MAX_CASCADE_ENTRIES),
       expectedRevision: z.int().min(0).optional(),
     }),
@@ -3414,6 +3426,7 @@ export function createHarnessService({
   taskRoundStore = null,
   harvestDir = null,
   promptRoots = [],
+  waveRoots = [],
   now = () => Date.now(),
   runtimeTtlMs = RUNTIME_TTL_MS,
   runtimeTimeoutMs = RUNTIME_TIMEOUT_MS,
@@ -3453,6 +3466,7 @@ export function createHarnessService({
   taskRoundStore?: TaskRoundStore | null;
   harvestDir?: string | null;
   promptRoots?: readonly string[];
+  waveRoots?: readonly string[];
   now?: () => number;
   runtimeTtlMs?: number;
   runtimeTimeoutMs?: number;
@@ -5139,7 +5153,7 @@ export function createHarnessService({
           ? `Model is not executable in role catalog: ${modelId}`
           : `Model is not eligible for ${list}: ${modelId}`;
       }
-      const eligibleForList = list === "reviewerCascade" ? eligibleModel.reviewerTiers.length > 0 : eligibleModel.tiers.length > 0;
+      const eligibleForList = isConfigurableRoleCascade(list) || (requiresReviewTiers(list) ? eligibleModel.reviewerTiers.length > 0 : eligibleModel.tiers.length > 0);
       return eligibleForList ? null : `Model is not eligible for ${list}: ${modelId}`;
     };
   }
@@ -5156,10 +5170,18 @@ export function createHarnessService({
       }
       if (team.cascadesInvalid !== undefined) throw new Error("Stored cascades are invalid; reset them first");
       const base = team.cascades ?? buildSeedCascades(team, catalog, liveCodingModels, roleCatalog);
-      const opposite = input.list === "workerCascade" ? "reserveCascade" : input.list === "reserveCascade" ? "workerCascade" : null;
+      const knownCatalogIds = new Set(catalog.map(({ id }) => id));
+      if (input.list === "reviewerSubstitutes") {
+        const primaryIds = new Set(resolveCascadeEntries(base.reviewerCascade, knownCatalogIds).map(({ modelId }) => modelId));
+        const overlap = resolveCascadeEntries(input.entries, knownCatalogIds).find(({ modelId }) => primaryIds.has(modelId));
+        if (overlap) {
+          throw new Error(`O modelo ${overlap.modelId} já está na cascata do revisor. Retire-o dessa lista antes de o marcar como substituto.`);
+        }
+      }
+      const opposite = CASCADE_ALTERNATIVES[input.list];
       const addedIds = new Set(input.entries.map(({ modelId }) => modelId));
       // New entries must always be eligible, even OFF; only entries already stored may be kept OFF while stale.
-      const stored = new Set(CASCADE_LISTS.flatMap((list) => base[list].map(({ modelId }) => modelId)));
+      const stored = new Set(CASCADE_LISTS.flatMap((list) => (base[list] ?? []).map(({ modelId }) => modelId)));
       for (const { modelId, enabled } of input.entries) {
         if (enabled || stored.has(modelId)) continue;
         const reason = ineligibleReason(input.list, modelId);
@@ -5168,11 +5190,9 @@ export function createHarnessService({
       const cascades = cascadesSchema.parse({
         ...base,
         [input.list]: input.entries,
-        ...(opposite ? { [opposite]: base[opposite].filter(({ modelId }) => !addedIds.has(modelId)) } : {}),
+        ...(opposite ? { [opposite]: (base[opposite] ?? []).filter(({ modelId }) => !addedIds.has(modelId)) } : {}),
       });
-      // The list being written must not carry an ineligible ON entry (rejected). Stale ON entries left in the other
-      // lists (model disabled or de-listed after they were saved) are switched OFF atomically, never kept active:
-      // rejecting would deadlock a model that sits ON in two lists.
+      // Reject ineligible ON entries in the list being written.
       for (const { modelId, enabled } of input.entries) {
         if (!enabled) continue;
         const reason = ineligibleReason(input.list, modelId);
@@ -5193,7 +5213,7 @@ export function createHarnessService({
         // A disabled position may still carry a stale "fast" so the owner can switch it off; it is never accepted as an active choice.
         // An unchanged stale ON fast already stored for the same position (same list, same model) is kept as-is,
         // so two stale positions never deadlock each other's correction; new or reactivated ones are still rejected.
-        const unchangedStale = base[input.list].some((prev) =>
+        const unchangedStale = (base[input.list] ?? []).some((prev) =>
           prev.modelId === entry.modelId && prev.enabled && prev.serviceTier === "fast");
         if (entry.enabled && entry.serviceTier === "fast" && !unchangedStale) {
           // BBP-120: absent capabilities are not confirmation; new or reactivated fast needs explicit catalog support.
@@ -5204,14 +5224,13 @@ export function createHarnessService({
           }
         }
       }
-      // Superseded legacy ids (e.g. gpt-6.2-astra -> gpt-6.3-astra) are resolved first, as the selector does, so a
-      // promoted entry is checked as its successor and not switched OFF as an unknown legacy model.
-      const knownCatalogIds = new Set(catalog.map(({ id }) => id));
-      const resulting = cascadesSchema.parse(Object.fromEntries(CASCADE_LISTS.map((list) => [
-        list,
-        list === input.list ? cascades[list] : resolveCascadeEntries(cascades[list], knownCatalogIds).map((entry) =>
-          entry.enabled && ineligibleReason(list, entry.modelId) !== null ? { ...entry, enabled: false } : entry),
-      ])));
+      // Normalise stale entries in other lists except when saving substitutes, which edits only its own list.
+      const resulting = cascadesSchema.parse(Object.fromEntries(CASCADE_LISTS.flatMap((list) => {
+        const savedEntries = cascades[list] ?? [];
+        const entries = list === input.list || input.list === "reviewerSubstitutes" ? savedEntries : resolveCascadeEntries(savedEntries, knownCatalogIds).map((entry) =>
+          entry.enabled && ineligibleReason(list, entry.modelId) !== null ? { ...entry, enabled: false } : entry);
+        return keepCascadeList(list, entries) ? [[list, entries]] : [];
+      })));
       const saved = await saveTeam({ ...team, cascades: resulting });
       return { cascades: saved.cascades!, cascadeRevision: saved.cascadeRevision, cascadeSource: "stored" as const };
     });
@@ -6631,6 +6650,30 @@ export function createHarnessService({
         integrationsState: "ready" as const,
       };
     },
+    async waves_get(input: RpcInput<"waves_get">) {
+      const request = rpcContract.waves_get.input.parse(input);
+      const active = request ? null : await readGraphRuns();
+      const runIds = request ? [request.runId] : active?.runs.map(({ runId }) => runId);
+      if (!runIds) return { available: false, waves: [] };
+      const taskReads = new Map<string, Promise<string>>();
+      const readTask = (key: string) => {
+        const reading = taskReads.get(key) ?? bbJsonRunner(["tasks", "show", key, "--json"]);
+        taskReads.set(key, reading);
+        return reading;
+      };
+      const waves = [];
+      for (let i = 0; i < runIds.length; i += MAX_ACTIVE_GRAPH_RUNS) {
+        const batch = await Promise.all(runIds.slice(i, i + MAX_ACTIVE_GRAPH_RUNS).map(async (runId, j) => {
+          if (!waveRunIdSchema.safeParse(runId).success) return null;
+          const details = await readWaveDetails(runId, probe, readTask, waveRoots);
+          return details ?? (active ? {
+            runId, status: active.runs[i + j].status, taskKey: null, directorThreadId: null, reviewRoute: null,
+          } : null);
+        }));
+        waves.push(...batch.filter((wave) => wave !== null));
+      }
+      return { available: !request || waves.length > 0, waves };
+    },
     async set_locale(input: RpcInput<"set_locale">) {
       const { locale } = rpcContract.set_locale.input.parse(input);
       return mutate(async () => ({ locale: await store.setLocale(locale) }));
@@ -6774,11 +6817,16 @@ export function createHarnessService({
           const existingEntry = cascades[promoteList].find((entry) => entry.modelId === modelId)
             ?? (promoteList === "workerCascade" ? cascades.reserveCascade.find((entry) => entry.modelId === modelId) : undefined);
           const promotedEntry = existingEntry ? { ...existingEntry, enabled: true } : { modelId, enabled: true };
+          const substitutes = promoteList === "reviewerCascade"
+            ? cascades.reviewerSubstitutes?.filter((entry) => entry.modelId !== modelId)
+            : cascades.reviewerSubstitutes;
+          const { reviewerSubstitutes: _substitutes, ...otherCascades } = cascades;
           const next = cascadesSchema.parse({
-            ...cascades,
+            ...otherCascades,
             [promoteList]: [promotedEntry, ...cascades[promoteList].filter((entry) => entry.modelId !== modelId)],
             // A worker promoted from the reserve moves out of it: the lists cannot overlap.
             ...(promoteList === "workerCascade" ? { reserveCascade: cascades.reserveCascade.filter((entry) => entry.modelId !== modelId) } : {}),
+            ...(substitutes?.length ? { reviewerSubstitutes: substitutes } : {}),
           });
           const saved = await saveTeam({ ...stored, cascades: next });
           const merged: HarnessTeam = { ...saved, roleOverrides: { ...unmappedKvOverrides, ...(roleCatalog.ok ? roleCatalog.overrides : {}) } };
@@ -6795,6 +6843,10 @@ export function createHarnessService({
       if (modelId !== null && !catalog.some(({ id }) => id === modelId)) throw new Error(`Unknown model: ${modelId}`);
       return mutate(async () => {
         const { catalog: roleCatalog, unmappedKvOverrides } = await readTeamWithCatalog({ inMutation: true });
+        if (modelId !== null && (role === "director" || role === "planner")) {
+          const reason = createCascadeEligibilityCheck(catalog, roleCatalog)(role, modelId);
+          if (reason !== null) throw new Error(reason);
+        }
         const nextKvOverrides = { ...unmappedKvOverrides };
         if (modelId === null) delete nextKvOverrides[role];
         else nextKvOverrides[role] = modelId;
@@ -8718,7 +8770,7 @@ export default async function plugin(bb: BbPluginApi) {
     monitorThreadAlive: process.env.VITEST ? undefined : readBbThreadAlive,
     taskRoundStore: process.env.VITEST ? null : createBbTaskRoundStore(),
     harvestDir: process.env.BB_HARNESS_HARVEST_DIR ?? null,
-    promptRoots,
+    promptRoots, waveRoots: [join(homedir(), "handoffs")],
     listGraphStudioGraphs: cacheGraphStudioReader(readBbGraphStudioGraphs),
     listDiscoveredProjects: process.env.VITEST ? async () => ({ projects: [], warnings: [] }) : readBbDiscoveredProjects,
     roleCatalogPath,

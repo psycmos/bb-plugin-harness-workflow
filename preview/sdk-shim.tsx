@@ -114,6 +114,12 @@ export function useRpc<_Contract = unknown>(): { call: (method: string, input?: 
   return rpc as { call: (method: string, input?: unknown) => Promise<never> };
 }
 
+const previewNavigation = { toThread: (_threadId: string) => undefined };
+
+export function useBbNavigate() {
+  return previewNavigation;
+}
+
 export function useRealtime(_channel: string, _handler: (payload: unknown) => void): void {
   useEffect(() => () => undefined, []);
 }

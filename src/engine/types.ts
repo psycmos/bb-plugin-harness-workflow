@@ -7,7 +7,7 @@ export const localeSchema = z.enum(["en", "pt"]);
 export const tierSchema = z.enum(["T1", "T2", "T3"]);
 export const profileIdSchema = z.enum(["balanced", "economy", "quality"]);
 export const roleIdSchema = z.enum([
-  "firstMate", "coordinator", "integrator", "reviewer", "worker", "triager", "arbiter",
+  "firstMate", "coordinator", "integrator", "reviewer", "worker", "triager", "arbiter", "director", "planner",
 ]);
 export const reasoningLevelSchema = z.string().trim().min(1).max(40).regex(/^[a-z0-9][a-z0-9._-]*$/i);
 export const serviceTierSchema = z.enum(["default", "fast"]);
@@ -51,7 +51,11 @@ export const teamTemplateSchema = z.strictObject({
   badge: localizedTextSchema,
   description: localizedTextSchema,
   profile: profileIdSchema,
-  roles: z.record(roleIdSchema.exclude(["firstMate"]), nonBlank),
+  roles: z.object({
+    coordinator: nonBlank, integrator: nonBlank, reviewer: nonBlank,
+    worker: nonBlank, triager: nonBlank, arbiter: nonBlank,
+    director: nonBlank.optional(), planner: nonBlank.optional(),
+  }).strict(),
 });
 
 export const planTaskSchema = z.strictObject({

@@ -281,6 +281,29 @@ describe("CockpitTab", () => {
     expect(within(nodeCard).getByText(/abcdef1/)).toBeTruthy();
   });
 
+  it("shows the recorded reviewer step and opens the Director thread", async () => {
+    const directorThreadId = "thr_" + "director42";
+    const app = await loadPluginApp(createCockpitHarnessApp());
+    const rendered = renderSlot(app.navPanels[0], {} as never, {
+      rpc: makeBaseRpc({
+        waves_get: () => ({ available: true, waves: [{
+          runId: "run_wave-001", status: "running", taskKey: "HAR-42", directorThreadId,
+          reviewRoute: {
+            status: "rota", degrau: 4, motivo: "substituto marcado pelo dono",
+            estadoDaPool: { poolKey: "codex", usedPercent: 70, hardReservePercent: 80 },
+          },
+        }] }),
+      }),
+    });
+    const link = await rendered.findByRole("button", { name: `Request Director · ${directorThreadId}` });
+    expect(rendered.getByText(/Step 4 · substituto marcado pelo dono/)).toBeTruthy();
+    expect(rendered.getByText(/codex · Quota 70% · Reserve 80%/)).toBeTruthy();
+    fireEvent.click(link);
+    expect(rendered.inspection.navigateCalls).toEqual(expect.arrayContaining([
+      expect.objectContaining({ method: "toThread", threadId: directorThreadId }),
+    ]));
+  });
+
   it("applies live harness-nodes realtime updates and preserves last snapshot on disconnect", async () => {
     const app = await loadPluginApp(createCockpitHarnessApp());
     const rendered = renderSlot(app.navPanels[0], {} as never, {

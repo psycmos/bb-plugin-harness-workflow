@@ -49,7 +49,7 @@ export interface HarnessCliDeps {
     "release_train_bisect" | "release_train_sync_local" |
     "profiles_get" | "profiles_update" | "skills_resolve">
     & Partial<CapacityService>
-    & Partial<Pick<Service, "nodes_status" | "nodes_config_get" | "nodes_config_upsert" | "deliveryRouting" | "prompts_list" | "prompts_get" | "prompts_set" | "prompts_reset">>;
+    & Partial<Pick<Service, "nodes_status" | "nodes_config_get" | "nodes_config_upsert" | "waves_get" | "deliveryRouting" | "prompts_list" | "prompts_get" | "prompts_set" | "prompts_reset">>;
   fs?: {
     readFile?(path: string, encoding: "utf8"): Promise<string>;
     readdir?(path: string): Promise<string[]>;
@@ -63,6 +63,7 @@ export interface HarnessCliDeps {
 }
 
 const commands = [
+  { name: "waves", summary: "Read a wave’s Director and recorded reviewer route", usage: "bb harness waves [--run <id>] [--json]" },
   { name: "help", summary: "Show this help", usage: "bb harness help [--json]" },
   { name: "status", summary: "Show workflow status", usage: "bb harness status [--json]" },
   { name: "triage", summary: "Triage a request in shadow mode", usage: 'bb harness triage "<request>" [--json]' },
@@ -80,7 +81,7 @@ const commands = [
   { name: "templates", summary: "List team templates and overrides", usage: "bb harness templates [--json]" },
   { name: "templates dual-review", summary: "Enable or disable dual T3 review", usage: "bb harness templates dual-review <on|off> [--json]" },
   { name: "templates set", summary: "Set an execution policy field", usage: "bb harness templates set <field> <value> [--json]" },
-  { name: "templates cascade", summary: "Set a model cascade list, or reset to the seed", usage: "bb harness templates cascade <worker|reserve|reviewer> --set \"<id>[:off|:on][:effort=<v>][:tier=<v>],...\" [--json] | bb harness templates cascade reset [--json]" },
+  { name: "templates cascade", summary: "Set a model cascade list, or reset to the seed", usage: "bb harness templates cascade <worker|reserve|reviewer|director|planner|substitutes> --set \"<id>[:off|:on][:effort=<v>][:tier=<v>],...\" [--json] | bb harness templates cascade reset [--json]" },
   { name: "templates projects", summary: "List, set, delete or reset discovery-loop projects (auto-discovered from BB Tasks and BB)", usage: "bb harness templates projects [--json] | bb harness templates projects set <PREFIX> [--enabled true|false] [--bb-project <id>] [--repo <path>] [--verify-cmd <cmd>] [--note <text>] [--json] | bb harness templates projects delete <PREFIX> [--json] | bb harness templates projects reset [--json]" },
   { name: "templates reset", summary: "Restore the execution policy defaults", usage: "bb harness templates reset [--json]" },
   { name: "prompts", summary: "List editable prompt templates", usage: "bb harness prompts [--json]" },
@@ -148,6 +149,7 @@ const versionSchema = z.object({ version: z.string().min(1) });
 const attentionListStatusSchema = z.enum(["open", "resolved", "dismissed", "all"]);
 const attentionSourceSchema = z.enum(["cli", "agent", "wave"]);
 const optionDefinitions = {
+  run: { type: "string" },
   json: { type: "boolean" },
   help: { type: "boolean", short: "h" },
   "strict-owned-paths": { type: "boolean" },
@@ -624,6 +626,14 @@ export async function runHarnessCli(
       modelContextWindow: numericOption.parse(values.window),
     });
     switch (verb) {
+      case "waves": {
+        if (!service.waves_get) return fail("Wave details unavailable.");
+        const result = await service.waves_get(values.run ? { runId: values.run } : null);
+        if (!result.available) return fail("Wave details unavailable.");
+        return reply(result, result.waves.map(({ runId, status, taskKey, directorThreadId, reviewRoute }) =>
+          [runId, status, taskKey, directorThreadId, reviewRoute?.degrau, reviewRoute?.motivo].filter((v) => v != null).join(" · ")
+        ).join("\n") || "No active waves.");
+      }
       case "status": {
         const result = await service.get_overview(null);
         const interactionLine = result.interactionEventsDetail
@@ -821,17 +831,22 @@ export async function runHarnessCli(
         const {
           activeTemplateId, roleOverrides, templates, dualReview, executionPolicy, executionPolicySources,
           cascadeVersion, cascadeRevision, cascadeSource, cascades, triager,
-          models, cascadeSelectableModels, discoveryProjects, discoveryProjectsByPrefix,
+          models, roleGuide, cascadeSelectableModels, discoveryProjects, discoveryProjectsByPrefix,
         } = await service.team_get(null);
         // "invalid" carries no cascades at all: consumers must not fall back to a seed.
-        const exported = cascades === null ? null : Object.fromEntries(Object.entries(cascades).map(([list, entries]) => [
+        const exported = cascades === null ? null : {
+          director: [],
+          planner: [],
+          ...Object.fromEntries(Object.entries(cascades).filter(([list]) => list !== "reviewerSubstitutes").map(([list, entries]) => [
           list, entries.map(({ modelId, enabled, reasoningEffort, serviceTier }) => ({
             modelId,
             enabled,
             ...(reasoningEffort !== undefined ? { reasoningEffort } : {}),
             ...(serviceTier !== undefined ? { serviceTier } : {}),
           })),
-        ]));
+          ])),
+          reviewerSubstitutes: (cascades.reviewerSubstitutes ?? []).filter(({ enabled }) => enabled).map(({ modelId }) => modelId),
+        };
         const modelPool = cascadeSelectableModels ?? models;
         const poolById = new Map(modelPool.map((m) => [m.id, m]));
         const seen = new Set<string>();
@@ -856,7 +871,7 @@ export async function runHarnessCli(
         });
         return reply({
           activeTemplateId, roleOverrides, templates, dualReview, executionPolicy, executionPolicySources,
-          cascadeVersion, cascadeRevision, cascadeSource, cascades: exported, cascadeModels, triager, discoveryProjects, discoveryProjectsByPrefix,
+          cascadeVersion, cascadeRevision, cascadeSource, cascades: exported, cascadeModels, triager, discoveryProjects, discoveryProjectsByPrefix, roleGuide,
         }, [
           `Active template: ${activeTemplateId}`,
           ...templates.map(({ id }) => `  ${id}`),
@@ -874,8 +889,8 @@ export async function runHarnessCli(
           const result = await service.team_reset_cascades(null);
           return reply(result, `Cascades reset to the seed (revision ${result.cascadeRevision}).`);
         }
-        const list = ({ worker: "workerCascade", reserve: "reserveCascade", reviewer: "reviewerCascade" } as const)[
-          z.enum(["worker", "reserve", "reviewer"]).parse(args[0])
+        const list = ({ worker: "workerCascade", reserve: "reserveCascade", reviewer: "reviewerCascade", director: "director", planner: "planner", substitutes: "reviewerSubstitutes" } as const)[
+          z.enum(["worker", "reserve", "reviewer", "director", "planner", "substitutes"]).parse(args[0])
         ];
         if (values.set === undefined) return fail(`Usage: ${spec.usage}`);
         const entries = values.set.split(",").map((item) => item.trim()).filter(Boolean).map((item) => {
@@ -904,14 +919,14 @@ export async function runHarnessCli(
           };
         });
         const result = await service.team_set_cascade({ list, entries });
-        const formatEntry = ({ modelId, enabled, reasoningEffort, serviceTier }: (typeof result.cascades)[typeof list][number]) => {
+        const formatEntry = ({ modelId, enabled, reasoningEffort, serviceTier }: NonNullable<(typeof result.cascades)[typeof list]>[number]) => {
           const parts = [modelId];
           if (!enabled) parts.push("off");
           if (reasoningEffort) parts.push(`effort=${reasoningEffort}`);
           if (serviceTier) parts.push(`tier=${serviceTier}`);
           return parts.join(":");
         };
-        return reply(result, `${list}: ${result.cascades[list].map(formatEntry).join(", ") || "empty"}`);
+        return reply(result, `${list}: ${(result.cascades[list] ?? []).map(formatEntry).join(", ") || "empty"}`);
       }
       case "templates dual-review": {
         const setting = z.enum(["on", "off"]).parse(args[0]);

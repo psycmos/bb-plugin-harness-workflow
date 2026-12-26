@@ -3,7 +3,13 @@ import { resolveSupersededModelId } from "./model-catalog";
 import type { CatalogModel, TeamTemplate } from "./types";
 
 export const MAX_CASCADE_ENTRIES = 24;
-export const CASCADE_LISTS = ["workerCascade", "reserveCascade", "reviewerCascade"] as const;
+const LEGACY_CASCADE_LISTS = ["workerCascade", "reserveCascade", "reviewerCascade"] as const;
+export const CASCADE_LISTS = [...LEGACY_CASCADE_LISTS, "director", "planner", "reviewerSubstitutes"] as const;
+export const CASCADE_ALTERNATIVES: Partial<Record<typeof CASCADE_LISTS[number], typeof CASCADE_LISTS[number]>> = {
+  workerCascade: "reserveCascade",
+  reserveCascade: "workerCascade",
+  reviewerCascade: "reviewerSubstitutes",
+};
 export type CascadeList = typeof CASCADE_LISTS[number];
 
 // D-H5-1 = (a): only these labs start ON in the seed; every other lab starts OFF.
@@ -31,6 +37,9 @@ export const cascadesSchema = z.strictObject({
   workerCascade: cascadeList,
   reserveCascade: cascadeList,
   reviewerCascade: cascadeList,
+  director: cascadeList.optional(),
+  planner: cascadeList.optional(),
+  reviewerSubstitutes: cascadeList.optional(),
 }).refine(
   ({ workerCascade, reserveCascade }) => {
     const reserve = new Set(reserveCascade.map(({ modelId }) => modelId));
@@ -40,8 +49,15 @@ export const cascadesSchema = z.strictObject({
 );
 export type Cascades = z.infer<typeof cascadesSchema>;
 
+export function keepCascadeList(list: CascadeList, entries: readonly CascadeEntry[]): boolean {
+  return entries.length > 0 || LEGACY_CASCADE_LISTS.some((required) => required === list);
+}
+
 export type ViewCascadeEntry = CascadeEntry & { unknown?: true };
-export type ViewCascades = Record<CascadeList, ViewCascadeEntry[]>;
+export type ViewCascades = { [K in keyof Cascades]: ViewCascadeEntry[] };
+
+export const requiresReviewTiers = (list: CascadeList) => list === "reviewerCascade" || list === "reviewerSubstitutes";
+export const isConfigurableRoleCascade = (list: CascadeList) => list === "director" || list === "planner";
 
 type SeedTemplate = Pick<TeamTemplate, "roles">;
 type SeedModel = Pick<CatalogModel, "id" | "lab" | "tiers" | "reviewerTiers" | "qualityScore"> & { dynamic?: boolean };
@@ -143,6 +159,9 @@ export function effectiveCascades(
       workerCascade: annotate(base.workerCascade),
       reserveCascade: annotate(base.reserveCascade),
       reviewerCascade: annotate(base.reviewerCascade),
+      director: annotate(base.director ?? []),
+      planner: annotate(base.planner ?? []),
+      reviewerSubstitutes: annotate(base.reviewerSubstitutes ?? []),
     },
     source,
     revision: stored.cascadeRevision,
