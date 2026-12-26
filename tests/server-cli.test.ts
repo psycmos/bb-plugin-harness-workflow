@@ -445,18 +445,33 @@ it("dismisses only proven idle release-train alerts before counting Attention", 
     const add = (title: string, dedupeKey: string) => service.attention_add({ kind: "finding", title, dedupeKey });
     // The rejection receipt belongs to a single queue, even though its legacy key has no project.
     await add("Old rejection", "release-train-reject:tr-example:lot-1");
+    const empty = entries["off-empty"];
+    const manifests = join(trainRoot, empty.repoTargetHash, "manifests");
+    await mkdir(manifests);
+    const legacyTrainId = "tr-2439712aed8e";
+    const foreignTrainId = "tr-7f6cd7408664";
+    const { projectId, repo, targetBranch } = empty;
+    await writeFile(join(manifests, `${legacyTrainId}.json`), JSON.stringify({
+      version: 1, trainId: legacyTrainId, projectId, repo, targetBranch, lots: [{ id: "pr-2729" }],
+    }));
+    await writeFile(join(manifests, `${foreignTrainId}.json`), JSON.stringify({
+      version: 1, trainId: foreignTrainId, projectId: "off-busy", repo, targetBranch, lots: [{ id: "pr-2739" }],
+    }));
+    await add("Legacy rejection", `release-train-reject:${legacyTrainId}:pr-2729`);
+    await add("Foreign manifest", `release-train-reject:${foreignTrainId}:pr-2739`);
+    await add("Wrong lot", `release-train-reject:${legacyTrainId}:pr-9999`);
     await add("Pending reconciliation", "release-train-reconcile-intent:off-empty:event");
     await add("Unknown project", "release-train-guard-refusal:unknown:blocked");
 
     const [overview, attention] = await Promise.all([
       service.get_overview(null), service.attention_list({ status: "all" }),
     ]);
-    expect(overview.attentionSummary.open).toBe(5);
+    expect(overview.attentionSummary.open).toBe(7);
     expect(gitRunner).not.toHaveBeenCalled();
     expect(attention.items.filter(({ status }) => status === "open").map(({ title }) => title).sort())
-      .toEqual(["Pending reconciliation", "Unknown project", "auto-busy", "off-busy", "off-waiting"]);
+      .toEqual(["Foreign manifest", "Pending reconciliation", "Unknown project", "Wrong lot", "auto-busy", "off-busy", "off-waiting"]);
     const closed = attention.items.filter(({ status }) => status === "dismissed");
-    expect(closed.map(({ title }) => title).sort()).toEqual(["Old rejection", "off-empty"]);
+    expect(closed.map(({ title }) => title).sort()).toEqual(["Legacy rejection", "Old rejection", "off-empty"]);
     for (const { resolutionNote } of closed) expect(resolutionNote).toMatch(/off.*fila vazia/);
     expect((await service.attention_list({ status: "dismissed" })).items).toEqual(closed);
     const queuePath = join(trainRoot, entries["off-empty"].repoTargetHash, "state.json");

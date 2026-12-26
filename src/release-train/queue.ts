@@ -29,6 +29,7 @@ import {
   type ReleaseTrainGuardExecutionResult,
   type ReleaseTrainGuardStatus,
   type TrainDeliveryResult,
+  type TrainManifestPayload,
 } from "./executors";
 import type { PushActorDiagnostics } from "./push-actor";
 import { lookupRuntimeIntegrator } from "./integrator-resolver";
@@ -3515,6 +3516,7 @@ export function createReleaseTrainEngine(options: ReleaseTrainEngineOptions) {
       const local = loadRepoReleaseTrainFile(repo, { configSource: owner.configSource, gitRunner });
       return resolveEffectiveRepoConfig(owner, local).config.mode === "off";
     };
+    const rejections = [...openKeys].filter((key) => key.startsWith("release-train-reject:"));
     const registry = readRegistry();
     await Promise.all(Object.values(registry.entries).map(async (entry) => {
       const { projectId, repo, targetBranch } = entry;
@@ -3524,12 +3526,23 @@ export function createReleaseTrainEngine(options: ReleaseTrainEngineOptions) {
         || key.startsWith(`release-train-wait-timeout:${projectId}:`));
       const matchingKeys = (state: RepoQueueState | null) => [
         ...projectKeys,
-        ...(state?.emittedAttentionKeys ?? []).filter((key) =>
-          key.startsWith("release-train-reject:") && openKeys.has(key)),
+        ...rejections.filter((key) => {
+          if (state?.emittedAttentionKeys?.includes(key)) return true;
+          // Old refusal keys had no project and their emission ledger can be rotated away.
+          const match = /^release-train-reject:(tr-[0-9a-f]{12}):(.+)$/.exec(key);
+          if (!match) return false;
+          const [, trainId, lotId] = match;
+          const path = join(repoDir(repo, targetBranch), "manifests", `${trainId}.json`);
+          const manifest = readJsonIfExists<TrainManifestPayload>(path);
+          return manifest?.version === 1 && manifest.trainId === trainId && manifest.projectId === projectId
+            && manifest.repo === repo && manifest.targetBranch === targetBranch
+            && Array.isArray(manifest.lots) && manifest.lots.some((lot) => lot?.id === lotId);
+        }),
       ];
       try {
-        if (matchingKeys(readJsonIfExists<RepoQueueState>(queuePath)).length === 0) return;
+        if (projectKeys.length === 0 && rejections.length === 0) return;
         if (!(await isOff(entry))) return;
+        if (matchingKeys(readJsonIfExists<RepoQueueState>(queuePath)).length === 0) return;
 
         await withRepoLock(repo, targetBranch, async (lock) => {
           const state = readJsonIfExists<RepoQueueState>(queuePath);
