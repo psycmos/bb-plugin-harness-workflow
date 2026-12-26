@@ -1,3 +1,4 @@
+import { cargoProvenanceContract, cargoProvenanceHandlers } from "./src/server/cargo-provenance";
 import { createHash, randomUUID } from "node:crypto";
 import { execFile } from "node:child_process";
 import { constants, existsSync } from "node:fs";
@@ -8731,6 +8732,7 @@ export default async function plugin(bb: BbPluginApi) {
   });
   evaluateByRepoKey = evaluateReleaseTrainByRepoKey;
   await purgeMappedRoleOverrides();
+  bb.rpc.register(cargoProvenanceContract, cargoProvenanceHandlers(pluginDir), { experimental_discoverable: true });
   bb.rpc.register(rpcContract, handlers);
   const service = {
     ...handlers, checkGuard, diagnostics, purgeMappedRoleOverrides, deliveryRouting,

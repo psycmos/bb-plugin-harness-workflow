@@ -1,3 +1,4 @@
+import { CargoContracts } from "./CargoContracts";
 import { useId } from "react";
 import { Button } from "../../components/ui/button";
 import {
@@ -30,6 +31,7 @@ export function ParametersTab() {
   const { sections, parameters, findingsContract, securityInvariants, reset } = m.parametersAndContracts;
   return (
     <div className="min-h-0 flex-1 space-y-4 overflow-y-auto" data-testid="tab-parameters">
+      <CargoContracts />
       <form noValidate onSubmit={(event) => {
         event.preventDefault();
         if (!editor.disabled && !editor.invalid && editor.dirty) void editor.save();

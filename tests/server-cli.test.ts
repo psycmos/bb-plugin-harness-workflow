@@ -1,3 +1,4 @@
+import { cargoProvenanceContract } from "../src/server/cargo-provenance";
 import { execFile } from "node:child_process";
 import { createHash } from "node:crypto";
 import { chmod, link, lstat, mkdir, mkdtemp, readdir, readFile, rename, rm, stat, symlink, writeFile } from "node:fs/promises";
@@ -992,9 +993,10 @@ it("returns an empty Crew mirror when the SDK is unbound, listing fails or Crew 
   }
 });
 
-it("registers 70 RPCs and one CLI with the SDK, honors defaults and broadcasts mutations", async () => {
+it("registers the original 70 RPCs, five discoverable reads and one CLI with the SDK, honors defaults and broadcasts mutations", async () => {
   const { bb, harness } = createFakePluginHost({ settings: { defaultLocale: "pt", defaultGuardMode: "enforce" } });
   const registerCli = vi.spyOn(bb.cli, "register");
+  const registerRpc = vi.spyOn(bb.rpc, "register");
   const onDispose = vi.spyOn(bb, "onDispose");
   await plugin(bb);
   try {
@@ -1006,8 +1008,11 @@ it("registers 70 RPCs and one CLI with the SDK, honors defaults and broadcasts m
         expect.objectContaining({ name: "capacity", usage: expect.stringContaining("bb harness capacity status") }),
       ]),
     }));
-    expect(harness.registrations.rpcMethods).toEqual(Object.keys(rpcContract));
-    expect(harness.registrations.rpcMethods).toHaveLength(70);
+    expect(harness.registrations.rpcMethods).toEqual([...Object.keys(cargoProvenanceContract), ...Object.keys(rpcContract)]);
+    expect(Object.keys(rpcContract)).toHaveLength(70);
+    expect(registerRpc).toHaveBeenNthCalledWith(1, cargoProvenanceContract, expect.any(Object), { experimental_discoverable: true });
+    expect(registerRpc).toHaveBeenNthCalledWith(2, rpcContract, expect.any(Object));
+    await expect(harness.callRpc("cargos_intencoes", { texto: "fora do contrato" })).rejects.toThrow();
     expect(harness.registrations.rpcMethods).toEqual(expect.arrayContaining([
       "nodes_status",
       "nodes_config_get",
