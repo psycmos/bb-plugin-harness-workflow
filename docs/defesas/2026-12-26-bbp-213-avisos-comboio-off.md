@@ -1,6 +1,6 @@
 # BBP-213 · Fecho de avisos da porta desligada
 
-A leitura de Atenção e do Resumo reconcilia avisos de recusa, guarda ou espera de CI. A prova vem de uma fila registada, no alvo configurado, com modo efectivo `off`, sem lotes nem PRs à espera e sem entrega ou fusão em curso. Uma recusa antiga sem projecto na chave só fecha se a fila ainda tiver o recibo dessa chave. A nota de fecho identifica o projecto e o alvo.
+A leitura de Atenção e do Resumo reconcilia avisos de recusa, guarda ou espera de CI. A prova vem de uma fila registada, no alvo configurado, com modo efectivo `off`, sem lotes nem PRs à espera e sem entrega ou fusão em curso. Uma recusa antiga sem projecto na chave só fecha se a fila ainda tiver o recibo dessa chave ou se o manifesto persistido desse comboio confirmar o projecto, o repositório, o ramo e o lote exactos. A nota de fecho identifica o projecto e o alvo.
 
 O modo vem do limite definido pelo dono ou, se a fonte configurada for a árvore de trabalho, da configuração local validada. A leitura dispensa Git remoto e conserva avisos se a única indicação de modo desligado estiver numa referência remota por confirmar.
 
