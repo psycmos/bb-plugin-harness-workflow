@@ -188,6 +188,7 @@ const executionPolicyDefaults = {
   arbitroExtraVisits: 2, maxWorkerRetries: 4, maxReviewFallbacks: 2,
   defaultChunkMax: 4, defaultMaxRuns: 4, launchTimeoutSeconds: 180,
   baseMeasureBudgetSeconds: 600, baseLockWaitSeconds: 280, baseQueueMarginSeconds: 5,
+  harnessCliTimeoutSeconds: 10, harnessCliMaxKb: 1024,
   gcMinFreeGb: 100, gcMaxEffects: 20, gcPressureMaxEffects: 100,
   gcGraceMinutes: 20, gcPressureGraceMinutes: 5, gcPeriodicAgeHours: 24,
   diskPreemptiveCleanGb: 75, cleanExternalWorktreesOnIdle: true,
