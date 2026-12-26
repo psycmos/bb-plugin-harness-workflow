@@ -311,6 +311,7 @@ it.each([
   ["gcMaxEffects", 5, 50], ["gcPressureMaxEffects", 20, 200],
   ["gcGraceMinutes", 5, 120], ["gcPressureGraceMinutes", 1, 30], ["gcPeriodicAgeHours", 1, 168],
   ["intakeConfidenceMin", 0.3, 0.95],
+  ["harnessCliTimeoutSeconds", 1, 60], ["harnessCliMaxKb", 64, 8192],
 ] as const)("enforces the H5.4 bounds for %s", (key, min, max) => {
   const accepts = (value: number) => executionPolicySchema.safeParse({ ...DEFAULT_EXECUTION_POLICY, [key]: value }).success;
   expect(accepts(min)).toBe(true);

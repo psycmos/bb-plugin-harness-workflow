@@ -168,6 +168,24 @@ export const pt: Messages = {
           alerts: "Reconcilie um lançamento incerto antes de repetir.",
         },
       },
+      harnessCliTimeoutSeconds: {
+        section: "parallelGraphs", label: "Prazo de leitura da CLI do harness", unit: "s",
+        help: {
+          contract: "Limita a espera por um comando de leitura da CLI do harness.",
+          raise: "Deixa terminar leituras lentas sob carga.",
+          lower: "Dá uma leitura lenta como indisponível mais cedo.",
+          alerts: "Repare nos ecrãs que mostram a CLI do harness como indisponível.",
+        },
+      },
+      harnessCliMaxKb: {
+        section: "parallelGraphs", label: "Tecto de leitura da CLI do harness", unit: "KB",
+        help: {
+          contract: "Limita o tamanho da saída aceite de uma leitura da CLI do harness.",
+          raise: "Aceita respostas maiores do harness.",
+          lower: "Recusa mais cedo respostas demasiado grandes.",
+          alerts: "Repare nas leituras recusadas por excederem o tecto.",
+        },
+      },
       maxSlots: {
         section: "parallelGraphs", label: "Máximo de slots", unit: "slots",
         help: {
