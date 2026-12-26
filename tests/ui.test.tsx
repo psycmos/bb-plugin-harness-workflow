@@ -495,6 +495,47 @@ beforeEach(() => {
   cleanup();
 });
 
+it("liga as fichas e as quatro leituras aos separadores de produção", async () => {
+  const backend = createBackend();
+  const version = { path: "locais/fluxo/prompts/fixture.md", sha: "a".repeat(40), date: "2026-12-26" };
+  const handlers = {
+    cargos_fichas: vi.fn(() => ({ ref: version.sha, roles: [{
+      id: "director", name: "Director", type: "Papel", models: [], orders: [version], skills: [],
+      settings: [{ label: "Prazo do Director", path: "locais/fluxo/definicoes-cargos.json", value: 17 }],
+    }] })),
+    cargos_intencoes: vi.fn(() => ({ release: version.sha, value: {
+      ok: true, ficheiro: "docs/intencoes/fixture.md", entradas: [{
+        id: "fixture", titulo: "Intenção de ensaio", ambito: "global", inicio: "2026-12-23", fim: "ate-eu-dizer",
+        texto: "Texto de ensaio", naoFazer: "", ponteiro: "", estado: "activa",
+      }],
+    } })),
+    cargos_ordens: vi.fn(() => ({ ref: version.sha, orders: [{ ...version, title: "Ordem de ensaio", text: "Texto da ordem de ensaio" }] })),
+    cargos_skills: vi.fn(() => ({
+      release: version.sha, manifest: "skills.txt", skills: [{ id: "tdd", status: "difere" }],
+    })),
+    cargos_tectos: vi.fn(() => ({ ref: version.sha, projects: [{
+      project: "Projecto de ensaio", suite: null,
+      entry: { label: "Entrada", path: "entryGate", value: { maxCodeFilesPerUnit: 3 } },
+      composite: { label: "Composto", path: "compositeGate", value: { timeoutMs: 300 } },
+    }] })),
+  };
+  Object.assign(backend.tracked, handlers);
+  const view = await mount(backend);
+  openTab(view, "team");
+  expect(await view.findByText("Prazo do Director")).toBeInTheDocument();
+  expect(view.getByText(new RegExp(version.path))).toBeInTheDocument();
+  expect(handlers.cargos_fichas).toHaveBeenCalledWith(null);
+  openTab(view, "parameters");
+  expect(await view.findByText("Intenção de ensaio")).toBeInTheDocument();
+  expect(view.getByText("2026-12-23")).toBeInTheDocument();
+  expect(await view.findByText("Ordem de ensaio")).toBeInTheDocument();
+  expect(await view.findByText("A cópia do plugin difere do harness")).toBeInTheDocument();
+  expect(await view.findByText("Projecto de ensaio")).toBeInTheDocument();
+  for (const method of [handlers.cargos_intencoes, handlers.cargos_ordens, handlers.cargos_skills, handlers.cargos_tectos]) {
+    expect(method).toHaveBeenCalledWith(null);
+  }
+});
+
 describe("Parameters & Contracts", () => {
   const labels = en.parametersAndContracts;
   const findings = labels.parameters.maxWorkerFindingsPerUnit;

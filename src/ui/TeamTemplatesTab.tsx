@@ -1,3 +1,4 @@
+import { CargoCards } from "./CargoCards";
 import { useCallback, useId, useState } from "react";
 import { useRpc } from "@get-bb/plugin-sdk/app";
 import type { rpcContract } from "../../server";
@@ -510,6 +511,7 @@ export function TeamTemplatesTab({ roleSkills }: { roleSkills?: RoleSkillsContro
         </table>
         <p className="px-4 pb-3 text-xs text-muted-foreground">{m.teamAndTemplates.manualFirstMateWarning}</p>
       </Panel>
+      <CargoCards roleSkills={roleSkills} />
       <TeamRoleSkillsSection locale={locale} m={m} controller={roleSkills} />
       {guideOpen ? (
         <RoleGuideModal

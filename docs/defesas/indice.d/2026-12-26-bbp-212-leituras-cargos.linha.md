@@ -1,0 +1,1 @@
+- [BBP-212 — Proveniência das fichas e dos parâmetros](../2026-12-26-bbp-212-leituras-cargos.md)
