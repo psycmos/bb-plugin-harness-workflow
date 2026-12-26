@@ -1,3 +1,4 @@
+import { execFileSync } from "node:child_process";
 import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -466,9 +467,10 @@ describe("domain isolation in Release Train window and queue", () => {
     expect(idleDecision.batch.map((l) => l.id)).toEqual(["a1", "a2"]);
   });
 
-  it("rejects cross-domain lot ingestion when project routing pins a domain and isolates queue status/flush by domain", async () => {
+  it("RT1 rejects cross-domain lot ingestion when project routing pins a domain and isolates queue status/flush by domain", async () => {
     const storageDir = makeTempDir("rt-domain-store-");
     const repo = makeTempDir("rt-domain-repo-");
+    execFileSync("git", ["init", "-q", "-b", "main"], { cwd: repo });
     const routingStore = createDefaultDeliveryRoutingStore();
     routingStore.projects["proj-commerce"] = ProjectDeliveryRoutingSchema.parse({
       domain: "commerce",
@@ -546,9 +548,10 @@ describe("domain isolation in Release Train window and queue", () => {
     expect(evalRes.delivery?.status).toBe("delivered");
   });
 
-  it("isolates multi-domain lots inside a shared unpinned queue on flushNow", async () => {
+  it("RT2 isolates multi-domain lots inside a shared unpinned queue on flushNow", async () => {
     const storageDir = makeTempDir("rt-multi-dom-store-");
     const repo = makeTempDir("rt-multi-dom-repo-");
+    execFileSync("git", ["init", "-q", "-b", "main"], { cwd: repo });
     const deliveredBatches: string[][] = [];
 
     const engine = createReleaseTrainEngine({
@@ -609,9 +612,10 @@ describe("domain isolation in Release Train window and queue", () => {
     expect(deliveredBatches).toEqual([["d1-lot"], ["d2-lot"]]);
   });
 
-  it("parks package-install train in guard-blocked while active jobs run and delivers once drained", async () => {
+  it("RT3 parks package-install train in guard-blocked while active jobs run and delivers once drained", async () => {
     const storageDir = makeTempDir("rt-pkg-park-store-");
     const repo = makeTempDir("rt-pkg-park-repo-");
+    execFileSync("git", ["init", "-q", "-b", "main"], { cwd: repo });
     let activeJobsCount = 2;
 
     const engine = createReleaseTrainEngine({
