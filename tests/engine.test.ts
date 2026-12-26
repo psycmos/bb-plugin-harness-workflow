@@ -118,7 +118,7 @@ describe("model catalog", () => {
       "balanced", "quality", "economy", "solo-fast",
     ]);
     expect(DEFAULT_ROLE_GUIDE.map(({ id }) => id)).toEqual([
-      "firstMate", "coordinator", "integrator", "reviewer", "worker", "triager", "arbiter",
+      "firstMate", "coordinator", "integrator", "reviewer", "worker", "triager", "arbiter", "director", "planner",
     ]);
     expect(DEFAULT_ROLE_GUIDE.filter(({ manualOnly }) => manualOnly).map(({ id }) => id))
       .toEqual(["firstMate"]);

@@ -555,9 +555,11 @@ export function mergeDynamicModels(
   return [...merged.values()];
 }
 
-export type RolePolicy = Record<Exclude<RoleId, "firstMate">, CatalogModel>;
+type ConfigurableRole = "director" | "planner";
+export type RolePolicy = Record<Exclude<RoleId, "firstMate" | ConfigurableRole>, CatalogModel>
+  & Partial<Record<ConfigurableRole, CatalogModel>>;
 
-const teamRoles = roleIdSchema.exclude(["firstMate"]).options;
+const teamRoles = roleIdSchema.exclude(["firstMate", "director", "planner"]).options;
 const classPreference: Record<ModelClass, readonly ModelClass[]> = {
   fast: ["fast", "balanced", "frontier"],
   balanced: ["balanced", "frontier", "fast"],
@@ -659,6 +661,10 @@ export function getEffectiveRolePolicy(
     const entry = models.get(modelId);
     if (!entry) throw new Error(`Model unavailable for ${role}: ${modelId}`);
     policy[role] = entry;
+  }
+  for (const role of ["director", "planner"] as const) {
+    const id = overrides[role] ?? template.roles[role];
+    if (id !== undefined) policy[role] = models.get(id);
   }
   return policy;
 }

@@ -221,7 +221,9 @@ describe("effectiveCascades", () => {
   it("falls back to the seed with source seed and the stored revision", () => {
     const result = effectiveCascades({ cascadeRevision: 3 }, template, arbitrary, scheduling);
     expect(result).toMatchObject({ source: "seed", revision: 3 });
-    expect(result.cascades).toEqual(seedCascades(template, arbitrary, scheduling));
+    expect(result.cascades).toEqual({
+      ...seedCascades(template, arbitrary, scheduling), director: [], planner: [], reviewerSubstitutes: [],
+    });
   });
   it("reports invalid stored cascades without falling back to the seed", () => {
     const result = effectiveCascades({ cascadesInvalid: true, cascadeRevision: 2 }, template, arbitrary, scheduling);

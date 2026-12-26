@@ -1,7 +1,10 @@
 import { useState } from "react";
 import { Button } from "../../components/ui/button";
 import {
+  MAX_CASCADE_ENTRIES,
   moveEntry,
+  isConfigurableRoleCascade,
+  requiresReviewTiers,
   toggleEntry,
   updateEntry,
   type CascadeEntry,
@@ -50,7 +53,7 @@ export const isEligibleForCascadeList = (model: CatalogModelLike, list: CascadeL
   if (!isCodingModelLike(model)) return false;
   const { tiers, reviewerTiers } = model as Partial<CatalogModel>;
   if (tiers === undefined || reviewerTiers === undefined) return true;
-  return list === "reviewerCascade" ? reviewerTiers.length > 0 : tiers.length > 0;
+  return isConfigurableRoleCascade(list) || (requiresReviewTiers(list) ? reviewerTiers.length > 0 : tiers.length > 0);
 };
 
 const exportable = (entries: readonly ViewCascadeEntry[]): CascadeEntry[] =>
@@ -109,6 +112,12 @@ export function CascadeEditor({
     ? poolCapacity.pools.map(({ poolKey, usedPercent }) => [poolKey, usedPercent]) : []);
   const byId = new Map(models.map((model) => [model.id, model]));
   const pool = selectableModels ?? models;
+  const sections = [
+    ...LISTS.map(({ list, title }) => ({ list, heading: labels[title] })),
+    { list: "director", heading: pt ? "Sucessão do Director" : "Director succession" },
+    { list: "planner", heading: pt ? "Planeador" : "Planner" },
+    { list: "reviewerSubstitutes", heading: pt ? "Substitutos do revisor" : "Reviewer substitutes" },
+  ] satisfies { list: CascadeList; heading: string }[];
   const hasActiveReserve = cascades.reserveCascade.some(({ enabled }) => enabled);
 
   return (
@@ -118,12 +127,15 @@ export function CascadeEditor({
       action={<Button type="button" variant="outline" size="sm" disabled={busy} onClick={onReset}>{labels.resetSeed}</Button>}
     >
       <div className="grid gap-4 @3xl:grid-cols-3" data-testid="cascade-editor">
-        {LISTS.map(({ list, title }) => {
-          const entries = cascades[list];
+        {sections.map(({ list, heading }) => {
+          const entries = cascades[list] ?? [];
           const present = new Set(entries.map(({ modelId }) => modelId));
+          if (list === "reviewerSubstitutes") {
+            for (const { modelId } of cascades.reviewerCascade) present.add(modelId);
+          }
           const addable = pool.filter((model) => isEligibleForCascadeList(model, list) && !present.has(model.id));
-          const picked = chosen[list] ?? "";
-          const heading = labels[title];
+          const chosenId = chosen[list];
+          const picked = addable.some(({ id }) => id === chosenId) ? chosenId ?? "" : "";
           const hasActive = entries.some(({ enabled }) => enabled);
           const showDestructiveNoActive = !hasActive && (
             list === "reviewerCascade" || (list === "workerCascade" && !hasActiveReserve)
@@ -165,6 +177,9 @@ export function CascadeEditor({
                         ) : null}
                       </span>
                       {model ? <Badge>{model.lab}</Badge> : <Badge tone="high">{labels.unknownModel}</Badge>}
+                      {list === "reviewerSubstitutes" && entry.enabled ? (
+                        <Badge>{pt ? "Substituto" : "Substitute"}</Badge>
+                      ) : null}
                       <select
                         aria-label={`${labels.reasoningEffort}: ${name}`}
                         className={compactSelectClass}
@@ -212,7 +227,7 @@ export function CascadeEditor({
                   <option value="">{addable.length === 0 ? allModelsAddedLabel : labels.chooseModel}</option>
                   {addable.map((model) => <option key={model.id} value={model.id}>{model.label} ({model.provider}) · {model.lab}</option>)}
                 </select>
-                <Button type="button" variant="outline" size="sm" disabled={busy || picked === "" || entries.length >= 24}
+                <Button type="button" variant="outline" size="sm" disabled={busy || picked === "" || entries.length >= MAX_CASCADE_ENTRIES}
                   aria-label={`${labels.addModel}: ${heading}`}
                   onClick={() => {
                     onSave(list, [...exportable(entries), { modelId: picked, enabled: true }]);

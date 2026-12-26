@@ -609,7 +609,7 @@ it("merges dynamic models and falls back only for unavailable catalog overrides"
     const { service } = setup({ listPlugins: async () => [], listProviderModels: async () => discovered }, { roleCatalogPath: catalogPath, runtimeTtlMs: 0 });
     const base = await service.team_get(null);
     expect(base.templates).toHaveLength(4);
-    expect(base.roleGuide).toHaveLength(7);
+    expect(base.roleGuide).toHaveLength(9);
     expect(base.models).toContainEqual(expect.objectContaining({ id: mockModel.id, dynamic: true }));
     expect(base.roleOverrides.worker).toBe(mockModel.id);
     expect(base.effectivePolicy.worker.id).toBe(mockModel.id);
@@ -993,7 +993,7 @@ it("returns an empty Crew mirror when the SDK is unbound, listing fails or Crew 
   }
 });
 
-it("registers the original 70 RPCs, five discoverable reads and one CLI with the SDK, honors defaults and broadcasts mutations", async () => {
+it("registers the 71 RPCs, five discoverable reads and one CLI with the SDK, honors defaults and broadcasts mutations", async () => {
   const { bb, harness } = createFakePluginHost({ settings: { defaultLocale: "pt", defaultGuardMode: "enforce" } });
   const registerCli = vi.spyOn(bb.cli, "register");
   const registerRpc = vi.spyOn(bb.rpc, "register");
@@ -1009,11 +1009,13 @@ it("registers the original 70 RPCs, five discoverable reads and one CLI with the
       ]),
     }));
     expect(harness.registrations.rpcMethods).toEqual([...Object.keys(cargoProvenanceContract), ...Object.keys(rpcContract)]);
-    expect(Object.keys(rpcContract)).toHaveLength(70);
+    expect(Object.keys(rpcContract)).toHaveLength(71);
+    expect(Object.keys(cargoProvenanceContract)).toHaveLength(5);
     expect(registerRpc).toHaveBeenNthCalledWith(1, cargoProvenanceContract, expect.any(Object), { experimental_discoverable: true });
     expect(registerRpc).toHaveBeenNthCalledWith(2, rpcContract, expect.any(Object));
     await expect(harness.callRpc("cargos_intencoes", { texto: "fora do contrato" })).rejects.toThrow();
     expect(harness.registrations.rpcMethods).toEqual(expect.arrayContaining([
+      "waves_get",
       "nodes_status",
       "nodes_config_get",
       "nodes_config_upsert",
@@ -5152,6 +5154,68 @@ it("serves the seed cascades by default without persisting them", async () => {
   for (const list of Object.values(cli.cascades) as Array<Array<Record<string, unknown>>>) {
     for (const entry of list) expect(Object.keys(entry).sort()).toEqual(["enabled", "modelId"]);
   }
+});
+
+it("stores the Director and Planner models and exports their ordered cascades and reviewer substitutes", async () => {
+  const { kv, run, service } = cliFixture([]);
+  const director = cascadeModelIds.sonnet;
+  const planner = "codex/gpt-6.3-astra";
+  await service.team_set_override({ role: "director", modelId: director });
+  await service.team_set_override({ role: "planner", modelId: planner });
+
+  for (const [list, set] of [
+    ["director", director],
+    ["planner", `${planner},${director}:off`],
+    ["reviewer", planner],
+  ]) {
+    expect(await run(["templates", "cascade", list, "--set", set], true)).toMatchObject({ exitCode: 0 });
+  }
+
+  const readStoredTeam = () => createHarnessStore(kv).getTeam();
+  const original = (await readStoredTeam()).cascades!;
+  const expectOriginalCascades = async () => {
+    const current = (await readStoredTeam()).cascades!;
+    for (const list of ["reviewerCascade", "workerCascade", "reserveCascade"] as const) {
+      expect(JSON.stringify(current[list])).toBe(JSON.stringify(original[list]));
+    }
+  };
+
+  const disabled = cascadeModelIds.opus;
+  expect(await run(["templates", "cascade", "substitutes", "--set", `${director},${disabled}:off`], true))
+    .toMatchObject({ exitCode: 0 });
+  const stored = await readStoredTeam();
+  expect(stored.roleOverrides).toMatchObject({ director, planner });
+  expect(stored.cascades?.reviewerSubstitutes).toEqual([
+    { modelId: director, enabled: true }, { modelId: disabled, enabled: false },
+  ]);
+  await expectOriginalCascades();
+
+  for (const set of [planner, `${planner}:off`]) {
+    expect(await run(["templates", "cascade", "substitutes", "--set", set], true)).toMatchObject({
+      exitCode: 1, stderr: expect.stringContaining("já está na cascata do revisor"),
+    });
+    expect(await readStoredTeam()).toEqual(stored);
+  }
+  const team = rpcContract.team_get.output.parse(await service.team_get(null));
+  expect(team.effectivePolicy).toMatchObject({ director: { id: director }, planner: { id: planner } });
+  expect(team.roleGuide.map(({ id }) => id)).toEqual(expect.arrayContaining(["director", "planner"]));
+  const result = await run(["templates"], true);
+  expect(result.exitCode).toBe(0);
+  expect(JSON.parse(result.stdout!)).toMatchObject({
+    roleOverrides: { director, planner },
+    cascades: {
+      director: [{ modelId: director, enabled: true }],
+      planner: [{ modelId: planner, enabled: true }, { modelId: director, enabled: false }],
+      reviewerSubstitutes: [director],
+    },
+  });
+  expect(await run(["templates", "cascade", "substitutes", "--set", ""], true)).toMatchObject({ exitCode: 0 });
+  await expectOriginalCascades();
+  for (const list of ["director", "planner"]) {
+    expect(await run(["templates", "cascade", list, "--set", ""], true)).toMatchObject({ exitCode: 0 });
+  }
+  expect(Object.keys((await createHarnessStore(kv).getTeam()).cascades!).sort())
+    .toEqual(["reserveCascade", "reviewerCascade", "workerCascade"]);
 });
 
 it("sets and resets cascades with a monotonic revision and optimistic conflict detection", async () => {

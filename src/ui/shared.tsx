@@ -106,7 +106,7 @@ type Method<I, O> = { readonly input: TypeOnlySchema<I>; readonly output: TypeOn
 
 export type OverrideRoleId = Exclude<RoleId, "firstMate">;
 export type RolePolicy = Record<OverrideRoleId, string>;
-export type EffectivePolicy = Record<OverrideRoleId, CatalogModelLike>;
+export type EffectivePolicy = Partial<Record<OverrideRoleId, CatalogModelLike>>;
 export interface CatalogModelLike {
   id: string;
   provider: string;
@@ -556,7 +556,7 @@ export function useHarnessRpc() {
 export type RpcClient = ReturnType<typeof useHarnessRpc>;
 
 export const ROLES: readonly RoleId[] = [
-  "firstMate", "coordinator", "integrator", "reviewer", "worker", "triager", "arbiter",
+  "firstMate", "coordinator", "integrator", "reviewer", "worker", "triager", "arbiter", "director", "planner",
 ];
 export const PACK_IDS: readonly GuardRulePackId[] = [
   "destructive-fs", "git-safety", "secrets-exfiltration", "database-irreversible", "plugin-runtime-safety", "harness-discipline",

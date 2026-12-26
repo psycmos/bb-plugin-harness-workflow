@@ -206,4 +206,20 @@ export const DEFAULT_ROLE_GUIDE: readonly RoleGuideEntry[] = [
     recommendation: text("Use a strong reasoning model with access to the evidence and acceptance criteria.", "Escolha um modelo com forte capacidade de raciocínio e acesso à evidência e aos critérios de aceitação."),
     guarantees: text("The role policy identifies the model selected for arbitration.", "A política de papéis identifica o modelo seleccionado para a arbitragem."),
   },
+  {
+    id: "director", order: 8,
+    title: text("Request Director", "Director"),
+    subtitle: text("Keeps the request context", "Guarda o contexto do pedido"),
+    responsibility: text("The request thread is its Director.", "O Director é a thread onde nasceu o pedido."),
+    recommendation: text("Choose the model and cascade for a successor.", "Escolha o modelo e a cascata para um sucessor."),
+    guarantees: text("The Task identifies the current Director.", "A Task identifica o Director actual."),
+  },
+  {
+    id: "planner", order: 9,
+    title: text("Planner", "Planeador"),
+    subtitle: text("Turns the Task into a plan", "Transforma a Task num plano"),
+    responsibility: text("Prepares the plan and sends questions to the Director.", "Prepara o plano e envia as dúvidas ao Director."),
+    recommendation: text("Choose a model that can check scope and dependencies.", "Escolha um modelo capaz de verificar o âmbito e as dependências."),
+    guarantees: text("Planning questions go to the request Director.", "As dúvidas de planeamento seguem para o Director do pedido."),
+  },
 ];

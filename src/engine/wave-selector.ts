@@ -13,17 +13,21 @@ import {
 const wrappedPlanSchema = z.strictObject({ planContract: planContractSchema });
 const yamlFence = /^[ \t]{0,3}((`|~)\2{2,})[ \t]*([^\r\n]*)\r?\n([\s\S]*?)^[ \t]{0,3}\1\2*[ \t]*\r?$/gm;
 
-export function parsePlanContract(markdownOrYaml: string): PlanContract {
+export function parsePlanDocument(markdownOrYaml: string): unknown {
   const contracts = Array.from(markdownOrYaml.matchAll(yamlFence))
     .filter(([, , , language, content]) =>
-      /^ya?ml$/i.test(language.trim()) && /^[ \t]*planContract[ \t]*:/m.test(content),
+      /^(?:ya?ml|json)$/i.test(language.trim()) && /^[ \t]*(?:planContract|"planContract"|'planContract')[ \t]*:/m.test(content),
     );
   if (contracts.length > 1) {
     throw new Error("Markdown contains more than one planContract block");
   }
 
   const source = contracts[0]?.[4] ?? markdownOrYaml;
-  const document: unknown = parse(source, { version: "1.2" });
+  return parse(source, { version: "1.2" });
+}
+
+export function parsePlanContract(markdownOrYaml: string): PlanContract {
+  const document = parsePlanDocument(markdownOrYaml);
   if (typeof document === "object" && document !== null && Object.hasOwn(document, "planContract")) {
     return wrappedPlanSchema.parse(document).planContract;
   }

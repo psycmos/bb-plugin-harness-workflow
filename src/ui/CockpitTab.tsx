@@ -1,3 +1,7 @@
+import { useEffect, useState } from "react";
+import { useBbNavigate, useRpc } from "@get-bb/plugin-sdk/app";
+import type { z } from "zod";
+import type { rpcContract } from "../../server";
 import { CAPACITY_GIB_BYTES } from "../engine/capacity-policy";
 import { getMessages, type Locale, type Messages } from "../i18n/index";
 import { Button } from "../../components/ui/button";
@@ -242,6 +246,75 @@ function NodeCard({ node, locale, m }: { node: NodeRuntimeStatus; locale: Locale
   );
 }
 
+type WavesRpc = Pick<typeof rpcContract, "waves_get">;
+type WavesResult = z.output<WavesRpc["waves_get"]["output"]>;
+
+const routeReasons = {
+  owner_cascades_invalid: ["A cascata guardada é inválida.", "The saved cascade is invalid."],
+  owner_cascade_empty: ["A cascata do revisor está vazia.", "The reviewer cascade is empty."],
+  owner_templates_unavailable: ["A configuração da equipa está indisponível.", "Team settings are unavailable."],
+  no_enabled_cross_lab_reviewer: ["Nenhum revisor activo de outro laboratório está disponível.", "No enabled reviewer from another lab is available."],
+  no_compatible_cross_lab_lot_reviewer: ["Nenhum revisor de outro laboratório é elegível para o lote.", "No reviewer from another lab is eligible for the lot."],
+  pool_locked_or_unavailable: ["A pool está bloqueada ou indisponível.", "The pool is locked or unavailable."],
+  live_catalog_unavailable: ["O catálogo de modelos está indisponível.", "The live model catalogue is unavailable."],
+} as const;
+
+function WavePanel({ locale, m, revision, refresh }: { locale: Locale; m: Messages; revision: unknown; refresh: number }) {
+  const rpc = useRpc<WavesRpc>();
+  const navigate = useBbNavigate();
+  const [result, setResult] = useState<WavesResult | null>(null);
+  const pt = locale === "pt";
+
+  useEffect(() => {
+    let active = true;
+    Promise.resolve().then(() => rpc.call("waves_get", null)).then(
+      (value) => { if (active) setResult(value); },
+      () => { if (active) setResult({ available: false, waves: [] }); },
+    );
+    return () => { active = false; };
+  }, [rpc, revision, refresh]);
+
+  return (
+    <Panel title={m.overview.parallelGraphs}>
+      {result === null ? <EmptyState>{m.common.loading}</EmptyState> : !result.available ? (
+        <EmptyState>{m.common.unavailable}</EmptyState>
+      ) : result.waves.length === 0 ? <EmptyState>{m.overview.parallelGraphsEmpty}</EmptyState> : (
+        <ul className="space-y-2" aria-label={m.overview.parallelGraphs}>
+          {result.waves.map(({ runId, status, taskKey, directorThreadId, reviewRoute }) => {
+            const reason = reviewRoute?.motivo;
+            const translated = reason && Object.hasOwn(routeReasons, reason)
+              ? routeReasons[reason as keyof typeof routeReasons][pt ? 0 : 1] : reason;
+            const pool = reviewRoute?.estadoDaPool;
+            return (
+              <li key={runId} className="rounded-md border border-border p-3 text-sm">
+                <div className="flex flex-wrap items-center gap-2">
+                  {taskKey ? <strong>{taskKey}</strong> : null}
+                  <code>{runId}</code>
+                  {status === "running" || status === "waiting-human" ? <Badge>{m.overview.graphRunStatus[status]}</Badge> : null}
+                </div>
+                {directorThreadId ? (
+                  <Button variant="link" size="sm" className="px-0" onClick={() => navigate.toThread(directorThreadId)}>
+                    {pt ? "Director do pedido" : "Request Director"} · {directorThreadId}
+                  </Button>
+                ) : null}
+                <p>
+                  <strong>{pt ? "Rota do revisor" : "Reviewer route"}</strong>
+                  {reviewRoute?.degrau != null ? ` · ${pt ? "Degrau" : "Step"} ${reviewRoute.degrau}` : null}
+                  {reviewRoute?.status === "estacionado" ? ` · ${pt ? "Em espera" : "Waiting"}` : null}
+                  {" · "}{translated ?? (pt ? "Sem rota registada" : "No recorded route")}
+                </p>
+                {pool ? <p className="text-xs text-muted-foreground">
+                  {pool.poolKey} · Quota {formatPct(pool.usedPercent)} · {pt ? "Reserva" : "Reserve"} {formatPct(pool.hardReservePercent)}
+                </p> : null}
+              </li>
+            );
+          })}
+        </ul>
+      )}
+    </Panel>
+  );
+}
+
 function CockpitContent({
   capacityAdapter,
   nodesAdapter,
@@ -258,6 +331,7 @@ function CockpitContent({
   const harness = useOptionalHarness();
   const capacity = useHostCapacity(capacityAdapter);
   const nodesState = useNodesStatus(nodesAdapter);
+  const [waveRefresh, setWaveRefresh] = useState(0);
 
   const nodes = nodesState.nodes ?? [];
   const connectedNodes = nodes.filter((node) => node.connectionState === "connected").length;
@@ -272,6 +346,7 @@ function CockpitContent({
       capacity.refresh();
     }
     nodesState.refresh();
+    setWaveRefresh((value) => value + 1);
     releaseTrain?.refresh();
   };
 
@@ -336,6 +411,7 @@ function CockpitContent({
         </div>
       </section>
 
+      {harness ? <WavePanel locale={locale} m={m} revision={harness.overview?.activeGraphRuns} refresh={waveRefresh} /> : null}
       <HostCapacityPanel adapter={capacityAdapter} locale={locale} messages={m} />
 
       <div className="grid min-h-0 grid-cols-1 gap-4 @4xl:grid-cols-2">

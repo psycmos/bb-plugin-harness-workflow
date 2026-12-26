@@ -180,7 +180,8 @@ export function TeamTemplatesTab({ roleSkills }: { roleSkills?: RoleSkillsContro
   const models = allModels.filter((model) => isCodingModelLike(model) || currentRoleModelIds.has(model.id));
   const catalogModels = models.filter((model) => model.dynamic !== true);
   const dynamicModels = models.filter((model) => model.dynamic === true);
-  const modelOptions = (entries: typeof models) => entries.map((model) => (
+  const roleCascadeOptions = cascadeState?.cascadeSelectableModels ?? models;
+  const modelOptions = (entries: readonly CatalogModelLike[]) => entries.map((model) => (
     <option key={model.id} value={model.id}>{modelLabel(model, locale)}</option>
   ));
   const templateDefaultLabel = t("Template default", "Omissão do template");
@@ -414,6 +415,7 @@ export function TeamTemplatesTab({ roleSkills }: { roleSkills?: RoleSkillsContro
               const defaultId = activeTemplate?.roles[roleId as OverrideRoleId] ?? null;
               const currentId = override ?? defaultId;
               const current = team?.models.find((model) => model.id === currentId);
+              const hasOwnCascade = roleId === "director" || roleId === "planner";
               const isManual = roleId === "firstMate" || entry.manualOnly === true;
               const isCatalogManaged = !isManual && hasReadOnlyCatalog && CATALOG_MANAGED_ROLES.has(roleId as OverrideRoleId);
               return (
@@ -438,7 +440,8 @@ export function TeamTemplatesTab({ roleSkills }: { roleSkills?: RoleSkillsContro
                       </button>
                       <div className="min-w-0 break-words [overflow-wrap:anywhere]">
                         <div className="font-medium">{pick(locale, entry.title)}</div>
-                        <div className="text-xs text-muted-foreground">{roleId}</div>
+                        <div className="text-xs text-muted-foreground">{roleId === "director"
+                          ? t("Successor model", "Modelo para a sucessão") : roleId}</div>
                       </div>
                     </div>
                   </td>
@@ -459,12 +462,13 @@ export function TeamTemplatesTab({ roleSkills }: { roleSkills?: RoleSkillsContro
                         className={selectClass}
                         value={currentId ?? ""}
                         disabled={busy !== null}
-                        onChange={(event) => setOverride(roleId as OverrideRoleId, event.target.value)}
+                        onChange={(event) => setOverride(roleId as OverrideRoleId, event.target.value || null)}
                       >
-                        {currentId !== null && current === undefined ? (
+                        {hasOwnCascade ? <option value="">{t("No model selected", "Sem modelo escolhido")}</option> : null}
+                        {currentId !== null && (current === undefined || (hasOwnCascade && !roleCascadeOptions.some(({ id }) => id === currentId))) ? (
                           <option value={currentId}>{currentId}</option>
                         ) : null}
-                        {catalogModels.length > 0 && dynamicModels.length > 0 ? (
+                        {hasOwnCascade ? modelOptions(roleCascadeOptions) : catalogModels.length > 0 && dynamicModels.length > 0 ? (
                           <>
                             <optgroup label={t("Catalog", "Catálogo")}>{modelOptions(catalogModels)}</optgroup>
                             <optgroup label={t("ACP / Dynamic", "ACP / Dinâmico")}>{modelOptions(dynamicModels)}</optgroup>

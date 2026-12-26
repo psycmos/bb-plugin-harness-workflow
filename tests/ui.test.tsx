@@ -725,7 +725,7 @@ describe("Modern Web Guidance responsive layout", () => {
     expect(table).toHaveClass("block", "@3xl:table");
     expect(table.querySelector("thead")).toHaveClass("sr-only", "@3xl:not-sr-only");
     const selects = within(table).getAllByRole("combobox");
-    expect(selects).toHaveLength(6);
+    expect(selects).toHaveLength(8);
     const catalog = within(selects[0]).getByRole("group", { name: "Catalog" });
     const dynamic = within(selects[0]).getByRole("group", { name: "ACP / Dynamic" });
     expect(within(catalog).getAllByRole("option")).toHaveLength(baseModels.length);
@@ -1354,7 +1354,7 @@ describe("Team & Templates", () => {
     const panel = view.getByRole("tabpanel");
     await within(panel).findByText("Balanced");
     const selects = within(panel).getAllByRole("combobox").filter((select) => select.getAttribute("aria-label")?.startsWith("Select a model"));
-    expect(selects).toHaveLength(6);
+    expect(selects).toHaveLength(8);
     const dynamicOption = within(selects[1]).getByRole("option", { name: /Local agent.*ACP \/ Dynamic/ }) as HTMLOptionElement;
     expect(dynamicOption.value).toBe("acp/local-agent");
     const title = (id: string) => roleGuide.find((entry) => entry.id === id)?.title.en ?? "";
@@ -1423,7 +1423,38 @@ describe("Team & Templates", () => {
     fireEvent.click(within(panel).getByRole("button", { name: "Abrir o guia de papéis" }));
     expect(await view.findByRole("dialog")).toBeInTheDocument();
     for (const entry of roleGuide) expect(within(view.getByRole("dialog")).getByRole("button", { name: entry.title.pt })).toBeInTheDocument();
-    expect(roleGuide).toHaveLength(7);
+    expect(roleGuide).toHaveLength(9);
+  });
+
+  it("edits the Planner model and marks an enabled reviewer substitute", async () => {
+    const model = templates[0].roles.reviewer;
+    const substitute = templates[0].roles.integrator;
+    const backend = createBackend({
+      catalog: { state: "ok", error: null },
+      storedCascades: {
+        ...seedCascades(templates[0], models, H4_SCHEDULING_DEFAULTS),
+        reviewerCascade: [{ modelId: model, enabled: false }],
+      },
+    });
+    const view = await mount(backend);
+    openTab(view, "team");
+    const table = await view.findByRole("table");
+    const planner = within(table).getByText("Planner", { exact: true }).closest("tr")!;
+    fireEvent.change(within(planner).getByRole("combobox"), { target: { value: model } });
+    await waitFor(() => expect(backend.calls).toContainEqual({
+      method: "team_set_override", input: { role: "planner", modelId: model },
+    }));
+
+    const substitutes = view.getByRole("region", { name: "Reviewer substitutes" });
+    const selector = within(substitutes).getByRole("combobox") as HTMLSelectElement;
+    expect(Array.from(selector.options, ({ value }) => value)).not.toContain(model);
+    fireEvent.change(selector, { target: { value: substitute } });
+    fireEvent.click(within(substitutes).getByRole("button", { name: /Reviewer substitutes/ }));
+    await within(substitutes).findByText("Substitute", { exact: true });
+    expect(backend.calls).toContainEqual({
+      method: "team_set_cascade",
+      input: expect.objectContaining({ list: "reviewerSubstitutes", entries: [{ modelId: substitute, enabled: true }] }),
+    });
   });
 
   describe("HAR-358/359 Git catalog read-only roles and status", () => {
@@ -1432,8 +1463,12 @@ describe("Team & Templates", () => {
       const view = await mount(backend);
       openTab(view, "team");
       const table = await view.findByRole("table");
-      expect(within(table).queryAllByRole("combobox")).toHaveLength(0);
-      expect(within(table).queryAllByRole("button", { name: "Reset" })).toHaveLength(0);
+      expect(within(table).getAllByRole("combobox")).toHaveLength(2);
+      for (const role of ["Request Director", "Planner"]) {
+        const row = within(table).getByText(role, { exact: true }).closest("tr")!;
+        expect((within(row).getByRole("combobox") as HTMLSelectElement).disabled).toBe(false);
+      }
+      expect(within(table).getAllByRole("button", { name: "Reset" })).toHaveLength(2);
       expect(view.getByText(/Git model catalog: ok/)).toBeInTheDocument();
 
       const title = (id: string) => roleGuide.find((entry) => entry.id === id)?.title.en ?? "";
