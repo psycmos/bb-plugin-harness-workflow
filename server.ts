@@ -462,6 +462,10 @@ const teamStateSchema = z.object({
   catalog: catalogStatusSchema.optional(),
   pendingCatalogOverrides: z.array(pendingCatalogOverrideSchema).optional(),
 });
+const cascadeQuotaByModelSchema = z.record(z.string(), z.object({
+  poolKey: z.string().min(1),
+  reservePercent: z.number().min(0).max(100).nullable(),
+}));
 const cascadeViewEntrySchema = cascadeEntrySchema.extend({ unknown: z.literal(true).optional() }).loose();
 const cascadeViewSchema = z.object({
   workerCascade: z.array(cascadeViewEntrySchema),
@@ -800,6 +804,7 @@ export const rpcContract = defineRpcContract({
       triager: z.string(),
       models: z.array(catalogModelSchema),
       cascadeSelectableModels: z.array(catalogModelSchema).optional(),
+      cascadeQuotaByModel: cascadeQuotaByModelSchema.optional(),
       templates: z.array(schedulingTemplateSchema),
       roleGuide: z.array(roleGuideEntrySchema),
       discoveryProjects: z.array(discoveryProjectViewSchema),
@@ -2506,6 +2511,7 @@ const BB_TASK_KEY_RE = /^[A-Z][A-Z0-9]*-[0-9]+$/;
 type OverrideRole = z.infer<typeof overrideRoleSchema>;
 type RoleCatalogStatus = z.infer<typeof catalogStatusSchema>;
 type RawCatalogModel = {
+  poolKey?: unknown;
   id?: unknown;
   model?: unknown;
   lab?: unknown;
@@ -2534,6 +2540,7 @@ type RoleCatalogReadResult =
     /** Every model id the role catalog lists, approved or not (disabled, unclassified, planner-only...). */
     listedModelIds: ReadonlySet<string>;
     modelEligibility: ReadonlyMap<string, RoleCatalogModelEligibility>;
+    cascadeQuotaByModel: z.output<typeof cascadeQuotaByModelSchema>;
   }
   | { ok: false; status: RoleCatalogStatus; overrides: Partial<Record<OverrideRole, string>> };
 
@@ -2893,7 +2900,21 @@ async function readAndValidateRoleCatalog(roleCatalogPath: string | null): Promi
     approvedModelIds.add(model.id);
     modelEligibility.set(model.id, { tiers, reviewerTiers, canExecute, canReview });
   }
-  return { ok: true, status: { state: "ok", error: null }, overrides, approvedModelIds, listedModelIds, modelEligibility };
+  const reservePercent = z.number().min(0).max(100).optional().catch(undefined);
+  const quota = z.object({
+    hardReservePercent: reservePercent,
+    byProvider: z.record(z.string(), z.object({ hardReservePercent: reservePercent })).optional().catch(undefined),
+  }).safeParse(catalogObj.quotaGuard);
+  const cascadeQuotaByModel = Object.fromEntries(rawModels.flatMap(({ id, poolKey }) => {
+    if (typeof id !== "string" || typeof poolKey !== "string" || !poolKey.trim()) return [];
+    const byProvider = quota.data?.byProvider;
+    const provider = byProvider && Object.hasOwn(byProvider, poolKey) ? byProvider[poolKey] : undefined;
+    return [[id, { poolKey, reservePercent: provider?.hardReservePercent ?? quota.data?.hardReservePercent ?? null }]];
+  }));
+  return {
+    ok: true, status: { state: "ok", error: null }, overrides, approvedModelIds, listedModelIds, modelEligibility,
+    cascadeQuotaByModel,
+  };
 }
 
 const RUNTIME_TTL_MS = 30_000;
@@ -3840,6 +3861,29 @@ export function createHarnessService({
       },
     },
   });
+
+  let attentionReadInFlight: Promise<AttentionItem[]> | undefined;
+  function readLiveAttentionItems(): Promise<AttentionItem[]> {
+    attentionReadInFlight ??= reconcileAttentionItems().finally(() => { attentionReadInFlight = undefined; });
+    return attentionReadInFlight;
+  }
+
+  async function reconcileAttentionItems(): Promise<AttentionItem[]> {
+    const snapshot = await store.getAttentionItems();
+    const keys = new Set(snapshot.flatMap(({ status, dedupeKey }) =>
+      status === "open" && dedupeKey?.startsWith("release-train-") ? [dedupeKey] : []));
+    if (keys.size === 0) return snapshot;
+    await releaseTrainEngine.dismissInactiveAttention(keys, (dismissed, resolutionNote) => mutate(async () => {
+      const items = await store.getAttentionItems();
+      const resolvedAt = new Date(now()).toISOString();
+      const next = items.map((item): AttentionItem => {
+        if (item.status !== "open" || !item.dedupeKey || !dismissed.has(item.dedupeKey)) return item;
+        return { ...item, status: "dismissed", resolvedAt, updatedAt: resolvedAt, resolutionNote };
+      });
+      if (next.some((item, index) => item !== items[index])) await store.setAttentionItems(next);
+    }));
+    return store.getAttentionItems();
+  }
 
   function resolveLocalTargetOid(repo: string, remote: string, targetBranch: string): string | null {
     if (prSourceDeps?.getLocalTargetOid) {
@@ -6496,7 +6540,7 @@ export function createHarnessService({
       const integrationsState: z.infer<typeof integrationsStateSchema> = warm ? "ready" : runtimeFailed ? "error" : "pending";
       const [locale, { team, catalog: roleCatalog }, config, events, records, attentionItems, watchdog, receipts, storedFindings] =
         await Promise.all([store.getLocale(defaultLocale), readTeamWithCatalog(), store.getGuardConfig(),
-          store.getGuardAudit(), store.getTriageRecords(), store.getAttentionItems(), watchdogStateForStore(),
+          store.getGuardAudit(), store.getTriageRecords(), readLiveAttentionItems(), watchdogStateForStore(),
           store.getDispatchReceipts(), store.getComplianceFindings()]);
       const deadThreads = await archivedThreadIds(
         storedFindings.filter(({ kind, threadId }) => kind.startsWith("context-") && threadId !== null).map(({ threadId }) => threadId!),
@@ -6610,6 +6654,7 @@ export function createHarnessService({
         cascades: effective.cascades, cascadeVersion: 1 as const, cascadeRevision: effective.revision,
         cascadeSource: effective.source, triager: state.effectivePolicy.triager.id,
         catalog: roleCatalog.status, models: catalog, cascadeSelectableModels: selectableModels,
+        ...(roleCatalog.ok ? { cascadeQuotaByModel: roleCatalog.cascadeQuotaByModel } : {}),
         templates: templates.map(withSchedulingPolicy), roleGuide: [...DEFAULT_ROLE_GUIDE],
         discoveryProjects,
         discoveryProjectsByPrefix: Object.fromEntries(discoveryProjects.map((project) => [project.prefix, project])),
@@ -7422,7 +7467,7 @@ export function createHarnessService({
     },
     async attention_list(input: RpcInput<"attention_list">) {
       const status = rpcContract.attention_list.input.parse(input)?.status;
-      const [allItems, crewItems] = await Promise.all([store.getAttentionItems(), readCrewItems()]);
+      const [allItems, crewItems] = await Promise.all([readLiveAttentionItems(), readCrewItems()]);
       const items = status && status !== "all" ? allItems.filter((item) => item.status === status) : allItems;
       return { items: items.sort(compareAttention), crewItems, summary: summarizeAttention(allItems, crewItems) };
     },

@@ -179,7 +179,8 @@ describe("HostCapacityPanel", () => {
     expect(within(panel).getByText(/1\.50 \/ 4/)).toBeTruthy();
     expect(within(panel).getByText("vol-data")).toBeTruthy();
     expect(within(panel).getByText("pool-a")).toBeTruthy();
-    expect(within(panel).getByText(/capacity_unknown/)).toBeTruthy();
+    const reasons = within(panel).getByTestId("held-reasons-list");
+    expect(within(reasons).getByText("Waiting for a reliable capacity reading").title).toBe("capacity_unknown");
   });
 
   it("switches profiles via keyboard/click without altering switches or manual limits, and switches to custom on threshold edit", async () => {

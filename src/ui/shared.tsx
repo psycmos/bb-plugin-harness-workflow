@@ -645,7 +645,7 @@ export function HarnessProvider({ children }: { children: ReactNode }) {
 
   useEffect(() => {
     let active = true;
-    rpc.call("get_overview").then(
+    rpc.call("get_overview", null).then(
       (value) => { if (active) { setOverview(value); setLocaleState(value.locale); } },
       (cause) => { if (active) setError(errorMessage(cause)); },
     );
@@ -705,7 +705,7 @@ export function HarnessProvider({ children }: { children: ReactNode }) {
         (cause) => { if (active) setError(errorMessage(cause)); },
       );
     };
-    load(rpc.call("team_get"), setTeam);
+    load(rpc.call("team_get", null), setTeam);
     load(rpc.call("decisor_list"), setDecisor);
     setGuardStatus("loading");
     rpc.call("guard_get").then(
@@ -947,7 +947,7 @@ export function useAttentionSummary(): AttentionSummary {
   const { attention, overview } = useHarness();
   return attention?.summary ?? overview?.attentionSummary ?? EMPTY_ATTENTION_SUMMARY;
 }
-export const pendingAttentionCount = (summary: AttentionSummary) => summary.open + summary.crewPending;
+export const pendingAttentionCount = (summary: AttentionSummary) => summary.openDecisions;
 
 function isRevisionConflictError(cause: unknown): boolean {
   if (cause && typeof cause === "object" && "code" in cause) {

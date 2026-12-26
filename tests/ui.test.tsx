@@ -926,6 +926,28 @@ describe("Team & Templates", () => {
       expect(panel(view, "Executors").getByRole<HTMLInputElement>("switch", { name: `Enable: ${first.label}` }).checked).toBe(false);
     });
 
+    it.each(["account-pool-balanced", "standalone"] as const)(
+      "shows the model's own quota and versioned reserve with pool source %s", async (poolSource) => {
+        const backend = createBackend({ poolSource });
+        const defaultTeamGet = backend.rpc.team_get.getMockImplementation()!;
+        const [first, second] = seedCascades(templates[0], models, H4_SCHEDULING_DEFAULTS).workerCascade;
+        backend.rpc.team_get.mockImplementation(() => ({
+          ...defaultTeamGet(),
+          cascadeQuotaByModel: {
+            [first.modelId]: { poolKey: "primary", reservePercent: 87 },
+            [second.modelId]: { poolKey: "reserve", reservePercent: 76 },
+          },
+        }));
+        const view = await mount(backend);
+        openTab(view, "team");
+        const executors = await waitFor(() => panel(view, "Executors"));
+        expect(executors.getByText(`primary · Quota ${poolSource === "standalone" ? "no reading" : "30%"} · Reserve 87%`))
+          .toBeInTheDocument();
+        expect(executors.getByText(`reserve · Quota ${poolSource === "standalone" ? "no reading" : "70%"} · Reserve 76%`))
+          .toBeInTheDocument();
+      },
+    );
+
     it("reorders with the up and down buttons", async () => {
       const backend = createBackend();
       const view = await mount(backend);
@@ -1770,10 +1792,10 @@ describe("Capacity & Guard", () => {
 describe("Attention & Decisions inbox", () => {
   it("shows the header badge, the KPI and the open decision with scope, task, evidence and options", async () => {
     const view = await mount(createBackend());
-    expect(view.getByTestId("attention-badge")).toHaveTextContent("2 pending");
-    expect(view.getByRole("tab", { selected: true })).toHaveTextContent("Overview (2)");
+    expect(view.getByTestId("attention-badge")).toHaveTextContent("1 pending");
+    expect(view.getByRole("tab", { selected: true })).toHaveTextContent("Overview (1)");
     const kpi = view.getByText("Pending attention").parentElement as HTMLElement;
-    expect(kpi).toHaveTextContent("1 decision · 1 finding");
+    expect(kpi).toHaveTextContent("Your decision · 1 information");
     const decision = await view.findByTestId("attention-item-att-1");
     expect(decision).toHaveTextContent("Pick the cache strategy");
     expect(decision).toHaveTextContent("EX-1");
@@ -1785,6 +1807,8 @@ describe("Attention & Decisions inbox", () => {
     expect(within(decision).getByTestId("attention-option-att-1-a")).toHaveAttribute("aria-pressed", "true");
     expect(within(decision).getByTestId("attention-option-att-1-b")).toHaveAttribute("aria-pressed", "false");
     expect(view.getByTestId("attention-parallel-note")).toHaveTextContent("Parallel work continues");
+    expect(within(view.getByRole("region", { name: "Your decision" })).getByTestId("attention-item-att-1")).toBe(decision);
+    expect(view.getByRole("region", { name: "Information" })).toBeInTheDocument();
     expect(view.queryByTestId("attention-crew")).toBeNull();
   });
 
@@ -1806,7 +1830,7 @@ describe("Attention & Decisions inbox", () => {
     expect(within(decision).getByTestId("attention-option-att-1-b")).toHaveAttribute("aria-pressed", "true");
     fireEvent.change(within(decision).getByLabelText(/Resolution note/), { target: { value: "Measure first" } });
     fireEvent.click(within(decision).getByRole("button", { name: /^Resolve/ }));
-    await waitFor(() => expect(view.getByTestId("attention-badge")).toHaveTextContent("1 pending"));
+    await waitFor(() => expect(view.queryByTestId("attention-badge")).toBeNull());
     expect(backend.calls.filter((call) => call.method === "attention_resolve")).toEqual([
       { method: "attention_resolve", input: { id: "att-1", status: "resolved", selectedOption: "b", resolutionNote: "Measure first" } },
     ]);
@@ -1901,13 +1925,13 @@ describe("Attention & Decisions inbox", () => {
     expect(section).toHaveTextContent("reviewer@store");
     expect(section).toHaveTextContent("Which branch to review?");
     expect(within(section).queryAllByRole("button")).toHaveLength(0);
-    expect(view.getByTestId("attention-badge")).toHaveTextContent("2 pending");
+    expect(view.queryByTestId("attention-badge")).toBeNull();
   });
 
   it("is fully translated in Portuguese", async () => {
     const view = await mount(createBackend({ locale: "pt", crewItems: crewFixture() }));
-    expect(view.getByTestId("attention-badge")).toHaveTextContent("4 pendentes");
-    expect(view.getByRole("tab", { selected: true })).toHaveTextContent("Resumo (4)");
+    expect(view.getByTestId("attention-badge")).toHaveTextContent("1 pendente");
+    expect(view.getByRole("tab", { selected: true })).toHaveTextContent("Resumo (1)");
     const decision = await view.findByTestId("attention-item-att-1");
     expect(decision).toHaveTextContent("Decisão");
     expect(decision).toHaveTextContent("Recomendada");
