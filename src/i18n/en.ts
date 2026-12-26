@@ -168,6 +168,24 @@ export const en = {
           alerts: "Reconcile an uncertain launch before retrying.",
         },
       },
+      harnessCliTimeoutSeconds: {
+        section: "parallelGraphs", label: "Harness CLI read timeout", unit: "s",
+        help: {
+          contract: "Limits the time waiting for a read-only harness CLI command.",
+          raise: "Lets slow reads finish under heavy load.",
+          lower: "Reports a slow read as unavailable sooner.",
+          alerts: "Watch screens that show the harness CLI as unavailable.",
+        },
+      },
+      harnessCliMaxKb: {
+        section: "parallelGraphs", label: "Harness CLI read size cap", unit: "KB",
+        help: {
+          contract: "Limits the output size accepted from a harness CLI read.",
+          raise: "Accepts larger answers from the harness.",
+          lower: "Rejects oversized answers sooner.",
+          alerts: "Watch reads refused for exceeding the size cap.",
+        },
+      },
       maxSlots: {
         section: "parallelGraphs", label: "Maximum slots", unit: "slots",
         help: {
