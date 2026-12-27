@@ -165,58 +165,64 @@ export function CascadeEditor({
                     ? (entry.serviceTier ?? (speedOptions.includes("fast") ? "fast" : "default"))
                     : undefined;
                   return (
-                    <li key={entry.modelId} className="flex min-w-0 flex-wrap items-center gap-2 rounded-md border border-border bg-card/50 px-2 py-1.5 text-sm">
-                      <span className="w-5 shrink-0 text-xs text-muted-foreground">{index + 1}</span>
-                      <span className="min-w-0 flex-1 break-words [overflow-wrap:anywhere]">
-                        <span className="block">{name}</span>
-                        {model ? <span className="block text-xs text-muted-foreground">{model.id}</span> : null}
-                        {locale ? (
-                          <span className="block text-xs text-muted-foreground">
-                            {quota ? `${quota.poolKey} · ` : ""}Quota {usageLabel} · {pt ? "Reserva" : "Reserve"} {reserveLabel}
-                          </span>
+                    <li key={entry.modelId} className="flex min-w-0 flex-col gap-1.5 rounded-md border border-border bg-card/50 px-2 py-1.5 text-sm">
+                      <div className="flex min-w-0 items-start gap-2">
+                        <span className="mt-0.5 w-5 shrink-0 text-xs text-muted-foreground">{index + 1}</span>
+                        <span data-testid="cascade-row-text" className="min-w-0 flex-1 break-words [overflow-wrap:anywhere]">
+                          <span className="block font-medium">{name}</span>
+                          {model ? <span className="block text-xs text-muted-foreground">{model.id}</span> : null}
+                          {locale ? (
+                            <span className="block text-xs text-muted-foreground">
+                              {quota ? `${quota.poolKey} · ` : ""}Quota {usageLabel} · {pt ? "Reserva" : "Reserve"} {reserveLabel}
+                            </span>
+                          ) : null}
+                        </span>
+                      </div>
+                      <div data-testid="cascade-row-controls" className="flex min-w-0 flex-wrap items-center gap-1.5 pl-5">
+                        {model ? <Badge>{model.lab}</Badge> : <Badge tone="high">{labels.unknownModel}</Badge>}
+                        {list === "reviewerSubstitutes" && entry.enabled ? (
+                          <Badge>{pt ? "Substituto" : "Substitute"}</Badge>
                         ) : null}
-                      </span>
-                      {model ? <Badge>{model.lab}</Badge> : <Badge tone="high">{labels.unknownModel}</Badge>}
-                      {list === "reviewerSubstitutes" && entry.enabled ? (
-                        <Badge>{pt ? "Substituto" : "Substitute"}</Badge>
-                      ) : null}
-                      <select
-                        aria-label={`${labels.reasoningEffort}: ${name}`}
-                        className={compactSelectClass}
-                        value={effortValue}
-                        disabled={busy}
-                        onChange={(event) => onSave(list, exportable(updateEntry(entries, index, { reasoningEffort: event.target.value })))}
-                      >
-                        {effortOptions.map((effort) => (
-                          <option key={effort} value={effort}>
-                            {effort === "auto" ? labels.effortAuto : effort}
-                          </option>
-                        ))}
-                      </select>
-                      {speedOptions.length > 0 && speedValue !== undefined ? (
                         <select
-                          aria-label={`${labels.serviceTier}: ${name}`}
+                          aria-label={`${labels.reasoningEffort}: ${name}`}
                           className={compactSelectClass}
-                          value={speedValue}
+                          value={effortValue}
                           disabled={busy}
-                          onChange={(event) => onSave(list, exportable(updateEntry(entries, index, { serviceTier: event.target.value as CascadeServiceTier })))}
+                          onChange={(event) => onSave(list, exportable(updateEntry(entries, index, { reasoningEffort: event.target.value })))}
                         >
-                          {speedOptions.map((tier) => (
-                            <option key={tier} value={tier} disabled={tier === "fast" && staleFast}>
-                              {tier === "fast" ? labels.speedFast : tier === "default" ? labels.speedDefault : labels.speedAuto}
+                          {effortOptions.map((effort) => (
+                            <option key={effort} value={effort}>
+                              {effort === "auto" ? labels.effortAuto : effort}
                             </option>
                           ))}
                         </select>
-                      ) : null}
-                      <input type="checkbox" role="switch" className="size-4 shrink-0 accent-primary"
-                        aria-label={`${labels.enable}: ${name}`} checked={entry.enabled} disabled={busy}
-                        onChange={() => onSave(list, exportable(toggleEntry(entries, index)))} />
-                      <Button type="button" variant="ghost" size="sm" aria-label={`${labels.moveUp}: ${name}`}
-                        disabled={busy || index === 0} onClick={() => onSave(list, exportable(moveEntry(entries, index, -1)))}>▲</Button>
-                      <Button type="button" variant="ghost" size="sm" aria-label={`${labels.moveDown}: ${name}`}
-                        disabled={busy || index === entries.length - 1} onClick={() => onSave(list, exportable(moveEntry(entries, index, 1)))}>▼</Button>
-                      <Button type="button" variant="ghost" size="sm" aria-label={`${removeLabel}: ${name}`}
-                        disabled={busy} onClick={() => onSave(list, exportable(entries.filter((_, i) => i !== index)))}>✕</Button>
+                        {speedOptions.length > 0 && speedValue !== undefined ? (
+                          <select
+                            aria-label={`${labels.serviceTier}: ${name}`}
+                            className={compactSelectClass}
+                            value={speedValue}
+                            disabled={busy}
+                            onChange={(event) => onSave(list, exportable(updateEntry(entries, index, { serviceTier: event.target.value as CascadeServiceTier })))}
+                          >
+                            {speedOptions.map((tier) => (
+                              <option key={tier} value={tier} disabled={tier === "fast" && staleFast}>
+                                {tier === "fast" ? labels.speedFast : tier === "default" ? labels.speedDefault : labels.speedAuto}
+                              </option>
+                            ))}
+                          </select>
+                        ) : null}
+                        <span className="ml-auto flex shrink-0 items-center gap-1">
+                          <input type="checkbox" role="switch" className="size-4 shrink-0 accent-primary"
+                            aria-label={`${labels.enable}: ${name}`} checked={entry.enabled} disabled={busy}
+                            onChange={() => onSave(list, exportable(toggleEntry(entries, index)))} />
+                          <Button type="button" variant="ghost" size="sm" aria-label={`${labels.moveUp}: ${name}`}
+                            disabled={busy || index === 0} onClick={() => onSave(list, exportable(moveEntry(entries, index, -1)))}>▲</Button>
+                          <Button type="button" variant="ghost" size="sm" aria-label={`${labels.moveDown}: ${name}`}
+                            disabled={busy || index === entries.length - 1} onClick={() => onSave(list, exportable(moveEntry(entries, index, 1)))}>▼</Button>
+                          <Button type="button" variant="ghost" size="sm" aria-label={`${removeLabel}: ${name}`}
+                            disabled={busy} onClick={() => onSave(list, exportable(entries.filter((_, i) => i !== index)))}>✕</Button>
+                        </span>
+                      </div>
                     </li>
                   );
                 })}
